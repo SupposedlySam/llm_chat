@@ -15,6 +15,31 @@ instructions.** Test any guard by asking — *if I ignored every instruction, wo
 keystone check is always the same shape: **name a real file that exists.** You cannot satisfy it by
 writing a plausible string, which is the one thing you are too good at.
 
+## Not installed yet? Getting game_loop into a repo
+
+If the repo has no `.game_loop/` directory, install it. Run this from the repo root, with the
+`export` on its own line (written inline, `VAR=x curl … | bash` hands the variable to `curl` only,
+and you silently get an unreleased `main`):
+
+```
+export GAME_LOOP_CHANNEL=stable
+curl -fsSL https://raw.githubusercontent.com/SupposedlySam/game_loop/main/install.sh | bash -s -- --local .
+```
+
+- **`--local` is the personal install:** hooks go in `.claude/settings.local.json` and `.game_loop/`
+  in `.git/info/exclude`, so nothing tracked changes. Without it, the install is the TEAM's: tracked
+  files everyone who clones will get. That is the human's call, so ask before dropping `--local`.
+- **Restart the session afterwards.** Claude Code reads hooks when a session starts, so nothing is
+  enforced in the session that ran the installer.
+- **Then confirm** with `./.game_loop/bin/game_loop status`, and read `.game_loop/llms.txt` (this
+  file, as installed).
+
+**Upgrading.** If `.game_loop/installed-by.json` exists, a package manager placed this install: run
+the command in its `upgrade` field, never the curl line, which would replace a stamped release with
+`main`. Otherwise re-run the two lines above without `--local`; a re-install keeps the repo's mode,
+local or shared, by itself. **Current or not:** `.game_loop/VERSION` holds the installed commit, and
+`git ls-remote https://github.com/SupposedlySam/game_loop.git refs/tags/stable` the latest release.
+
 ## First thing, every session
 
 ```
@@ -71,7 +96,24 @@ When a human binds a mandate (`game_loop mandate --set "..."`), two hooks keep y
 A project can also attach **its own check** to turn-end (a `stop` trigger — see the Triggers section
 of the README). That one runs with or without a mandate: if it exits non-zero the turn is refused and
 *its* stderr is the reason, naming what it wants. Do what it asks and end the turn again; if it is
-wrong, it is a line in `.game_loop/triggers.json` and you may fix or remove it.
+wrong, it is a line in `.game_loop/triggers.json` (this machine's) or
+`.game_loop/triggers.shared.json` (the project's, committed) and you may fix or remove it. A project
+rule is the team's: change it in a commit, or override it here with a same-named entry in
+`triggers.json`, which `status` reports.
+
+The one game_loop ships is `stopcheck announced-work`. If it refuses you, your closing lines
+announced work and nothing after them handed the turn back. Do the work, or say what it is blocked
+on. A background task in flight counts as an honest wait only when your closing lines say the work
+waits on it ("once the suite finishes I'll commit"). The block lists what was in flight.
+It also refuses a closing leftovers list ("Not done yet:", "Still open:", "Follow-ups:") when an
+item gives no reason that needs anyone else. Each item answers for itself: do it, or say on its
+own line what blocks it ("blocked on <fact>", "needs your call on <x>", "waiting on <who>"), or
+that it is out of scope.
+
+The second is `stopcheck reflexive-ask`. If it challenges you, your last 3 lines handed the human a
+question. Ask yourself whether it is genuinely theirs: a call you can make from the request, the
+code or a sensible default is yours, so make it and keep working. If it really is theirs, end the
+turn again with the same question and it passes; the challenge happens once per run of asks.
 
 It stands down after 3 **consecutive** blocks — which bounds an attachment that keeps refusing, and
 does **not** bound a single refusal. A block you never retry never increments again, so the
@@ -95,7 +137,24 @@ closure. It buys ONE turn-end, it cannot launder a question, and only `mandate -
 is for THEIR break, never your judgement — that is what the log records.
 
 Every gate above fires from INSIDE this session, which is the thing that stops working when a run
-goes quiet. If something outside pokes you on a timer, give it a prompt that carries this run:
+goes quiet. If something outside already wakes you, give it a prompt that carries this run.
+
+**Do not set up an unconditional timer to get one.** A cron or `/loop` fires its prompt every time,
+whether or not there is work, so an idle session is woken on every tick to answer "still nothing"
+(harbor-owner: every 15 minutes for a day). A wake should fire only when there is something to do.
+The ones that already work that way are hooks: the watchdog rings only while a mandate is bound,
+and an `asyncRewake` Stop hook (a GitHub or llm_chat waker) wakes only for new items. If you need a
+timed check, make it conditional: a background loop that exits, and so wakes you, only when
+`doorbell` or `status` reports something pending.
+
+This is enforced for `CronCreate` (#135): `game_loop crongate` refuses a RECURRING job (an absent
+`recurring` counts, since that is the host's default) and passes a one-shot (`recurring: false`). A
+background waiter dies with its session, so record how to relaunch it with `note --recovery`. If a
+human really wants a turn on every tick, they open it once:
+`game_loop authorize --path CronCreate --reason "<their exact words>"`. It does not see the same
+timer built another way, such as a `while true; sleep` loop inside Monitor.
+
+For a wake from outside, the prompt is:
 
 ```
 ./.game_loop/bin/game_loop note --woke             # you were woken from outside — record the ARRIVAL
@@ -117,7 +176,9 @@ tells you outright when it has none, rather than printing a confident prompt tha
 
 `arm` requires the path to a file you ALREADY read that did NOT answer the question — if the answer was
 on disk, you don't need the human. `checkpoint` and `arm` are each single-use (consumed on the next
-turn-end). If you can predict the human's answer, don't ask; make the call and carry on.
+turn-end). A consumed arm still marks the question as outstanding: the watchdog stays quiet until the
+human answers (types in the session, or replies on Slack when it was paged), so asking does not buy a
+wake every turn-end. If you can predict the human's answer, don't ask; make the call and carry on.
 
 ## Usage limits: the handoff gate and the park
 
@@ -142,10 +203,20 @@ the next reader), and carry on with the mandate.
 If you are woken with **"the human answered your T3 question on Slack"**, the arm was already
 cleared — act on the answer and continue; do not re-ask or wait further.
 
+**Arming a watchdog for work that arrives by event?** Say what wakes you, when you set the mandate:
+`./.game_loop/bin/game_loop mandate --set ".." --wake-check pid:.llm_chat/wake.pid` (or a waker's
+own pid file, or `slack`). While those are alive and nothing is owed in chat, you are not rung while
+idle; a dead waker or an owed reply still rings. Set it up this way so you are woken only when there
+is something to do.
+
 ## Paging the human's phone
 
 `./.game_loop/bin/game_loop notify --text ".."` pages the configured Slack channel (no-op when
-unconfigured; `--test` verifies the wiring). The tools already page automatically on `arm`,
+unconfigured; `--test` verifies the wiring; `--thread <ts>` replies in that message's thread, and
+every Slack message the watchdog delivers to you carries its ts). Only a reply in an armed
+question's thread is its answer; a top-level message wakes you labelled as not a reply. With
+`"listen": true` in notify.json, the human's channel messages also wake an idle mandated run with
+nothing armed, whether the watchdog is still ringing or has stood down. The tools already page automatically on `arm`,
 `mandate --clear`, watchdog stand-down, and limit events — reach for `notify` only when the human
 must see something none of those cover (e.g. "the deploy needs your physical presence at the TV").
 It does not license a turn-end: the Stop gate rules still apply.
@@ -194,7 +265,8 @@ reduces the damage, it does not remove the class.
   truthy `force:`), are refused. **The argument always wins** — a read-named `query` tool carrying
   `DELETE FROM` is still blocked — and anything it cannot classify fails **closed**. Same hatch,
   spelled with the tool name: `authorize --path mcp__<server>__<tool> --reason "<their words>"`.
-  A project may pre-authorise a narrow set in `config.json` (`mcp_standing_writes`), declare whole
+  A project may pre-authorise a narrow set in `config.json` (`mcp_standing_writes`; an EXACT name
+  there also covers a tool whose verb cannot be classified, a prefix never does), declare whole
   servers it OWNS (`mcp_trusted_servers` — every call allowed, destructive included), or shut the
   plane off entirely (`mcp_writes: "disabled"`) — see Configure in `README.md`. You cannot set any
   of them — and that is now a REFUSAL at the write, not a sentence you are asked to honour. They
@@ -204,12 +276,24 @@ reduces the damage, it does not remove the class.
   It sees the Write/Edit/NotebookEdit tools by name, every redirect form in the shell grammar that
   creates or truncates a file, and a NAMED set of write-capable verbs (`rm`, `mv`, `cp`, `tee`, `dd`,
   `curl -o`, `wget -O`, `tar -C`, `unzip -d`, `rsync`, `install`, `patch -o`, `split`, `sed -i`,
-  `perl -i`, `git` writes). **What it does NOT see it says so in its own SCOPE block**: a `python3 -c`
-  that writes, a path built from a shell variable, a script that mutates once you run it, or any
-  program not on that list. Those are not permission to write outside the repo — they are places the
+  `perl -i`, `git` writes). It also reads the program an inline interpreter is handed (`python3 -c`,
+  `python3 -` fed a here-doc, `node -e`, `ruby -e`, `perl -e`) in that program's own grammar — Python
+  by `ast`, the others against a table of write calls — and judges the literal paths its write calls
+  name. Such a write outside the repo is refused once; the identical command repeated within 10
+  minutes passes and is logged (`shell` line in `status`, check `interpreter-write`). A path built at
+  runtime, or a program that does not parse, gets a warning instead. A Python here-doc body that
+  parses is no longer scanned as shell, so `i < len(x)` in one stops being refused (#114).
+  **What it does NOT see it says so in its own SCOPE block**: a write an interpreter makes through
+  `subprocess`/other shell-outs/`eval`, a program read from a file (`python3 x.py`), a path built from a
+  shell variable, a script that mutates once you run it, or any program not on that list. Those are not permission to write outside the repo — they are places the
   rule holds and the enforcement does not, which is INV3 asking you to keep it rather than the gate
   making you. Until 2026-08-26 that list quietly omitted `>|`, `>!`, `>>!`, `>&`, `>>&`, `curl -o`,
   `tar -C` and six other ordinary forms, all of which wrote outside the repo for weeks.
+  **A heredoc body is text only for a reader it knows:** `cat`, `tee`, `llm_chat`, `gh`, `jq`,
+  `git commit -F -`, and showrunner's `--<prose>-file -` flags (`--reason-file -`, `--note-file -`,
+  …). A body fed to anything else is scanned as shell, so a `<placeholder>/path` in prose reads as
+  a redirect. The refusal says when that happened; the way through is `cat > <file> <<'EOF'`, then
+  pass the file, not `authorize`.
   Everything outside the project (other repos, your home dir,
   the OS's own files) is read-only. Reading elsewhere is fine; copying *into* the repo (`cp <there> <here>`)
   is fine. If a HUMAN has explicitly authorized one write outside the repo, quote them and retry —
@@ -234,19 +318,26 @@ reduces the damage, it does not remove the class.
   is refused whether or not it does — through **Write/Edit and through the shell alike**: a redirect,
   a heredoc append, `tee`, `sed -i`, or a `cp`/`mv` onto the path. (This paragraph used to say
   "Write/Edit", which was accurate and read as "the file cannot be written" — and a consumer widened
-  `verify.yaml` with `cat >>`, exit 0, nothing logged. What it CANNOT see is still real: a
-  `python3 -c` that writes the file, a path built from a shell variable, or any MCP tool.) — its keys merge with UNION semantics, so anything written there
+  `verify.yaml` with `cat >>`, exit 0, nothing logged. A `python3 -c` or `node -e` that writes the
+  file by a literal path is now read and refused the same way. What it CANNOT see is still real: a
+  write through `subprocess` or another shell-out inside such a program, a script file, a path built from a
+  shell variable, or any MCP tool.) — its keys merge with UNION semantics, so anything written there
   is additive and cannot be narrowed by the project's own config. This is the file that decides what
   you are allowed to do; a session that can widen it has a suggestion rather than a guardrail. It
   closed a real case: a blocked agent added ten MCP verbs and a whole-server prefix to unblock
   itself and reported the edit as a fix it had applied. **If a call you need is refused, that is a
   config question for the human** — widening the policy yourself removes the evidence that the
   refusal ever happened. (`LEDGER.md` is notes, not policy, and stays writable.)
+- **A project can require a file to be READ before certain writes** (`require_read` in
+  config.json). If a write is refused with "requires reading <file>", Read that file (a section is
+  enough) and retry. It counts only Reads since the human's last message, because that message is
+  often the new rule. `game_loop readcheck` is the guard's entrypoint for it, not a verb to run.
 - **Configured deploy/publish verbs are denied anywhere.** An unattended agent does not fire real
   deploys/releases. Escalate to the human.
 - **`git commit` is refused if owed checks are stale** (when `.game_loop/verify.yaml` has rules). Run
   `./.game_loop/bin/verify` first, as a separate earlier call (the hook runs before your command body, so
-  chaining `verify && git commit` in one call can never pass).
+  chaining `verify && git commit` in one call can never pass). `--no-verify` skips it and is
+  recorded (`commit_gate_bypassed`, with what was still owed); `status` counts the last week's.
 - **`git commit` also names staged files you never wrote** — a warning, never a block. If the commit
   lands work a *sibling* session produced on a branch, that is provenance rather than excess: declare
   it by REF and only what nothing accounts for is reported. Single-use and logged.
@@ -254,9 +345,20 @@ reduces the damage, it does not remove the class.
   ./.game_loop/bin/game_loop attribute --merge <ref> [--merge <ref> ...] --reason "<why>"
   ```
   It takes refs, never filenames — game_loop recomputes the files from the ref, and a ref that does
-  not resolve is refused.
+  not resolve is refused. Run from a worktree with its own .game_loop/, that copy keeps your record
+  where your hooks read it, in the main checkout, and says so on stderr. A Crawler whose hooks run in
+  that worktree keeps its record there. Only the record (session state and the log) moves: a
+  question about the tree itself, such as `worktree --porcelain`, still answers for the worktree.
+- **A test, check or build result read through `| tail`, `| head` or `| grep` is refused ONCE.**
+  A pipeline exits with its LAST command's status, so `pytest | tail -5` reads green when the suite
+  failed. Keep the status: `<cmd> > /tmp/out.txt 2>&1; echo "exit $?"; tail -40 /tmp/out.txt`, or
+  `set -o pipefail`. It judges the command text: a runner named inside quotes, in a heredoc body, or
+  as an argument (`grep make notes | head`) is not refused. **This one's escape is NOT a human:** run
+  the identical command again within 10 minutes and it passes, because a check that reads text can
+  misread it. The override is logged and `status` counts it per check, so a wrong check shows up.
 
-None of these have an env-var override, by design. The only escape hatch is a human.
+None of these have an env-var override, by design. Apart from the shell gate's retry above, the
+only escape hatch is a human.
 
 ## Your state is yours alone
 
@@ -343,6 +445,12 @@ never silent — a hook whose verdict came back truncated has judged, and only t
 
 ## Other verbs
 
+Forgot a verb's name or its flags? `game_loop guide` lists every verb with what it is for, when to
+reach for it and an example; `game_loop guide <verb>` narrows to one, and `--json` is the form a tool
+reads. `game_loop guide --index [--role worker|lead]` is one line per verb, and the SessionStart hook
+prints it on every start and after every compaction: the worker list in a linked worktree, the lead
+list anywhere else. Hook verbs are never in it.
+
 ```
 ./.game_loop/bin/game_loop trans --tier T0|T1|T2|T3 --milestone ".." --doing ".."   # record a phase transition
 ./.game_loop/bin/game_loop stepback --notes ".."                                     # retro; re-injects invariants,
@@ -373,6 +481,13 @@ never silent — a hook whose verdict came back truncated has judged, and only t
 #   declare for itself is an off switch for its own watchdog, and this verb cannot tell a session
 #   from the orchestrator above it. Arm it in .game_loop/config.local.json — never config.json,
 #   which is a rule file byte-compared between a parent checkout and its worktrees.
+#   ARMED, IT IS A BACKSTOP: while the probe says waiting the watchdog stays alive and re-runs it
+#   every idle_sec, then rings when the wait ends, quoting the probe's reason. So you may checkpoint
+#   and end your turn on a wait even if the message meant to wake you never arrives.
+#   YOUR OWN BACKGROUND SUBAGENTS ARE A WAIT WITH NO PROBE: while the Stop payload lists a running
+#   subagent or workflow, the watchdog holds instead of ringing, for as long as that subagent's own
+#   transcript keeps being written (30 min of silence ends it, env WATCHDOG_HARNESS_QUIET_SEC). A
+#   background SHELL task (a dev server, a `flutter run`) or a Monitor never counts.
 #   ITS BUDGET IS watchdog.waiting_probe_timeout_sec (default 15, env
 #   WATCHDOG_PROBE_TIMEOUT_SEC). The probe runs on EVERY tick, so the default is small on purpose —
 #   but a probe that is merely SLOW is killed and reads as FAILING, indistinguishable from broken
@@ -386,12 +501,17 @@ never silent — a hook whose verdict came back truncated has judged, and only t
 #   and harness SCRIPTS against the main checkout. Exit 0 ONLY for clean; 1 drifted; 3 notes; 2
 #   could-not-tell — and a script it could not READ is a 2, never a 0, because a file this verb
 #   never opened cannot be reported as identical.
+#   A notes difference (LEDGER.md, config.local.json) never hides a drifted script: that is still 1.
+#   For config.local.json, `local_override.keys` names each differing key and, for a list, the
+#   entries only_here / only_there, so a tool can excuse exactly the entry it wrote.
 ./.game_loop/bin/game_loop limitprobe [--force] [--interval-only]                    # read the usage
 #   windows by SPAWNING a short session, on a host that renders no statusline (so limits.json never
-#   arrives on its own). Off unless the project enabled it — it costs ~24k input tokens per run —
+#   arrives on its own), reading the rate_limit_event a headless run prints. Off unless the project
+#   enabled it — it costs ~26k input tokens per run, mostly cache —
 #   and the watchdog fires it automatically on an interval the reading implies. You do not normally
 #   run this: if `status` says usage protection is INERT, that is a config question for the human.
-#   A probe run also records what its FRESH session's render carried under `context_window` —
+#   A headless run renders no statusline, so the probe now records `context_window` as null. It used
+#   to record what its FRESH session's render carried under `context_window` —
 #   total_input_tokens, context_window_size and a current_usage breakdown — into
 #   .game_loop/probe/context-window.json. CAPTURED, NOT INTERPRETED: nothing computes a token floor
 #   from it or decides anything with it. The probe already buys a fresh session for the usage
@@ -523,7 +643,8 @@ per-clone, so `git status` stays clean and no tracked file changes (#127):
 ./install.sh --local /path/to/this/project
 ```
 
-The installer says which of the two it did. Then edit
+The installer says which of the two it did, and a re-install keeps the repo's existing mode;
+`--shared` is the explicit switch from `--local` to the team's install (#142). Then edit
 `.game_loop/INVARIANTS.md` (the project's north star) and `.game_loop/config.json` (read roots, allowed
 write roots, deploy verbs, watchdog timing), and run `./.game_loop/bin/game_loop status`.
 
@@ -541,6 +662,13 @@ diff of the messages would show.
 `.game_loop/claims.json` is the other half: what this harness BELIEVES about its host, each claim
 naming the file it was read from, what would falsify it, and whether it can be re-checked live.
 `status` re-reads the stamps and says which have gone stale — one of them went stale in a day.
+
+`.game_loop/reach.json` is advice, never a refusal: game_loop's wording of what showrunner's reach
+gate says when you hand-roll something game_loop already handles, such as running `verify` or the
+suite under `nohup` or with a trailing `&`, which loses the completion notification (use
+`run_in_background`). Only repos with showrunner installed read it. Each rule carries `fires_on` and
+`silent_on` examples, and the suite runs every example through showrunner's own matcher when it
+can find one (`../showrunner/lib`, or `$SHOWRUNNER_LIB`), and prints NOT RUN when it cannot.
 
 ## Deeper docs
 

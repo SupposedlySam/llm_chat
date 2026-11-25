@@ -623,6 +623,348 @@
       "change": "A write into /tmp, /private/tmp, /var/folders or $TMPDIR is still ALLOWED, but now carries a one-time note: the location is cleared on reboot, and anything that must outlive a restart belongs in the repo's local-only state or the memory directory. Noted once per path per session; never for paths inside the repo itself. Under an active mandate, `game_loop status` says how many files this session wrote there.",
       "why_it_qualifies": "New output on ordinary calls, so a consumer will see it. Asked for in #132 after a 2026-10-01 reboot emptied /private/tmp and took a campaign's house rules, a build patch, briefs and a published page's source; the harness scratchpad lives there too, so it is the natural place to put things.",
       "consequence": "Nothing is refused. The first write to each temp path in a session gets a short note; repeats are silent. If you keep durable state (rules other sessions read, patches, page sources) under a temp path, move it into .game_loop/ or another gitignored directory in the repo."
+    },
+    {
+      "seq": 66,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "write guard (Bash)",
+      "change": "Two new warnings on Bash commands; nothing is refused. (A) In zsh, an unquoted variable that was filled from a command substitution (or a $'..' string with a newline or space) and passed as an argument is noted: zsh passes it as ONE argument, however many lines or words it holds, where bash would split it. ${=name}, echo/printf/test and bash sessions are left alone. (B) In any shell, a check (ruff, pytest, tsc, dart/flutter test, cargo test, npm run lint, just check, verify, ...) joined to a git push/commit/merge/tag, gh pr create/merge, lamp publish or another publish/deploy by ; a newline, || or &, or whose output is piped into tail/grep without pipefail before an && push, is noted as not gating it.",
+      "why_it_qualifies": "New output on ordinary calls, so a consumer will see it. Asked for by kass-owner after two branches were pushed behind a ruff check that never ran: zsh handed ruff one newline-joined argument, it failed, and the ; let the push run anyway. gravity-brew-owner added the pipe case: a dart test run piped to tail reported exit 0.",
+      "consequence": "Nothing is refused. A matching command runs as before and carries a short note naming the variable or the check and the push, with the fix: ${=name}, an array or xargs for (A); && instead of ;, or set -o pipefail, for (B). Detection reads the command text, so an unusual spelling can be missed or noted wrongly; neither blocks anything."
+    },
+    {
+      "seq": 67,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "write guard (Bash)",
+      "change": "Two corrections from kass-owner's test of seq 66. (1) A check run through xargs (git diff --name-only | xargs ruff check; git push) is now read as a check, so the 'does not gate' note fires on it; xargs is the fix the zsh note recommends, so following that advice no longer hides the second warning. (2) The commit gate's 'THIS COMMAND WRITES BEFORE IT COMMITS' note no longer fires on a bare assignment (L=$(git diff --name-only); git commit). An assignment counts as a write only when a command substitution inside it writes, is redirected, or a command follows it.",
+      "why_it_qualifies": "Output on ordinary calls changes in both directions: one note appears where it was missing, another stops appearing where it was wrong.",
+      "consequence": "Nothing is refused that was not before, and nothing allowed is now refused. Commands that pipe a check through xargs before an ungated push gain a note; a commit preceded only by variable assignments loses a false one."
+    },
+    {
+      "seq": 68,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "watchdog / arm",
+      "change": "A question armed with `arm` and asked at the desk (no Slack page) is no longer forgotten at the turn-end that asks it. The Stop gate keeps the arm, marked spent, with the transcript offset it was asked at, as it already did for a Slack-paged arm. The watchdog stays quiet while it is outstanding, and clears it when the human next types a message (an entry the harness marks origin.kind == human). Hook feedback, task notifications and peer messages are not an answer. If the transcript carries no origin marks at all, the watchdog cannot tell and treats the question as answered, which is the previous behaviour. `authorize` no longer reports a spent question as a live armed one; it still names it as asked.",
+      "why_it_qualifies": "Watchdog behaviour on mandated sessions changes: a session that asked a question stops being woken every turn-end until the human answers. Reported by harbor-owner (six wakes in ninety minutes, no notify.json), confirmed by gravity-brew-owner.",
+      "consequence": "After `arm` and the asking turn-end, the watchdog no longer rings until the human types. The arm is still ONE interruption: a second question is refused at the Stop gate as before. A new `arm` replaces an outstanding one. A session whose human never answers stays quiet, exactly as a Slack-paged arm already did."
+    },
+    {
+      "seq": 69,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "write guard (Bash, commit)",
+      "change": "A commit message read from stdin through a here-doc (git commit -F - or --file=-) is treated as data, like a here-doc fed to cat or tee: its lines are no longer scanned as shell. The commit gate also skips the here-doc's closing word on its own line. Together these stop the 'THIS COMMAND WRITES BEFORE IT COMMITS' note naming the message's subject line as a segment that writes. Only git commit with its message file being stdin is exempt; git apply fed a here-doc, or a here-doc fed to a shell or interpreter, is scanned as before.",
+      "why_it_qualifies": "Output on an ordinary call changes: a false note on a common way to write a multi-line commit message goes away.",
+      "consequence": "Nothing is refused or allowed differently. A commit whose message comes from a here-doc no longer carries a note claiming the message writes. A here-doc that runs as code ahead of a commit still gets the note."
+    },
+    {
+      "seq": 70,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "every verb (refusals)",
+      "change": "A refusal now ends on the refusal. A multi-line gate refusal (die) and every argument error (including '--notes is 450 chars; over 400 it must come from a file') end with the line 'GAMELOOP ✗ REFUSED — nothing was recorded.', and argument errors now reach stdout as well as stderr. Exit codes are unchanged: 3 for a gate refusal, 2 for an argument error.",
+      "why_it_qualifies": "Output of refused calls changes. Reported by flyby-owner: its mandate --set and four checkpoints were refused for length, it read them through '| tail -2', saw only the closing advice ('A SHORT value with a backtick in it is still mangled and still accepted — this bounds the exposure, it does not remove it.'), and worked for a day believing a mandate was bound.",
+      "consequence": "Reading a game_loop command's last line now tells you whether anything was recorded. A script that parsed the old last line of a refusal sees one more line; one that read argument errors only from stderr now also gets them on stdout."
+    },
+    {
+      "seq": 71,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "stopgate / install",
+      "change": "The `stop` triggers now share one time budget that ends before the Stop hook's own timeout: stop_trigger_budget_sec (default 60), cut to the stopgate hook's timeout in .claude/settings.json minus 4s when that is shorter. A trigger is capped to what is left, and one that does not fit is SKIPPED with a notice naming it. The shipped stopgate hook timeout is 120 (was 10), and re-running install raises an existing shorter stopgate timeout to the template's (never lowers one).",
+      "why_it_qualifies": "Stop-gate behaviour and installed settings change. Reported in #133: with triggers totalling about 35s against a 10s hook, the harness killed stopgate on every turn-end, so the gate never refused anything and one armed question was logged as spent 683 times while its count moved 16.",
+      "consequence": "The gate's verdict is always written: refusals reach the agent and an armed question is consumed once. A project whose stop triggers take longer than its hook allows sees them cut short or skipped, named, instead of the whole gate silently dying. Existing installs on a 10s hook are protected immediately (the budget reads the hook's timeout) and get 120 on their next install."
+    },
+    {
+      "seq": 72,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "the MCP guard, on a tool whose verb it cannot classify",
+      "change": "an EXACT mcp_standing_writes entry now allows a tool the guard cannot classify (#140), where before standing writes were read only for a verb already classified as mutating, so such a grant was silently inert. A whole-server PREFIX still does not cover an unclassified verb. Argument findings, irreversible verbs and mcp_writes: \"disabled\" still refuse first. The UNCLASSIFIABLE refusal now names the exact-grant remedy, and each such allow is logged as standing_mcp_write with grain exact and unclassified: true.",
+      "consequence": "a tool you named exactly in mcp_standing_writes now runs unattended even if its name leads with a namespace (`fleet_submit`). If you put an exact entry there expecting it to stay refused until the verb was classified, it no longer is. A prefix grant behaves as before.",
+      "why_it_qualifies": "a consumer who changed nothing has calls allowed that were refused. Reported by drops-fi: six exact grants for its `fleet_*` tools were never read, because the verb slot held the namespace `fleet`, and each fleet offer lapsed to a paid API key while the worker could not fetch its brief."
+    },
+    {
+      "seq": 73,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "sessionstart (the PostCompact hook) / install",
+      "change": "A PostCompact payload now gets NO output, and the shipped template no longer registers PostCompact; a re-install removes game_loop's own PostCompact entry and leaves any other hook on that event alone (#141). The rehydration after a compaction is unchanged: Claude Code runs SessionStart hooks again with source \"compact\", and that run carries the full context.",
+      "consequence": "the 'PostCompact [command hook 1] failed: Hook JSON output validation failed' line after every /compact goes away. The context after a compaction arrives from the SessionStart(compact) run, as it always did.",
+      "why_it_qualifies": "a consumer who changed nothing sees a hook stop failing and a settings entry removed on re-install. Reported from the desktop app: echoing hookEventName \"PostCompact\" failed Claude Code's validation, which accepts no hookSpecificOutput for that event. CORRECTED 2026-11-09: this entry first said a PostCompact result only reaches the human. That was read from the JSON path of the 2.1.318 binary; showrunner measured 2.1.319 and plain stdout from PostCompact DID reach the model. The retirement stands because SessionStart(compact) already carries the context."
+    },
+    {
+      "seq": 74,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "install.sh",
+      "change": "A re-install now KEEPS the repo's existing mode: a --local install re-run without --local stays --local, and says so (#142). The new --shared flag is the explicit switch to the team's install (it removes the exclude block, as omitting --local used to). --local with --shared is refused. A fresh install with no flag is still shared.",
+      "consequence": "if you relied on leaving out --local to turn a --local install into a shared one, that no longer happens: pass --shared. Upgrading with the bare command, or with --central <repo>, no longer creates a settings.json or removes your exclude block.",
+      "why_it_qualifies": "a consumer who changed nothing gets a different result from the same command. Reported: `install.sh --central <repo>`, the documented way to keep a central install current, silently converted a --central --local install to shared, with every gate registered in both settings files."
+    },
+    {
+      "seq": 75,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "authorize",
+      "change": "a NEW refusal. With no session id in the environment (no GAME_LOOP_SESSION, no CLAUDE_CODE_SESSION_ID), and at least one session here whose write guard has run, authorize refuses instead of writing the grant to the repo-wide .game_loop/state.json (#143). The refusal lists the sessions whose guards ran most recently and prints the exact command with GAME_LOOP_SESSION filled in. GAME_LOOP_SESSION=\"\" (set and empty) still chooses the repo-wide state on purpose; with no session mark at all, the old behaviour stands.",
+      "consequence": "a human typing authorize into a terminal or the desktop app's inline shell is now refused and shown the line to run, where before they were told AUTHORIZED for a grant no guard would ever spend. An agent's own Bash already carries the id, so agents are unaffected. A test or harness that authorizes with no session id in a repo that also has hook-written sessions must pass GAME_LOOP_SESSION=\"\" to keep using the repo-wide state.",
+      "why_it_qualifies": "a consumer who changed nothing is refused a command that previously succeeded. Reported: an MCP call was refused, the human ran the suggested hatch in the desktop app's shell, saw AUTHORIZED, and the retry was refused again with 'NO grant for this tool exists in this session'."
+    },
+    {
+      "seq": 76,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "install.sh",
+      "change": "The report on other hooks found on Stop and PreToolUse no longer says to delete them (#144). Hooks from tools the installer knows (showrunner, llm_chat) are named as coexisting and left alone; any other is listed with 'check that each one is yours'. Nothing is removed either way.",
+      "consequence": "an agent reading the install output is no longer told to switch off showrunner's guards or a project's own safety hook. The unknown-hook list still appears, so a genuine leftover is still surfaced.",
+      "why_it_qualifies": "a consumer who changed nothing sees different install output, and the old output, followed literally, disabled real gates. Reported on a repo that also runs showrunner."
+    },
+    {
+      "seq": 77,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "guard-mcp (MCP tool calls)",
+      "change": "tap, enter, scroll, swipe and say are now MUTATING verbs. mcp__marionette__tap, enter_text, scroll_to, swipe and mcp__llm_chat__say used to be refused as UNCLASSIFIABLE. They are now refused as MUTATING, which routes them to mcp_standing_writes and authorize, and a server prefix grant now covers them.",
+      "consequence": "a project holding a prefix grant such as mcp__marionette__ stops being refused on UI input to its debug build. A project with no grant sees the refusal reason change from 'cannot be classified' to 'classified as MUTATING', and the remedy it names is the ordinary authorize or a standing write, not an exact grant.",
+      "why_it_qualifies": "a consumer who changed nothing sees calls that were refused now allowed under an existing prefix grant, and a different refusal reason where there is none. Reported from gravity_brew, where each of these failed closed under a whole-server grant."
+    },
+    {
+      "seq": 78,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "stop triggers / stopcheck announced-work (new)",
+      "change": "Stop triggers are now read from .game_loop/triggers.shared.json (tracked, the project's) as well as triggers.json (gitignored, this machine's). A local entry with the same name replaces the shared one, and status reports that. A NEW verb, `stopcheck announced-work`, is a stop check a project attaches. It refuses a turn-end whose closing lines announce work with nothing after them handing the turn back. It stands aside while a mandate is bound or a background task is running. The stop trigger payload now also carries the host's background_tasks. The stop-trigger refusal text now names both files.",
+      "consequence": "nothing changes for a project that adds neither file. A project that commits a triggers.shared.json has its stop rules enforced in every checkout and Crawler worktree, where before they held on one machine. One that attaches stopcheck announced-work will see turn-ends refused that the mandate-less Stop gate used to pass.",
+      "why_it_qualifies": "a consumer who changed nothing sees the refusal text change. One who adopts the shared file sees refusals in trees that never had them. Reported from gravity_brew: an owner agent ended a turn on a closing Next: list with no mandate bound, and their hand-rolled hook's escape had been spent by another Stop hook's block."
+    },
+    {
+      "seq": 79,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "write guard: require_read (new)",
+      "change": "A NEW refusal, active only when config.json names require_read. A Write/Edit, or a shell write the guard resolves, to a path matching a rule's writes globs (and none of its except globs) is refused until the rule's read file has been Read since the human's last message. The human's message is found by origin.kind == human; a record with no origin falls back to a plain user message that is not meta, a compaction summary, a tool result, or a task notification. It fails open when the transcript cannot be read.",
+      "consequence": "nothing changes for a project that does not set require_read. One that does sees writes refused until the agent reads the named file, once per human message.",
+      "why_it_qualifies": "a project that adds the key gets refusals it never had. Reported from gravity_brew, where the human had to keep asking for the project's design rules to be followed; their hand-rolled gate also re-demanded the read after every task notification, which this one does not."
+    },
+    {
+      "seq": 80,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "stopcheck announced-work: in-flight work no longer excuses on its own",
+      "change": "A background task (running or pending) or a session cron used to excuse an announce-then-stop just by being listed, and only running tasks counted. Now in-flight work excuses the stop only when the lines after the last announcement say the work waits on it (once/when/after ... finishes, completes, lands, comes back; still running; in the background). A block lists what was in flight. session_crons is forwarded to stop triggers. Every allow prints its reason and the first 80 characters of the judged text, and the trigger log line now records a passing trigger's stdout as its detail.",
+      "consequence": "a project with stopcheck attached sees blocks on turn-ends it used to allow: a closing announcement while a long-lived task (a device run, a server, a Monitor) is listed, with no words saying the work waits on it. Such a turn now ends only once the closing lines say it waits on a task. Pending tasks and session crons now count as in flight.",
+      "why_it_qualifies": "turn-ends that used to pass now block. Reported from gravity_brew (sid 8af6d41d, 2026-11-09): 'Next I'm picking up the walkthrough fixes:' ended the turn while flutter runs and Monitors were listed as running, and the human had to say 'Harden the stop'."
+    },
+    {
+      "seq": 81,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "watchdog: background subagents hold the ring",
+      "change": "The watchdog now reads background_tasks from the Stop payload. While it lists a running or pending subagent or workflow whose own transcript (subagents/agent-<id>.jsonl, or any file under the session's subagents/ or workflows/ when no id matches) was written in the last 30 minutes, the watchdog holds instead of ringing, re-checking every idle_sec, and stands down quietly when the session's transcript grows. Silence past the bound (env WATCHDOG_HARNESS_QUIET_SEC) ends the hold with a ring that has a new 'subagents' line naming the tasks. The same hold runs before a page at the ring cap. Shell and monitor tasks never hold.",
+      "consequence": "a mandated run that ends its turn with background subagents in flight is no longer rung while they work. A run whose listed subagents went silent for 30 minutes, or whose subagent transcripts cannot be found, is rung as before, now with the reason.",
+      "why_it_qualifies": "fewer rings in a case that used to ring. Reported from gravity_brew (2026-11-10 ~00:40): a mandate bound and six background subagents running, and the watchdog rang twice while the project's waiting probe, which tracks Crawlers rather than this session's subagents, said not waiting."
+    },
+    {
+      "seq": 82,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "stopcheck announced-work: a closing leftovers list is judged too",
+      "change": "The check now also reads a leftovers section anywhere in the closing message: a line of its own labelled 'Not done yet:', 'Still to do:', 'Still open:', 'Remaining:', 'Outstanding:', 'Follow-ups:', 'To do:', 'Open items:', 'Left for a later pass:' and the like (with a colon, or as a heading or a whole bold line). Each item under it must hand back (a question, 'needs your call', 'waiting on <who>'), name a blocker ('blocked on <fact>'), say it is out of scope, or wait on work in flight; 'nothing' and 'none' count as nothing left. A hand-back after the last section excuses all of it. A block names each item that does none of those. An allow's logged reason now carries both verdicts.",
+      "consequence": "a project with stopcheck attached sees blocks on turn-ends it used to allow: a closing list of work not done in which some item gives no reason that needs anyone else. One human-owned item no longer excuses a doable one beside it. A turn ends once each item is done, given its blocker, or handed back.",
+      "why_it_qualifies": "turn-ends that used to pass now block. Reported from gravity_brew (sid 8af6d41d, 2026-11-10): after a mandate --clear, a closing '**Not done yet:**' over three bullets, two of them work the agent could do itself, was allowed as 'no announced work', and the human called it an unintentional stop."
+    },
+    {
+      "seq": 83,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "write guard: rm -rf under a mandate (a cleared mandate, and the rm-rf hatch)",
+      "change": "The recursive+force rm refusal now counts a mandate as live only while it is active (and not parked); it used to read the mandate's text alone, which survives `mandate --clear`. And the remedy it has always printed, `authorize --path rm-rf --reason \"..\"`, now works: such a grant buys one recursive delete, announced as AUTHORIZATION SPENT and logged as authorized_rmrf with the command. The gh outward-write hatch and this one now share one named-hatch consumer; the gh hatch's behaviour and log line are unchanged.",
+      "consequence": "a session whose state carries a cleared mandate no longer has rm -rf refused. One with a live mandate and an rm-rf grant has one delete allowed and the grant spent. A grant recorded before this change under that name is spendable now, so check `status` for one you no longer mean.",
+      "why_it_qualifies": "refusals that used to fire now allow. Reported from showrunner (2026-11-10): a mandate cleared on 2026-09-03 still triggered 'while a MANDATE is live', and the printed authorize was recorded and never consulted, with the human present and approving the delete."
+    },
+    {
+      "seq": 84,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "write guard: parses under bash 5.3; the deploy refusal's hint prints correctly",
+      "change": "The deploy/publish refusal's example `<verb> --<option> \"$(cat <file>)\"` had unescaped quotes that closed the message string, leaving a real command substitution. bash 5.3 could not parse guard-writes-impl.sh at all, so the write guard failed open (\"THE WRITE GUARD IS NOT RUNNING\") on every tool call for anyone whose bash on PATH is 5.3. bash 3.2 parsed it and ran the substitution, so every deploy refusal printed \"\" in place of the example and a syntax error on stderr. Both the quotes and the dollar are now escaped.",
+      "consequence": "a machine whose bash on PATH is 5.3 gets a working write guard again, so writes that were unchecked are now checked and refused where the rules say so. On bash 3.2 nothing changes except that the deploy refusal's hint now reads as written.",
+      "why_it_qualifies": "refusals that were not happening (the guard was failing open) now happen. Reported in #147 by the drops owner agent after `brew install bash` put 5.3.20 first on PATH; reproduced here against a bash 5.3 built from source."
+    },
+    {
+      "seq": 85,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "watchdog: a reply that only records and looks no longer re-arms the ring cap",
+      "change": "The ring cap stands the watchdog down after 3 consecutive UNPRODUCTIVE rings, and any reply containing a tool call counted as productive. Now each tool call is classed as acting, bookkeeping (game_loop checkpoint, status, trans, note, --help, including through cd, assignments, a printf/echo notes file and pipes) or looking (Read/Grep/Glob, or read-only shell such as ls, cat, tail, wc, grep, ps, find without -delete/-exec, with no redirect into a file). A reply that acted counts as work; one that only looked is research and counts as work as before; one that did bookkeeping and otherwise only looked does not count. Any other game_loop verb (mandate, arm), any write, and any command that cannot be parsed still count as work.",
+      "consequence": "a mandated session whose open work is all the human's, answering each ring with the checkpoint the Stop gate asks for, is now rung at most 3 times and then stood down (and the human paged once, where notify is configured). It used to be rung indefinitely, each ring a paid turn.",
+      "why_it_qualifies": "fewer rings, and a stand-down and page where there was none. Reported from wholesale-command-station (wcs, session 3f1fb7df, 2026-11-11): nine rings in six minutes, each answered with a checkpoint. Then found in game_loop's own transcript c9156a5d (2026-09-02) by showrunner-code-owner's research: about 220 rings in one turn, each answered with a poll of a running sweep plus a 'No change.' checkpoint."
+    },
+    {
+      "seq": 86,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "watchdog and require_read: a typed message is recognised under SRCode and when sent mid-turn",
+      "change": "Both now use one classifier (_is_human_record, twinned in bin/watchdog). An origin decides when present; a user record WITHOUT one counts as the human's unless it is meta, a compaction summary, a tool result, a task-notification body or the \"[Request interrupted by user\" marker. A queued_command attachment with commandMode \"prompt\" (Send now) counts on its own origin and isMeta. The watchdog used to require origin.kind == \"human\", and treated a transcript with no origin marks at all as could-not-tell, which it read as answered.",
+      "consequence": "under SRCode, a question asked at the desk now ends when Jonah types, and the watchdog resumes ringing an idle mandated session after that; before, the question held it quiet on that session indefinitely. A Send-now answer ends the wait too. require_read's \"since the last human message\" boundary now also moves on a Send-now message, and no longer on the interrupt marker.",
+      "why_it_qualifies": "a wait that never ended now ends, and rings resume after it. Found 2026-11-12 from showrunner-code-owner's reading of an SRCode transcript: Jonah's typed messages carry no origin there, while peer wakes and task notifications do."
+    },
+    {
+      "seq": 87,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "watchdog (Slack): only a reply in the question's thread answers an armed question",
+      "change": "While a Slack-paged arm is live, the watchdog reads the question's thread and the channel. A reply in the thread is the answer, as before: the arm is cleared and the answer delivered. A top-level channel message used to count as the answer too; now it wakes the session labelled as not a reply, is marked seen (slack_seen) so it is not delivered twice, and the question stays armed. Delivered messages carry their ts, and `game_loop notify --thread <ts>` replies in that thread.",
+      "consequence": "a human who answers at the channel's top level, not in the thread, no longer clears the arm: the session sees the message and must decide whether it answers the question. An unrelated top-level message no longer silently ends a question.",
+      "why_it_qualifies": "an answer that used to clear an arm no longer does. Reported from wholesale-command-station (wcs, 2026-11-12): the human's top-level \"Testing\" was delivered as the answer to \"Did Tennessee approve the resubmitted registration before you signed?\" and cleared the arm."
+    },
+    {
+      "seq": 88,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "watchdog (Slack): an opt-in listener for a stood-down mandated run",
+      "change": "With \"listen\": true under \"slack\" in notify.json, the watchdog no longer goes silent when it stands a mandated run down at the ring cap with nothing armed. It keeps reading the channel every reply_poll_sec, and a human top-level message posted after listening started wakes the session with the message and its ts, resets the ring count, and is marked seen (slack_listen_seen). It stops when the transcript grows, an arm appears, a newer watchdog supersedes it, or the mandate ends. Off by default.",
+      "consequence": "a project that sets \"listen\": true can reach an idle mandated run from Slack after the watchdog has stood down; each poll is one Slack read, and any channel member's message wakes the run. Projects that do not set it see no change.",
+      "why_it_qualifies": "a new way for a session to be woken. Requested from wholesale-command-station (wcs, 2026-11-12), where the human meant to use the channel overnight and nothing read it with no arm live; enabled opt-in per project by Jonah's decision the same day."
+    },
+    {
+      "seq": 89,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "watchdog (Slack listen): read the channel at every idle check, not only after the stand-down",
+      "change": "With \"listen\": true, the watchdog now reads the channel at every idle check of a mandated run with nothing armed, before it would ring, and a human message after the watermark is delivered in place of the ring. The watermark (slack_listen_seen) starts the first time the watchdog sees listening on, not at the stand-down. Channel messages the arm's poll delivers advance it too, so none is delivered twice.",
+      "consequence": "a human message sent while the ring count is still below the cap now reaches the run at the next idle check; under #212 it was not read until a stand-down, and its watermark began after the message, so it was never delivered.",
+      "why_it_qualifies": "a message that was dropped is now delivered. Found by wcs's end-to-end test of #212 (2026-11-12): Jonah posted \"Testing\" at 18:14:24 while rings were counting after the upgrade's own commit reset them, and nothing woke the run."
+    },
+    {
+      "seq": 90,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "watchdog (Slack listen): the stand-down listener stops only when the session takes a turn",
+      "change": "The listener that keeps reading the channel after a stand-down used to stop as soon as the transcript grew at all. It now settles first (as the ring path does) and stops only when an assistant record or a message the human typed appears after the point it started; turn-duration, api-request, hook and queue records do not count.",
+      "consequence": "after a stand-down, a human Slack message reaches the idle run within one reply_poll_sec instead of waiting for the next turn-end. Under #213 the listener quit about 20 s after starting, on the idle turn's own tail records.",
+      "why_it_qualifies": "a wake that arrived ~55 minutes late now arrives on time. Reported by wcs (2026-11-12): after stand-downs at 18:50 and 19:03 the listener quit on 'transcript grew', and Jonah's 19:51 message was delivered only at the next turn-end."
+    },
+    {
+      "seq": 91,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "authorize: a second grant for the same thing in one session is refused without --again",
+      "change": "authorize now refuses a grant when this session already holds one for the same thing (the same MCP tool, the same named grant such as rm-rf or a gh verb, or the same path), unless it carries --again \"<why a standing allowance is wrong here>\". The refusal names that family's standing remedy (mcp_trusted_servers or mcp_standing_writes, allow_write_roots, or --uses N where none exists). --again is logged as authorize_again with the why. The existing reason-match notice still prints, as a notice.",
+      "consequence": "an agent that used to buy the same per-use grant over and over is stopped at the second one and must either put the standing remedy to the human or record why not. A first grant, a different tool, and the same tool in another session behave as before.",
+      "why_it_qualifies": "a new refusal. Proposed by showrunner-code-owner (2026-11-13) after eight identical gh grants in one session; Jonah: \"I built that in so you could make the decision on the first one you did, not N number.\""
+    },
+    {
+      "seq": 92,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "watchdog: a reply that only reads (including an MCP read) no longer re-arms the ring cap",
+      "change": "After a ring, only a tool call that ACTS counts as work. A reply that only reads (Read, Grep, read-only shell, or an MCP tool whose verb is a read: read, get, list, search, owed, check, status...) now counts as unproductive, as a text-only or checkpoint-only reply already did. An MCP call that acts (say, add, create, merge...) still counts as work. #208 had counted a look-only reply as research.",
+      "consequence": "a mandated session that answers its rings by checking an inbox, PRs or a log is now stood down after 3 rings (and the human paged once, where notify is configured) instead of being rung every idle check. A session that actually does something after a ring is unaffected.",
+      "why_it_qualifies": "fewer rings, and a stand-down where there was none. Reported twice: wcs (2026-11-12) polling with mcp__llm_chat__read, and showrunner-code-owner (2026-11-13), an event-driven owner mandate whose replies checked for new PRs."
+    },
+    {
+      "seq": 93,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "mandate --wake-check: a declared, checkable wake path holds an idle watchdog",
+      "change": "New: `mandate --wake-check pid:<file>|slack` (repeatable; `none` clears). While every declared path is alive (the pid in the file is a running process; notify's listener is on) and `llm_chat owed` lists nothing, the watchdog holds an idle mandated session instead of ringing it, re-checking every idle_sec. A dead waker or an owed reply ends the hold and rings, with a new 'wake path' line naming why. Without --wake-check nothing changes.",
+      "consequence": "an agent whose mandate's work arrives by event (PRs, chat, mail) and that declares its waker is no longer rung between events. One that declares a waker which then dies is rung, with the reason.",
+      "why_it_qualifies": "fewer rings for sessions that opt in, and a new ring reason. Asked by showrunner-code-owner (2026-11-13/14) for an event-driven owner mandate; Jonah, 2026-11-14: the agent should set its watchdog up \"in a way that it is only getting woken up when it actually needs something\"."
+    },
+    {
+      "seq": 94,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "limits probe: read the usage windows from a headless run's rate_limit_event",
+      "change": "The opt-in limit probe (limits.probe.enabled) no longer renders a status line in a pty. It runs one headless `claude -p` turn with hooks off and no MCP servers, and reads the usage windows from the stream-json rate_limit_event (utilization becomes used_percentage, resetsAt becomes resets_at). context_window is now null in a probe reading. A run that returns no rate_limit_event exits 1; a missing binary, a failure or a timeout (GAME_LOOP_PROBE_WAIT_SEC, default 90) exits 2.",
+      "consequence": "a probe costs about 26k input tokens instead of about 64k, measured 2026-11-16. A probe reading no longer carries a context-window figure; the live status line still does.",
+      "why_it_qualifies": "a cheaper probe and a changed reading shape for projects that opted in. #146; the owner decided under Jonah's delegation (2026-11-16): \"make the decisions that are best for our users\"."
+    },
+    {
+      "seq": 95,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "commit gate: a --no-verify commit is recorded with what it still owed; status counts them",
+      "change": "A `git commit --no-verify` into this project, through the Bash tool, is still allowed. The write guard now asks `verify --check` about the set that commit carries and appends commit_gate_bypassed to log.jsonl: verdict owed / nothing-owed / undetermined, the stale rules, the scope and the session. `status` has a new `bypass` line in COVERAGE: the count over the last 7 days, how many still owed a check, and the latest one's rules. It says 'none recorded' when there were none, and UNKNOWN when the log cannot be read.",
+      "consequence": "nothing is refused that was not refused before. A --no-verify commit costs one `verify --check` (timestamps only, no checks run), and how often the gate is walked past now shows in every status.",
+      "why_it_qualifies": "the refusal has always offered --no-verify \"to skip it on the record\", and no record was kept. Agreed with showrunner (2026-11-09), who measured 6 of 102 bypasses straight after a refusal and 48 pre-emptive. Not seen: a commit from a terminal or a script, or one whose target a variable builds."
+    },
+    {
+      "seq": 96,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "verify: evidence is dated from when its checks STARTED",
+      "change": "`verify` stamps each rule it ran with the time the run started, not the time it finished. A file in scope edited while the checks ran is now newer than its evidence, so `verify --check` and the commit gate refuse it until it is checked again.",
+      "consequence": "editing a gated file during its own verify (a long suite, a second session) now owes another run where it used to pass. Nothing that was refused before is allowed now.",
+      "why_it_qualifies": "a refusal now fires where the gate used to pass silently. Found 2026-11-16: test/run.py was edited during its own six-minute verify, and the old stamp would have let the commit carry content no check had seen."
+    },
+    {
+      "seq": 97,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "worktree: a differing LEDGER.md no longer hides a drifted script",
+      "change": "`worktree --porcelain` checks every rule, could-not-tell and harness-script finding before any notes finding. A tree whose LEDGER.md differs and whose script differs now answers code-drifted (exit 1) instead of notes-drifted (exit 3). The notes detail names the files that differ and mentions config.local.json only when it does, and for config.local.json `local_override.keys` names each differing key (lists as only_here / only_there entries; an unreadable copy as unparsed).",
+      "consequence": "an orchestrator that blocks on exit 1 now blocks a tree whose script drifted while its ledger also differed, which it used to integrate. A ledger-only difference is unchanged: notes-drifted, exit 3.",
+      "why_it_qualifies": "a verdict that used to warn now blocks. Found 2026-11-16 by reproducing it while adding the key diff showrunner asked for; ledgers differ between trees as a matter of course, so it was the usual case."
+    },
+    {
+      "seq": 98,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "write guard: showrunner's --<prose>-file - heredoc is text, and an unknown reader's refusal says so",
+      "change": "A heredoc fed to `showrunner ... --reason-file -` (or --title, --who, --stale-proof-reason, --note, --prompt) is treated as data, like `git commit -F -`. A refusal caused by a heredoc read by any other program the guard does not know now says so, and names `cat > <file>` as the way through instead of leaving `authorize` as the only route shown.",
+      "consequence": "a Crawler's close report that names a path with a placeholder like <tree>/... is no longer refused. A heredoc fed to an unknown program is still refused; only its sentence changed.",
+      "why_it_qualifies": "a command that was refused is now allowed. Reported by showrunner 2026-11-16; showrunner's cli.py _resolve_prose read to confirm those flags only read stdin as text."
+    },
+    {
+      "seq": 99,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "harden --rung / the harden trigger payload",
+      "change": "`harden --rung` takes only 1-6 and records it as an int, in the log and in the harden trigger payload (it was a free string: \"3\"). Anything else is refused before a record is written, and a cost-ladder value like T0 is refused with a line saying which ladder is which. The payload gains `artifact_relative`: the artifact paths relative to the repo, null for a path outside it, beside the absolute `artifact` list, which is unchanged.",
+      "consequence": "a harden trigger that compared rung to a string (`rung == \"3\"`) now sees an int; one that formats it or calls int() is unaffected. `--rung T0`, `--rung two` or `--rung 7` now fail with exit 2 and record nothing. Log records written before this keep their strings.",
+      "why_it_qualifies": "a value type in a payload consumers read changes, and input that was accepted is refused. Reported by llm_chat and wcs in the 2026-11-18 hardened-learnings harvest (each found the string rung and absolute paths from a captured payload); wcs's log holds two rung \"T0\" records."
+    },
+    {
+      "seq": 100,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "limitgate hook (Bash): the shell gate, first check piped-verdict",
+      "change": "The limitgate PreToolUse hook now refuses a Bash command that pipes a test/check/build runner (pytest, test/run.py, npm test, cargo test, flutter analyze, make, ...) into tail, head or grep, because the pipeline then exits with the filter's status and a failing run reads green. It is quiet when pipefail or PIPESTATUS is used, when the output goes to a file first, and when the runner only appears in quoted text, a heredoc body, or as an argument. Running the IDENTICAL command again within 10 minutes passes with a notice; that override is logged (shell_gate_override) and each refusal is logged (shell_gate_block). status COVERAGE gains a `shell` line counting both per check.",
+      "consequence": "`pytest | tail -5` and its kin are refused once, with the reason and two rewrites (`> file; echo $?; tail file`, or `set -o pipefail`). An agent that means it repeats the command and it runs. No settings change or reload: the hook was already registered. A project's own piped-verdict trigger now duplicates this check.",
+      "why_it_qualifies": "a Bash call that ran before is now refused on its first attempt. Reported by three projects in the 2026-11-18 hardened-learnings harvest (llm_chat's piped-verdict trigger, lamp, wcs), each with a private guard for it."
+    },
+    {
+      "seq": 101,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "Stop gate: the cleared-then-announced check",
+      "change": "The Stop gate's check for a turn-end that clears the mandate and then announces more work crashed instead of refusing: it returned its explanation and its log record in swapped positions, the hook raised a TypeError and exited 1, and Claude Code treats exit 1 as non-blocking. It now refuses (exit 2) with the explanation, and logs stop_cleared_then_announced.",
+      "consequence": "Clearing a mandate and ending on \"I'll start on that now\" is now refused, where before it silently passed with a traceback in the hook log. Do the announced work or hand the turn back. A session that relied on the pass was relying on a crash.",
+      "why_it_qualifies": "a turn-end that went through before is now refused. Found while testing the reflexive-ask stop check, 2026-11-18."
+    },
+    {
+      "seq": 102,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "write guard: inline interpreter programs",
+      "change": "The write guard now reads the program an inline interpreter is handed (python3 -c, python3 - fed a here-doc, node -e, ruby -e, perl -e) in that program's own grammar: Python with ast, the other three against a table of their write calls. A literal path its write calls name is judged by the same rules as any shell target. Such a write outside the allow roots is refused once; the identical command repeated within 10 minutes passes and is logged (shell_gate_override, check interpreter-write). A policy file written this way takes the policy refusal, which only authorize clears. A Python here-doc body that parses is no longer scanned as shell.",
+      "consequence": "Two directions. NEWLY REFUSED: a python3 -c or here-doc program that writes a literal path outside the repo, which used to pass unseen; repeat the identical command to go through if the reading is wrong. NEWLY ALLOWED: a parseable Python here-doc whose text merely looks like a redirect (a comment such as `# echo q > ~/x`, a comparison), which used to be refused as shell (#114). A write whose path is built at runtime, or a body that does not parse, now gets a warning naming it instead of silence.",
+      "why_it_qualifies": "commands that passed are now refused, and commands that were refused now pass. Shortlist item 2 of the 2026-11-18 harvest (llm_chat's write-through-interpreter trigger) and #114's measured false refusals."
+    },
+    {
+      "seq": 103,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "sessionstart: a tools index on every source",
+      "change": "The SessionStart context now ends with a tools index: one line per verb (`verb — purpose`), without hook verbs. A session in a linked worktree gets the worker index (17 verbs, about 1.6k characters); any other session gets the lead index (32 verbs, about 2.8k characters). It is printed on every source, compact included. The same list is `game_loop guide --index [--role worker|lead]`; `guide --json` gains a top-level \"index\": true and per-verb \"hook\" and \"roles\" fields.",
+      "consequence": "Every session start and every compaction costs about 400 to 700 more tokens of context. In exchange, an agent that lost its habits in a compaction is shown the verbs it has. The opt-out is the existing one, \"session_start\": false in .game_loop/config.json, which turns off the whole entry point.",
+      "why_it_qualifies": "an existing hook now costs more on every session. Jonah via wbot, 2026-11-19 (SupposedlySam/showrunner_code#138): agents drift back to default habits after a compaction instead of using the tools."
     }
   ],
   "schema": 1

@@ -1,27 +1,5 @@
 {
   "hooks": {
-    "PostCompact": [
-      {
-        "hooks": [
-          {
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.game_loop/bin/game_loop sessionstart",
-            "statusMessage": "game_loop: rehydrating the loop",
-            "timeout": 20,
-            "type": "command"
-          }
-        ]
-      },
-      {
-        "hooks": [
-          {
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.showrunner/hooks/whoami.sh",
-            "statusMessage": "showrunner: what is this session?",
-            "timeout": 20,
-            "type": "command"
-          }
-        ]
-      }
-    ],
     "PreToolUse": [
       {
         "hooks": [
@@ -99,6 +77,17 @@
           }
         ],
         "matcher": "Bash"
+      },
+      {
+        "hooks": [
+          {
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.game_loop/bin/game_loop crongate",
+            "statusMessage": "game_loop: is this a recurring self-ping?",
+            "timeout": 10,
+            "type": "command"
+          }
+        ],
+        "matcher": "CronCreate"
       }
     ],
     "SessionStart": [
@@ -121,6 +110,18 @@
             "type": "command"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "asyncRewake": true,
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.showrunner/hooks/github-waker.sh session-start",
+            "statusMessage": "showrunner: watching GitHub for activity",
+            "timeout": 604800,
+            "type": "command"
+          }
+        ],
+        "matcher": "startup|resume"
       }
     ],
     "Stop": [
@@ -129,7 +130,7 @@
           {
             "command": "\"$CLAUDE_PROJECT_DIR\"/.game_loop/bin/game_loop stopgate",
             "statusMessage": "game_loop: is this turn-end earned?",
-            "timeout": 10,
+            "timeout": 120,
             "type": "command"
           },
           {
@@ -147,6 +148,28 @@
             "command": "\"$CLAUDE_PROJECT_DIR\"/.showrunner/hooks/inert-crawler-gate.sh",
             "statusMessage": "showrunner: is a Crawler waiting on a message?",
             "timeout": 30,
+            "type": "command"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "asyncRewake": true,
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.showrunner/hooks/github-waker.sh",
+            "statusMessage": "showrunner: watching GitHub for activity",
+            "timeout": 604800,
+            "type": "command"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "asyncRewake": true,
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.showrunner/hooks/crawler-waker.sh",
+            "statusMessage": "showrunner: watching for a Crawler that needs you",
+            "timeout": 604800,
             "type": "command"
           }
         ]

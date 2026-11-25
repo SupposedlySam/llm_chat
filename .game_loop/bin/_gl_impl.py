@@ -120,16 +120,102 @@ PINNED_MARK = "PINNED"   # written into a pinned checkout by `game_loop self --p
 PINNED_DIRNAME = ".game_loop_self"   # where `self --pin` puts it, inside the repo, gitignored
 
 
+def sanitize_session(sid):
+    """A session id becomes a directory name — keep it to safe characters, bounded length."""
+    if not isinstance(sid, str) or not sid.strip():
+        return None
+    return re.sub(r"[^A-Za-z0-9._-]", "-", sid.strip())[:64]
+
+
+def env_session():
+    """The session id visible to a CLI invocation (agent-run Bash exports it).
+
+    GAME_LOOP_SESSION set-but-empty is a deliberate opt-out: it targets the repo-global legacy
+    state even inside a Claude session (how a leftover pre-per-session mandate gets cleared).
+    """
+    if "GAME_LOOP_SESSION" in os.environ:
+        return os.environ["GAME_LOOP_SESSION"]
+    return os.environ.get("CLAUDE_CODE_SESSION_ID")
+
+
 def refuse_home(msg):
     """A home that cannot be trusted is refused, never guessed. Stderr + exit 2, before any work."""
     sys.stderr.write(msg + "\n")
     raise SystemExit(2)
 
 
+def session_home(code_root):
+    """Where this session's RECORD is kept, when this code is a worktree's copy and the session is the
+    main checkout's: that checkout's .game_loop/. Else None.
+
+    A WORKTREE CARRIES ITS OWN .game_loop/, provisioned there for the Crawler that runs in it, and
+    that Crawler's record belongs in it. An orchestrator whose hooks run from the MAIN checkout can
+    still `cd` into that worktree to land a merge, and `./.game_loop/bin/game_loop` is then the
+    worktree's copy, which took its own directory as home. Reported 2026-10-29, five merges in a day:
+    `attribute --merge` printed "✓ ATTRIBUTED" into the worktree's state, the commit gate read the
+    main checkout's, and all 46 files were listed as never edited. The same path puts any verb's
+    record where the hooks never look: a `checkpoint` the stop gate cannot see, a `claim` that is not
+    there after compaction.
+
+    THE EVIDENCE IS THE WRITE GUARD'S INVOCATION MARK, because only a hook leaves it, and a hook runs
+    from the home that owns the session. "A session directory exists" would not do: a verb run by the
+    wrong path creates one, so a directory is what this defect leaves behind, and a Crawler that once
+    ran the main checkout's binary would be pulled out of its own tree for good.
+
+    ONE RECORD MOVES, THE ONE THAT WAS ALWAYS THE MAIN'S. Session state stays per-tree as limits_file
+    sets out; nothing here shares a Crawler's state with anyone.
+
+    ONLY THE RECORD MOVES, NEVER THE TREE (#138, #139). This used to return a new HOME, so ROOT and
+    REPO_ROOT followed the session too, and every question about the tree answered for the wrong one.
+    showrunner's spawn runs a new worktree's `worktree --porcelain` with the orchestrator's session id
+    in its environment; the copy answered for the main checkout, the main checkout is not a linked
+    worktree, and every spawn was refused for a day. The same move made `pin_file_drift` read a
+    worktree's own code as a pinned copy, because CODE_ROOT != ROOT is how a pin is recognised. So
+    the caller binds the answer to RECORD_ROOT, which only the record follows: sessions/ and log.jsonl
+    (gates read a session's log lines back by sid), plus the path space of anything written into
+    that record (RECORD_REPO). Rules, config and identity stay the tree's own.
+
+    PERFORMANCE: every verb passes through here, and outside a linked worktree this is one isfile.
+    It reads the .git file rather than asking git, because this runs before anything else does.
+
+    WHAT THIS MISSES: a session the write guard has never fired for has no mark, so it stays with
+    the copy it ran. A verb issued before that session's first guarded call lands locally, as before.
+    """
+    git_file = os.path.join(os.path.dirname(code_root), ".git")
+    sid = sanitize_session(env_session())
+    if not sid or not os.path.isfile(git_file):
+        return None
+    try:
+        with open(git_file) as f:
+            gitdir = f.read().strip()
+    except OSError:
+        return None
+    if not gitdir.startswith("gitdir:"):
+        return None
+    gitdir = os.path.normpath(os.path.join(os.path.dirname(git_file), gitdir[7:].strip()))
+    worktrees = os.path.dirname(gitdir)
+    common = os.path.dirname(worktrees)
+    # A submodule's .git is a file too, and it points under modules/, which is a different project.
+    if os.path.basename(worktrees) != "worktrees" or os.path.basename(common) != ".git":
+        return None
+    main = os.path.join(os.path.dirname(common), ".game_loop")
+    mark = os.path.join("sessions", sid, "write-guard-probe")
+    if (os.path.isfile(os.path.join(main, "config.json"))
+            and os.path.exists(os.path.join(main, mark))
+            and not os.path.exists(os.path.join(code_root, mark))):
+        sys.stderr.write("game_loop: this session's hooks run from %s, so its record is kept there "
+                         "and not in this worktree's copy. Questions about this tree still answer "
+                         "for this tree.\n" % main)
+        return main
+    return None
+
+
 def resolve_home(code_root, prog):
     """The .game_loop/ that owns identity and state, given the one the CODE lives in.
 
-    Unset  → the code's own directory (today's behavior, unchanged).
+    Unset  → the code's own directory. (A session the main checkout's hooks own keeps its RECORD
+             there even when it runs a worktree's copy, but that is RECORD_ROOT, not the home: see
+             session_home for why the two must not be one value.)
     Set    → it must exist and carry config.json, or this REFUSES. A silent fallback to __file__ is
              the whole trap: it would point every check at the pinned copy and report success.
     Set to the empty string → also refused. That is deliberately NOT the GAME_LOOP_SESSION
@@ -153,7 +239,7 @@ def resolve_home(code_root, prog):
                 f"    {HOME_ENV}=<project>/.game_loop {code_root}/bin/{prog} ...\n"
                 "  → `game_loop self` prints the hook wiring that sets it.")
         return code_root
-    home = os.path.abspath(os.path.expanduser(raw.strip())) if raw.strip() else ""
+    home =os.path.abspath(os.path.expanduser(raw.strip())) if raw.strip() else ""
     if home and os.path.isfile(os.path.join(home, "config.json")):
         return home
     refuse_home(
@@ -167,12 +253,16 @@ def resolve_home(code_root, prog):
         "entirely.")
 
 
-ROOT = resolve_home(CODE_ROOT, "game_loop")   # .game_loop/ — identity and state
-REPO_ROOT = os.path.dirname(ROOT)
-SESSIONS_DIR = os.path.join(ROOT, "sessions")
-LEGACY_STATE_F = os.path.join(ROOT, "state.json")   # no-session fallback (human terminal, old harness)
+ROOT = resolve_home(CODE_ROOT, "game_loop")   # .game_loop/ — this TREE's identity, rules and config
+REPO_ROOT = os.path.dirname(ROOT)             # the tree every question about "this tree" answers for
+# THE SESSION'S RECORD, which is not always the tree's: session_home says when and why. Pinned code
+# (GAME_LOOP_HOME set) is the main checkout's own wiring and is never redirected.
+RECORD_ROOT = (None if HOME_ENV in os.environ else session_home(ROOT)) or ROOT
+RECORD_REPO = os.path.dirname(RECORD_ROOT)    # the path space of repo-relative paths in that record
+SESSIONS_DIR = os.path.join(RECORD_ROOT, "sessions")
+LEGACY_STATE_F = os.path.join(RECORD_ROOT, "state.json")   # no-session fallback (human terminal)
 STATE_F = LEGACY_STATE_F                            # re-pointed by set_session()
-LOG_F = os.path.join(ROOT, "log.jsonl")
+LOG_F = os.path.join(RECORD_ROOT, "log.jsonl")
 CONFIG_F = os.path.join(ROOT, "config.json")
 INV_F = os.path.join(ROOT, "INVARIANTS.md")
 # THE FALLBACK, NOT THE ANSWER — read limits_file() below, which is account-scoped. This one is
@@ -224,24 +314,6 @@ VERSION_F = os.path.join(ROOT, "VERSION")     # the game_loop commit sha install
 UPDATE_CACHE_F = os.path.join(ROOT, ".update_cache.json")  # cached latest-sha lookup (gitignored)
 
 SESSION = None  # sanitized id of the session this invocation belongs to, or None
-
-
-def sanitize_session(sid):
-    """A session id becomes a directory name — keep it to safe characters, bounded length."""
-    if not isinstance(sid, str) or not sid.strip():
-        return None
-    return re.sub(r"[^A-Za-z0-9._-]", "-", sid.strip())[:64]
-
-
-def env_session():
-    """The session id visible to a CLI invocation (agent-run Bash exports it).
-
-    GAME_LOOP_SESSION set-but-empty is a deliberate opt-out: it targets the repo-global legacy
-    state even inside a Claude session (how a leftover pre-per-session mandate gets cleared).
-    """
-    if "GAME_LOOP_SESSION" in os.environ:
-        return os.environ["GAME_LOOP_SESSION"]
-    return os.environ.get("CLAUDE_CODE_SESSION_ID")
 
 
 def set_session(sid):
@@ -568,6 +640,23 @@ def logline(rec):
 
 
 REFUSED_EXIT = 3   # a GATE said no. 2 stays what argparse and unhandled errors produce (#91)
+REFUSED_TAIL = "GAMELOOP ✗ REFUSED — nothing was recorded."
+
+
+class _Parser(argparse.ArgumentParser):
+    """argparse, whose refusal ends on the refusal and reaches both streams.
+
+    Its own error() writes usage, then the message, to stderr only. The 400-char prose refusal is a
+    parser error with a long explanation, so `2>&1 | tail -2` showed two lines of advice and a
+    plain `| tail` showed nothing: flyby-owner's mandate and four checkpoints were all refused and
+    each read as recorded (2026-10-13). Same exit code as before, 2."""
+
+    def error(self, message):
+        body = "%s\n%s: error: %s\n%s\n" % (self.format_usage().rstrip(), self.prog, message,
+                                            REFUSED_TAIL)
+        sys.stdout.write(body)
+        sys.stderr.write(body)
+        sys.exit(2)
 
 
 def die(msg, code=REFUSED_EXIT):
@@ -591,6 +680,11 @@ def die(msg, code=REFUSED_EXIT):
     reading stderr.
     """
     text = "GAMELOOP ✗ " + msg
+    # THE LAST LINE IS THE REFUSAL (flyby-owner, 2026-10-13). A long reason ends on its explanation,
+    # and `| tail -1` is how agents read a command's outcome, so the line they saw was advice that
+    # reads like a note on a success. One agent worked for a day believing a mandate was bound.
+    if "\n" in msg:
+        text += "\n" + REFUSED_TAIL
     # BOTH STREAMS, which is what the reporter asked for and I first talked myself out of on
     # aesthetics. `2>/dev/null` is what anyone writes to keep a hook quiet, so a reason that lives
     # only on stderr is a reason a quiet hook discards — and a refusal nobody sees reads as success.
@@ -945,13 +1039,56 @@ TRIGGER_EVENTS = {
 }
 
 
-def load_triggers():
+# THE PROJECT'S TRIGGERS, TRACKED, beside the machine's own (reported from gravity_brew). triggers.json
+# is gitignored on purpose: it holds site wiring, local paths and sometimes a credential. That also
+# kept a project's RULES from reaching its other checkouts and every showrunner Crawler worktree, so
+# a stop check written for the project held on one machine only. triggers.shared.json is the
+# committed half: the same format, merged under the local file, and a local entry with the same
+# name REPLACES the shared one, so a machine can still override or switch off a project rule. The
+# override is reported by `status`, never silent, because a rule the team believes is running and
+# one machine has replaced is the same observable from that machine.
+TRIGGERS_SHARED_F = os.path.join(ROOT, "triggers.shared.json")
+
+
+def _read_trigger_file(path):
     try:
-        with open(TRIGGERS_F) as f:
+        with open(path) as f:
             d = json.load(f)
     except (OSError, ValueError):
         return {}
     return d if isinstance(d, dict) else {}
+
+
+def _trigger_name(t):
+    return t.get("name") if isinstance(t, dict) and isinstance(t.get("name"), str) else None
+
+
+def trigger_overrides():
+    """[(event, name)] for every shared entry a local entry of the same name replaces."""
+    shared, local = _read_trigger_file(TRIGGERS_SHARED_F), _read_trigger_file(TRIGGERS_F)
+    out = []
+    for ev, sl in shared.items():
+        ll = local.get(ev)
+        if not (isinstance(sl, list) and isinstance(ll, list)):
+            continue
+        local_names = {_trigger_name(t) for t in ll} - {None}
+        out += [(ev, n) for n in (_trigger_name(t) for t in sl) if n in local_names]
+    return out
+
+
+def load_triggers():
+    """The shared file's entries, then the local file's, per moment; local wins on a name."""
+    shared, local = _read_trigger_file(TRIGGERS_SHARED_F), _read_trigger_file(TRIGGERS_F)
+    out = {}
+    for ev in list(shared) + [e for e in local if e not in shared]:
+        sl = shared.get(ev) if isinstance(shared.get(ev), list) else None
+        ll = local.get(ev) if isinstance(local.get(ev), list) else None
+        if sl is None and ll is None:
+            out[ev] = local.get(ev, shared.get(ev))   # a comment key, kept as it was
+            continue
+        local_names = {_trigger_name(t) for t in (ll or [])} - {None}
+        out[ev] = [t for t in (sl or []) if _trigger_name(t) not in local_names] + (ll or [])
+    return out
 
 
 def triggers_for(event):
@@ -959,7 +1096,24 @@ def triggers_for(event):
     return [t for t in e if isinstance(t, dict) and t.get("command")] if isinstance(e, list) else []
 
 
-def _run_trigger(s, t, event, payload, default_timeout=20.0):
+
+# A FAILURE SAYS WHY AT THE END. A command that prints progress and then fails puts its reason on
+# its last lines, and a trigger that reports on stdout (lamp's publish trigger does, by design) has
+# nothing on stderr at all. The headline used to say only "exited 1 with nothing on stderr", true and
+# useless: on 2026-11-10 the reason (lamp's registry was written by another agent mid-publish, run
+# it again) sat 2,800 lines below that headline, after the whole of game_loop's own suite, and the
+# owner reran the publish by hand without having read it. The head of such output is where it
+# STARTED; the tail is the verdict.
+_TAIL_LINES = 3
+_LONG_TRIGGER_OUTPUT = 40
+
+
+def _output_tail(text, n=_TAIL_LINES, width=300):
+    """The last `n` non-empty lines of `text`, joined with ' · ' and capped at `width`, or ''."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    return " · ".join(lines[-n:])[-width:]
+
+def _run_trigger(s, t, event, payload, default_timeout=20.0, max_timeout=None):
     """Run ONE attachment, record it, and report what happened. Raises nothing, ever.
 
     Returns (name, ran, code, body, err). `ran` is the distinction the `stop` moment lives on and
@@ -984,13 +1138,16 @@ def _run_trigger(s, t, event, payload, default_timeout=20.0):
     over_default = None
     if event == "stop" and timeout > default_timeout:
         over_default = (timeout, default_timeout)
+    # The stop budget (#133): what is LEFT of it, not the trigger's own number, bounds this run.
+    if max_timeout is not None and timeout > max_timeout:
+        timeout = max(1.0, max_timeout)
     # GAME_LOOP_SESSION rides along for the same reason the waiting probe gets it (#60): a
     # checkout can hold many concurrent sessions, and a trigger that cannot tell which one it is
     # speaking for cannot scope anything it reads or writes. Empty means UNKNOWN -- the legacy
     # repo-global paths -- never a session whose name is the empty string.
     env = dict(os.environ, GAME_LOOP_EVENT=event, GAME_LOOP_ROOT=ROOT, GAME_LOOP_REPO=REPO_ROOT,
                GAME_LOOP_SESSION=SESSION or "",
-               GAME_LOOP_SESSION_DIR=(os.path.join(ROOT, "sessions", SESSION) if SESSION
+               GAME_LOOP_SESSION_DIR=(os.path.join(SESSIONS_DIR, SESSION) if SESSION
                                       else ""))
     ran, code = True, None
     _t0 = time.time()
@@ -1008,7 +1165,10 @@ def _run_trigger(s, t, event, payload, default_timeout=20.0):
         if timeout > 0 and _spent >= timeout * 0.75:
             near_cap = (_spent, timeout)
         if code != 0 and not err:
-            err = f"exited {code} with nothing on stderr"
+            # 150 so the whole headline fits the 200-character detail the log and state keep.
+            _tail = _output_tail(body, width=150)
+            err = (f"exited {code} with nothing on stderr; its output ends: {_tail}" if _tail
+                   else f"exited {code} with nothing on stderr or stdout")
     except subprocess.TimeoutExpired:
         ran, body, err = False, "", f"timed out after {timeout:.0f}s"
     except Exception as exc:  # noqa: BLE001 — see below; the promise above has to be true
@@ -1035,8 +1195,11 @@ def _run_trigger(s, t, event, payload, default_timeout=20.0):
         body = (body + "\n" + _margin) if body else _margin
     rec = s.setdefault("triggers", {}).setdefault(name, {})
     rec.update({"event": event, "at": now(), "ok": ok, "detail": (err or body)[:200]})
+    # The LOG carries what the state record carries. It used to log stderr only, so an attachment
+    # that passed with a reason on stdout logged `"detail": ""`, and gravity_brew could not tell
+    # after the fact why `stopcheck announced-work` had let a stall through.
     logline({"kind": "trigger", "name": name, "event": event, "ok": ok,
-             "detail": (err or "")[:200]})
+             "detail": (err or body)[:200]})
     return name, ran, code, body, err
 
 
@@ -1092,7 +1255,12 @@ def fire_triggers(s, event, payload):
             # Loud, and it says the verb still stands — otherwise the next reader assumes it didn't.
             lines.append(f"  ✗ {name} FAILED — {err or 'no detail'}")
             if body:
-                lines.extend("     " + l for l in body.splitlines())
+                _bl = body.splitlines()
+                lines.extend("     " + l for l in _bl)
+                # A LONG OUTPUT PUSHES THE HEADLINE OUT OF SIGHT, so its verdict is repeated where
+                # the reader is: at the bottom, beside the line saying the work still stands.
+                if len(_bl) > _LONG_TRIGGER_OUTPUT:
+                    lines.append(f"     ✗ {name} failed; above, it ended with: {err}")
             lines.append(f"     (the {event} itself stands; a trigger never blocks the work)")
     return lines
 
@@ -1226,6 +1394,29 @@ def authorizations_report(s):
     return L
 
 
+
+def wake_checks_from(values):
+    """Validate --wake-check values: pid:<file> or slack, or `none` to clear. Dies on a bad one."""
+    out_ = []
+    for v in values or []:
+        v = str(v).strip()
+        if v == "none":
+            return []
+        if v == "slack":
+            if not (notify and notify.listens()):
+                die('--wake-check slack needs Slack listening on: "listen": true under "slack" in '
+                    "notify.json, with a bot token that can read the channel.")
+            out_.append(v)
+        elif v.startswith("pid:") and v[4:].strip():
+            out_.append("pid:" + v[4:].strip())
+        else:
+            die(f"--wake-check {v!r} is not a check the watchdog can run.\n"
+                "  pid:<file>   a waker's pid file, e.g. pid:.llm_chat/wake.pid or "
+                "pid:.showrunner/waker-owner\n"
+                "  slack        notify's channel listener\n"
+                "  none         clear the checks")
+    return out_
+
 def wake_path_report(s):
     """Say when a mandate is armed and NOBODY HAS SAID how an external signal reaches this run (#95).
 
@@ -1241,10 +1432,15 @@ def wake_path_report(s):
     m = s.get("mandate") or {}
     if not m.get("active") or m.get("parked"):
         return []
+    _wc = m.get("wake_checks") or []
+    _wcl = (["  wake checks: " + ", ".join(_wc) + " — while all are alive and nothing is owed, an "
+             "idle session is waiting and is not rung"] if _wc else [])
     if m.get("wake_path"):
         return ["", f"wake path (declared): {m['wake_path']}",
                 "  A DECLARATION, not a probe — nothing here has verified a signal actually lands."
-                ] + wake_landed_lines(s)
+                ] + _wcl + wake_landed_lines(s)
+    if _wc:
+        return ["", "wake path: none described in words"] + _wcl
     return ["", "⚠ MANDATE ARMED, AND NO EXTERNAL WAKE PATH IS RECORDED.",
             "  Every gate here fires from INSIDE this session — which is the thing that stops",
             "  working when the run goes quiet. If nothing outside can reach you, an inert run and",
@@ -1326,7 +1522,7 @@ def triggers_report():
     if not entries:
         return []
     s = load()
-    seen = s.get("triggers") or {}
+    seen = triggers_seen_anywhere(s)     # "in this tree" means the checkout, not this session
     lines = ["TRIGGERS — this project's own attachments to the loop:"]
     for ev, t in entries:
         name = str(t.get("name") or "(unnamed)")
@@ -1385,6 +1581,10 @@ def triggers_report():
         lines.append("      It cannot fire, and exit 0 is also what a satisfied guard does — so "
                      "broken and quiet")
         lines.append("      are the same observable from outside. → game_loop kinds")
+    for ev, name in trigger_overrides():
+        lines.append(f"  ⚠ [{ev}] {name} — the PROJECT's rule in triggers.shared.json is REPLACED on "
+                     "this machine by triggers.json's entry of the same name. The team's version is "
+                     "not the one running here.")
     unused = [e for e in TRIGGER_EVENTS if not triggers_for(e)]
     if unused:
         lines.append("  → moments with nothing attached: " + ", ".join(sorted(unused)))
@@ -1672,12 +1872,58 @@ class limits_lock:
         return False
 
 
+# A SNAPSHOT IS A READING ONLY WHILE IT IS RECENT. binding_windows used to say the reset time, "not
+# snapshot age, is the correct staleness test", because used_percentage "is monotonic within a window
+# and only ever falls by resetting". RETRACTED 2026-11-05. The percentage is a share of an allowance
+# that moves: Anthropic applies usage multipliers (50% more for a while, later 25%), and a plan
+# upgrade or downgrade rescales it sharply. Observed the same day on a host with no statusline: the
+# snapshot said weekly 88% while the app said 84%. An old snapshot can overstate (closing this gate or
+# parking a run for nothing) or understate (missing a real crossing), so past this age it is an
+# UNKNOWN, and an unknown fails open like a missing snapshot (INV5).
+#
+# THE BOUND IS THE LONGEST GAP BETWEEN LEGITIMATE REFRESHES, so a working host never trips it: a
+# terminal statusline rewrites the snapshot about every minute, and the probe may wait up to
+# max_interval_sec, plus slack for the probe's own run (~75s measured) and a watchdog cycle. A host
+# that refreshes from neither, such as the desktop app or VS Code, goes stale and `status` says so.
+SNAPSHOT_REFRESH_SLACK_SEC = 600
+
+
+def snapshot_max_age_sec():
+    """How old a usage snapshot may be and still be decided on. `limits.snapshot_max_age_sec` sets it
+    outright; otherwise it is derived from the probe's longest interval (see the block above)."""
+    try:
+        explicit = int(limits_cfg().get("snapshot_max_age_sec") or 0)
+    except (TypeError, ValueError):
+        explicit = 0                    # a bound nobody can parse is not a bound: use the derived one
+    if explicit > 0:
+        return explicit
+    pc = probe_cfg()
+    return max(pc["min_interval_sec"], pc["max_interval_sec"]) + SNAPSHOT_REFRESH_SLACK_SEC
+
+
+def snapshot_age(snap, now_epoch):
+    """Seconds since the snapshot was captured, or None when it carries no usable capture time —
+    which is not 'new'. A capture time slightly in the future (clock skew) reads as age 0."""
+    try:
+        at = float((snap or {}).get("captured_at"))
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, now_epoch - at)
+
+
+def fresh_snapshot(snap, now_epoch):
+    """The snapshot if it is recent enough to decide on, else None (an unknown, not a reading)."""
+    age = snapshot_age(snap, now_epoch)
+    return snap if age is not None and age <= snapshot_max_age_sec() else None
+
+
 def binding_windows(snap, pct, now_epoch):
     """Windows at/over pct whose reset is still ahead: [(name, window), ...].
 
-    A resets_at in the past means the window rolled over since the snapshot — whatever it said no
-    longer binds. That, not snapshot age, is the correct staleness test: used_percentage is monotonic
-    within a window and only ever falls by resetting.
+    A resets_at in the past means the window rolled over since the snapshot, so whatever it said no
+    longer binds. That is NOT the whole staleness test: callers deciding on a stored snapshot pass it
+    through fresh_snapshot first (see the block above for why age matters). The statusline passes a
+    live payload, which is fresh by construction.
     """
     out = []
     for name, w in ((snap or {}).get("windows") or {}).items():
@@ -1844,6 +2090,41 @@ def limits_summary(snap):
         except (TypeError, ValueError, KeyError):
             continue
     return " · ".join(parts) or None
+
+
+def _fmt_age(sec):
+    sec = int(sec)
+    if sec < 90:
+        return f"{sec}s"
+    if sec < 5400:
+        return f"{sec // 60}m"
+    if sec < 172800:
+        return f"{sec // 3600}h"
+    return f"{sec // 86400}d"
+
+
+def limits_status_lines(snap, lim, now_epoch):
+    """The `limits:` lines of `status`: the reading, ALWAYS with its age, and LOUD when it is too old
+    to decide on. Reported 2026-11-05: a desktop-app session's status showed 5h 11% and weekly 88%
+    while the app showed 2% and 84%, and nothing said the line was days old; the capture time was
+    stored and never printed."""
+    age = snapshot_age(snap, now_epoch)
+    if age is None:
+        return ["limits: " + lim + "  (capture time unknown, so the gates do not act on it)"]
+    line = f"limits: {lim}  (captured {_fmt_age(age)} ago)"
+    if fresh_snapshot(snap, now_epoch) is None:
+        return [line,
+                f"  ⚠ STALE — older than {_fmt_age(snapshot_max_age_sec())} "
+                f"({snapshot_max_age_sec()}s), so the limit gate and the watchdog's park IGNORE it.",
+                "    A usage percentage can move mid-window (allowance multipliers, plan changes), so an "
+                "old one",
+                "    is an unknown, not a lower bound. Fresh readings come from a terminal statusline or "
+                "the",
+                "    probe (limits.probe.enabled); read the real figures in the app meanwhile.",
+                *(["    This host never runs the statusline, so it will not refresh here (see the "
+                   "INERT note below)."] if host_without_statusline() else [])]
+    over = binding_windows(snap, float(limits_cfg()["threshold_pct"]), now_epoch)
+    return [line + ("  ⚠ HANDOFF DUE — the limitgate is closed" if over else "")]
 
 
 def probe_reading(doc):
@@ -2056,7 +2337,8 @@ def _limitgate_verdict(s, payload, now_epoch):
     sb = binding_spawn_block(s, payload)
     if sb:
         return False, _spawn_block_reason(s, sb)
-    snap = load_limits()
+    # A stale snapshot is an unknown and fails open like a missing one; `status` says it is stale.
+    snap = fresh_snapshot(load_limits(), now_epoch)
     lc = limits_cfg()
     over = binding_windows(snap, float(lc["threshold_pct"]), now_epoch) if snap else []
     ctx = binding_context(s)
@@ -2380,7 +2662,14 @@ def unbound_mandate_notice(s, payload):
 
 def cmd_limitgate(s, a, payload):
     """PreToolUse entrypoint for the limit gate. Same output protocol as guard-writes.sh: a deny is
-    JSON on stdout with permissionDecision=deny, always exit 0."""
+    JSON on stdout with permissionDecision=deny, always exit 0.
+
+    The shell checks run first (see shell_gate): they judge the command itself, and a refusal there
+    is the more specific answer for the agent to read."""
+    _shell = shell_gate(s, payload, time.time())
+    if _shell is not None:
+        print(json.dumps(_shell))
+        sys.exit(0)
     allow, reason = _limitgate_verdict(s, payload, time.time())
     if allow:
         # THE NOTICE RIDES THE ALLOW PATH ONLY. A call that is being refused already has the
@@ -2409,6 +2698,1418 @@ def cmd_limitgate(s, a, payload):
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse", "permissionDecision": "deny",
         "permissionDecisionReason": reason}}))
+    sys.exit(0)
+
+
+# A RECURRING SELF-PING IS REFUSED AT CREATION (#135). llms.txt said not to arm an unconditional timer
+# (13d413e), and an orchestrator kept a 10-minute doorbell plus two daily crons armed for days anyway:
+# every tick woke an idle session to answer "nothing in flight", and under a stop attachment each
+# tick then cost three turns (#134). The rule was prose, so it held only when somebody remembered
+# it. The reporter's own fix is the shape this points at: one background waiter that exits only
+# when there is something to act on, which costs no turn while idle.
+#
+# WHAT IS LEFT ALONE, on purpose. A one-shot (`recurring: false`) cost the reporter nothing.
+# `ScheduleWakeup` exists only inside a `/loop` the human typed, and each of its wakes is already
+# one-shot. Live jobs are not listed in `status` because there is nothing to read: CronCreate's own
+# description says its jobs are in-memory and nothing is written to disk.
+CRON_REFUSAL = """BLOCKED: a RECURRING CronCreate, which wakes this session on every tick whether or
+not there is anything to do (#135).
+
+  cron   : %s
+  prompt : %s
+
+Each tick re-invokes the session to find out that nothing happened, and it pays to re-orient every
+time. llms.txt already says not to do this; this check is that sentence enforced.
+
+A SCHEDULE IS NOT BY ITSELF A REASON FOR A CRON. Even "check at 8am and 2pm" works better as ONE
+background waiter that wakes nobody until there is work:
+
+  Bash with run_in_background: a script that sleeps until the slot, runs the check, and EXITS
+  ONLY when the check finds something to act on (or keeps failing). You are woken once, with
+  the finding.
+
+  The waiter dies with this session, so record how to relaunch it:
+    game_loop note --recovery "<the exact command that relaunches the waiter>"
+
+A one-shot reminder is not refused: pass recurring: false.
+
+If a HUMAN wants a turn on every tick, they can open this once. Quote them:
+    game_loop authorize --path CronCreate --reason "<their exact words>"
+
+NOT SEEN BY THIS CHECK: the same timer built another way, e.g. a `while true; sleep N` loop that
+prints every iteration inside Monitor, or a background job that exits on every tick. A hook cannot
+tell those apart from a real watch."""
+
+
+def crongate_verdict(payload):
+    """(allow, reason) for one PreToolUse payload. Pure, so the suite can drive it; the grant spend
+    and the log belong to cmd_crongate.
+
+    An ABSENT `recurring` is recurring, because that is CronCreate's own default: reading absence as
+    one-shot would wave through exactly the call that omits the field. Only an explicit `false` is
+    a one-shot."""
+    if payload.get("tool_name") != "CronCreate":
+        return True, None
+    ti = payload.get("tool_input") or {}
+    if ti.get("recurring") is False:
+        return True, None
+    prompt = " ".join(str(ti.get("prompt") or "").split())
+    return False, CRON_REFUSAL % (ti.get("cron") or "(none given)",
+                                  repr(prompt[:160] + ("…" if len(prompt) > 160 else "")))
+
+
+def cmd_crongate(s, a, payload):
+    """PreToolUse entrypoint for CronCreate. Same output protocol as cmd_limitgate: a deny is JSON on
+    stdout with permissionDecision=deny, always exit 0. A crash exits non-zero, which the host reads
+    as a non-blocking error, so this gate fails OPEN: a timer is a cost, not damage."""
+    allow, reason = crongate_verdict(payload)
+    if allow:
+        sys.exit(0)
+    ti = payload.get("tool_input") or {}
+    g = spend_tool_grant(s, "CronCreate")
+    if g:
+        # ANNOUNCED, NOT SILENT (#103): a grant spent without a word reads later as if the human
+        # sanctioned whatever happened to spend it.
+        logline({"kind": "authorized_tool", "tool": "CronCreate", "cron": ti.get("cron"),
+                 "reason": g.get("reason"), "uses_left": g.get("uses_left")})
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "additionalContext":
+                "game_loop: a recurring CronCreate was ALLOWED by a human's authorization, and one "
+                "use was spent: %r (%d use(s) left)." % (g.get("reason"), g.get("uses_left") or 0)}}))
+        sys.exit(0)
+    logline({"kind": "cron_gate_block", "cron": ti.get("cron"),
+             "prompt": str(ti.get("prompt") or "")[:200]})
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "deny",
+        "permissionDecisionReason": reason}}))
+    sys.exit(0)
+
+
+# ── shell gate: what a Bash command will report, judged before it runs ───────────────────────────
+#
+# HOSTED BY THE LIMITGATE HOOK, NOT A NEW ONE. limitgate already runs on every Bash call and already
+# carries a check that has nothing to do with limits (unbound_mandate_notice). A new hook entry would
+# reach a consumer only after they edited settings.json and reloaded; this reaches them on upgrade.
+# The checks are pure functions over the command text, so they stay separable from the limit logic.
+#
+# THE OPT-OUT IS THE SAME COMMAND, AGAIN. A check here judges text, and text can be misread. So a
+# refusal is spent by running the IDENTICAL command a second time within SHELL_RETRY_SEC: the agent
+# has read the reason and decided. The pattern is llm_chat's authority-gate (fires once per distinct
+# message), asked for by Jonah on 2026-11-18 so that a bug in game_loop never strands a session. An
+# override is logged (shell_gate_override) and counted in status, so a check that is wrong shows up
+# as a pile of overrides instead of being quietly worked around.
+SHELL_RETRY_SEC = 600
+
+# A COMMAND WHOSE EXIT CODE IS THE ANSWER: test runners, checkers, builds. Kept as a list of words
+# rather than one regex so a new runner is one line.
+_VERDICT_WORDS = (
+    r"pytest", r"py\.test", r"unittest", r"tox", r"nox", r"test/run\.py", r"test/\w+\.py",
+    r"(?:bin/|\.game_loop/bin/)verify", r"game_loop\s+verify", r"make\b",
+    r"(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|build|lint|check)", r"npx\s+(?:jest|vitest|tsc|eslint)",
+    r"jest", r"vitest", r"tsc", r"eslint", r"ruff", r"mypy", r"pyright",
+    r"cargo\s+(?:test|build|check|clippy)", r"go\s+(?:test|build|vet)",
+    r"(?:dart|flutter)\s+(?:test|analyze)", r"sip\s+test", r"swift\s+(?:test|build)",
+    r"xcodebuild", r"(?:\./)?gradlew?\s", r"mvn\s", r"bazel\s+(?:test|build)", r"ctest",
+    r"rspec", r"phpunit", r"bash\s+-n", r"shellcheck",
+)
+# A runner counts only in COMMAND POSITION of a pipeline stage: `grep -n make notes | head` names
+# make as an argument and must stay quiet (a false positive measured while writing this). What may
+# stand in front of it: a subshell paren, env assignments, a wrapper (time/env/nice/timeout N), a
+# launcher (python3 [-m], uv/poetry run, npx/bunx, bash/sh) and a leading path (./, .venv/bin/).
+_VERDICT_PREFIX = (r"^[\s(]*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*"
+                   r"(?:(?:time|env|nice|command|exec|timeout\s+\S+)\s+)*"
+                   r"(?:(?:python3?|uv\s+run|poetry\s+run|npx|bunx|bash|sh)(?:\s+-m)?\s+)?"
+                   r"(?:[\w.~-]*/)*")
+_VERDICT_PAT = re.compile(_VERDICT_PREFIX + r"(?:" + "|".join(_VERDICT_WORDS) + r")")
+# The filters that become the pipeline's exit status. grep is included: `cmd | grep ok` reports
+# grep's verdict on the text, never cmd's (lamp's harvest entry 8).
+_INTO_FILTER_PAT = re.compile(r"\|&?\s*(?:tail|head|grep)\b")
+# Either of these keeps the runner's status readable, so the pipe is fine.
+_KEEPS_STATUS_PAT = re.compile(r"\bpipefail\b|\bPIPESTATUS\b")
+_HEREDOC_OPEN_PAT = re.compile(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
+
+
+def shell_code_only(command):
+    """The parts of a Bash command the shell will EXECUTE, with quoted text and heredoc bodies
+    blanked. Pure. The quote half is `_blank_quoted`, the mention-versus-use fix the unbound-mandate
+    notice already uses; this adds heredoc bodies, which that notice never needed.
+
+    A commit message that says "never pipe pytest into tail" must not be read as doing it, and the
+    body of `python3 - <<'PY'` is Python, not shell. Quoted spans keep their length; heredoc body
+    lines are emptied. NOT SEEN, and each is a miss rather than a false refusal: a command inside
+    `bash -c "..."` or `eval` (its code is a quoted string here), and anything after a `<<` that
+    sits inside quotes on its own line, which this reads as opening a heredoc."""
+    out, marker = [], None
+    for line in (command or "").splitlines():
+        if marker is not None:
+            if line.strip() == marker:
+                marker = None
+            out.append("")
+            continue
+        m = _HEREDOC_OPEN_PAT.search(line)
+        if m:
+            marker = m.group(1)
+        out.append(line)
+    # Heredocs FIRST: a body line saying "don't" would otherwise open a quote that _blank_quoted
+    # pairs with the next apostrophe in the real command, blanking code and showing prose.
+    return _blank_quoted("\n".join(out))
+
+
+PIPED_VERDICT_REFUSAL = """BLOCKED: a test/check result read through `| %s`, which replaces its exit
+code with %s's (piped-verdict).
+
+  %s
+
+A pipeline reports the exit status of its LAST command. So this reads green whether `%s` passed or
+failed, and the lines %s keeps are not the failure detail when the failure printed earlier.
+
+Keep the status and still read a short tail:
+    <cmd> > /tmp/out.txt 2>&1; echo "exit $?"; tail -40 /tmp/out.txt
+or say which status you want:
+    set -o pipefail; <cmd> | %s ...        (or read ${PIPESTATUS[0]})
+
+If the exit code genuinely does not matter here, run the identical command again: a repeat within
+10 minutes passes, and is logged as an override."""
+
+
+def piped_verdict_reason(command):
+    """The refusal text when a verdict command's exit status is lost into tail/head/grep, else None.
+    Pure. Reported by three projects in the 2026-11-18 harvest (llm_chat's piped-verdict trigger,
+    lamp entries 8-9, wcs entry 1)."""
+    code = shell_code_only(command)
+    if _KEEPS_STATUS_PAT.search(code):
+        return None
+    # Per sequential segment: `pytest > f; tail f` pipes nothing, `cd x && pytest | tail` does.
+    for seg in re.split(r"&&|\|\||;|\n", code):
+        f = _INTO_FILTER_PAT.search(seg)
+        if not f:
+            continue
+        stages = re.split(r"\|&?", seg[:f.start()])
+        v = next((m for m in map(_VERDICT_PAT.match, stages) if m), None)
+        if v:
+            filt = re.search(r"tail|head|grep", f.group(0)).group(0)
+            runner = v.group(0).strip(" (")
+            shown = " ".join((command or "").split())
+            return PIPED_VERDICT_REFUSAL % (filt, filt, shown[:200] + ("…" if len(shown) > 200 else ""),
+                                            runner, filt, filt)
+    return None
+
+
+SHELL_CHECKS = (("piped-verdict", piped_verdict_reason),)
+
+
+def shell_verdict(payload):
+    """(check name, refusal) for the first shell check that refuses this Bash call, else
+    (None, None). Pure; the retry and the log belong to shell_gate."""
+    if payload.get("tool_name") != "Bash":
+        return None, None
+    command = (payload.get("tool_input") or {}).get("command") or ""
+    for name, check in SHELL_CHECKS:
+        reason = check(command)
+        if reason:
+            return name, reason
+    return None, None
+
+
+def shell_gate(s, payload, t_now):
+    """Run the shell checks for one PreToolUse payload. Returns the JSON to print, or None to let
+    the call through untouched. Writes state (the retry memory) and the log; the judging is
+    shell_verdict's."""
+    name, reason = shell_verdict(payload)
+    if not name:
+        return None
+    command = (payload.get("tool_input") or {}).get("command") or ""
+    repeat, s["shell_gate_refused"] = retry_spent(s.get("shell_gate_refused"), command, t_now)
+    save(s)
+    if repeat:
+        logline({"kind": "shell_gate_override", "check": name, "command": command[:200]})
+        return {"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "additionalContext":
+                "game_loop: %s was OVERRIDDEN by repeating the command, and that is logged. "
+                "Read the exit status some other way before reporting a result." % name}}
+    logline({"kind": "shell_gate_block", "check": name, "command": command[:200]})
+    return {"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "deny",
+        "permissionDecisionReason": reason}}
+
+
+def retry_spent(seen, command, t_now, window=SHELL_RETRY_SEC):
+    """(is_repeat, seen'): the repeat-to-override memory shared by the shell gate and the write
+    guard. Pure. A command refused within `window` seconds is spent by running it again, once;
+    entries older than the window are dropped so the memory never grows without bound."""
+    key = hashlib.sha256((command or "").encode()).hexdigest()[:16]
+    live = {k: v for k, v in (seen or {}).items()
+            if isinstance(v, (int, float)) and t_now - v < window}
+    if key in live:
+        live.pop(key)
+        return True, live
+    live[key] = t_now
+    return False, live
+
+
+def guard_retry(state_dir, log_f, check, command, t_now, sid=""):
+    """The shell gate's opt-out for the WRITE GUARD, which keeps no state code of its own: "override"
+    when this identical command was refused within SHELL_RETRY_SEC, else "block". Logs either way,
+    under the shell gate's kinds, so `status` counts both gates on one `shell` line.
+
+    Its own file, not state.json: the guard and limitgate both run on every Bash call, and two
+    hooks rewriting one file at once lose whichever wrote first."""
+    path = os.path.join(state_dir, "guard_retry.json")
+    try:
+        with open(path) as f:
+            seen = json.load(f)
+    except (OSError, ValueError):
+        seen = {}
+    repeat, seen = retry_spent(seen if isinstance(seen, dict) else {}, command, t_now)
+    try:
+        os.makedirs(state_dir, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=state_dir, prefix=".guard_retry.", suffix=".tmp")
+        with os.fdopen(fd, "w") as f:
+            json.dump(seen, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass    # an unwritable memory means the next repeat is refused again: the safe direction
+    rec = {"t": now(), "kind": "shell_gate_override" if repeat else "shell_gate_block",
+           "check": check, "command": (command or "")[:200]}
+    if sid:
+        rec["sid"] = sid[:8]
+    try:
+        with open(log_f, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+    except OSError:
+        pass
+    return "override" if repeat else "block"
+
+
+# ── interpreter writes: the files inline code writes, read in that code's own grammar ────────────
+#
+# THE BLIND SPOT THE WRITE GUARD STATED, CLOSED FOR THE SHAPES AGENTS ACTUALLY TYPE. guard-writes'
+# SCOPE said it could not see `python3 -c 'open("/x", "w")'`, or a `python3 - <<'PY'` body that
+# writes: it reads shell grammar, and to shell an interpreter's program is a quoted string or a
+# heredoc body. llm_chat's write-through-interpreter trigger (shortlist item 2 of the 2026-11-18
+# harvest) caught agents routing around a refused Write in exactly that way.
+#
+# READ IN ITS OWN GRAMMAR. Python is parsed with ast, so a call is a call and a string that merely
+# says open() is a string. That also retires a false-refusal class: a Python heredoc body used to
+# be scanned as SHELL, and auditor measured 10 of 100 such bodies refused for text like
+# `i < len(x)` (#114). A body that parses is now read only as Python; one that does not is
+# reported UNPARSED and keeps the old shell scan. node, ruby and perl have no parser here, so a
+# table of their write calls is matched instead, and that table is the limit of what is seen.
+#
+# THIS ONLY REPORTS; the guard decides. A literal path goes through the guard's own rules, the same
+# ones a Write gets. A write call whose path is not a literal is UNRESOLVED, a warning: a path built
+# at runtime cannot be judged from text, and refusing on a guess would stop ordinary scripts.
+#
+# WHY HERE AND NOT IN THE GUARD'S OWN PYTHON: that Python is embedded in a bash $(...), may hold no
+# backtick, dollar-paren or here-doc operator, and none of it is reachable by the unit tests or the
+# mutation sweep. The guard imports this module only when the command names an interpreter.
+#
+# NOT SEEN, each a miss rather than a false refusal: a write made through a shelled-out command
+# (subprocess, os.popen) or eval/exec of built text; a program read from a FILE (`python3 x.py`),
+# which is the script's business and not the command's; code inside `bash -c` or a substitution;
+# a heredoc on a line that opens more than one; and every node/ruby/perl write call not in the table.
+
+_INTERP_WORD = re.compile(r"(?:^|/)(python(?:[23](?:\.\d+)?)?|node(?:js)?|ruby|perl)$")
+# Words that run the command after them, skipped to find the program a segment really runs.
+_RUNS_NEXT = {"env", "time", "nice", "nohup", "command", "exec", "sudo", "builtin"}
+# Per language: the short letter that takes the program text, its long spellings, and the flags
+# that take some OTHER value (so that value is never read as a script operand).
+_CODE_FLAG = {"python": ("c", ()), "node": ("e", ("--eval", "--print")), "ruby": ("e", ()),
+              "perl": ("eE", ())}
+_VALUE_FLAGS = {"python": ("-W", "-X", "-Q"), "node": ("-r", "--require", "--import", "--loader"),
+                "ruby": ("-r", "-I", "-C", "-E"), "perl": ("-M", "-m", "-I")}
+_HD_OP = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+_HD_MARK = "__GL_HEREDOC_%d__"
+_HD_MARK_RE = re.compile(r"^__GL_HEREDOC_(\d+)__$")
+_ASSIGN_WORD = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _interp_lang(word):
+    """"python", "node", "ruby" or "perl" for a command word that runs that interpreter, else None."""
+    m = _INTERP_WORD.search(word or "")
+    if not m:
+        return None
+    w = m.group(1)
+    return "python" if w.startswith("python") else "node" if w.startswith("node") else w
+
+
+def _lift_heredocs(command):
+    """(text, bodies): COMMAND with every here-doc body taken out and its operator replaced by a
+    marker word, and the bodies as (first line, last line, text) in the order they open, with line
+    numbers counted in the ORIGINAL command. A line opening more than one here-doc is left whole:
+    which body feeds which command is not knowable from a line split, and a guess here is a miss."""
+    lines = (command or "").split("\n")
+    out, bodies, i = [], [], 0
+    while i < len(lines):
+        line = lines[i]
+        found = _HD_OP.findall(line)
+        if len(found) != 1:
+            out.append(line)
+            i += 1
+            continue
+        delim = found[0][1]
+        out.append(_HD_OP.sub(" " + _HD_MARK % len(bodies) + " ", line, count=1))
+        first = i + 1
+        j = first
+        while j < len(lines) and lines[j].strip() != delim:
+            j += 1
+        bodies.append((first, j - 1, "\n".join(lines[first:j])))
+        out.extend([""] * (j - first))          # keep the line count, so numbers stay comparable
+        if j < len(lines):
+            out.append(lines[j])                # the delimiter line
+        i = j + 1
+    return "\n".join(out), bodies
+
+
+def _unquoted_newlines_to_semis(text):
+    """Every newline OUTSIDE quotes becomes `;`, so shlex (which reads newline as a space) still
+    sees one command end where the next begins. A quoted newline is program text and stays."""
+    out, q, i = [], None, 0
+    while i < len(text):
+        c = text[i]
+        if q:
+            if c == "\\" and q == '"' and i + 1 < len(text):
+                out.append(text[i:i + 2])
+                i += 2
+                continue
+            if c == q:
+                q = None
+        elif c == "\\" and i + 1 < len(text):
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        elif c in "'\"":
+            q = c
+        elif c == "\n":
+            c = ";"
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _command_segments(text):
+    """The simple commands in TEXT as (words, stdin markers), quote-aware, with redirections and
+    their targets dropped. Raises ValueError on unbalanced quotes."""
+    lx = shlex.shlex(_unquoted_newlines_to_semis(text), posix=True, punctuation_chars=True)
+    lx.whitespace_split = True
+    lx.commenters = ""
+    segs, words, marks, skip = [], [], [], False
+    for tok in lx:
+        if skip:
+            skip = False
+            if _HD_MARK_RE.match(tok):
+                marks.append(int(_HD_MARK_RE.match(tok).group(1)))
+            continue
+        if tok and set(tok) <= set("<>&|;()"):
+            if "<" in tok or ">" in tok:
+                if words and words[-1].isdigit():
+                    words.pop()                 # the fd number of 2>&1
+                skip = True                     # the redirect's target is not an operand
+                continue
+            if words or marks:
+                segs.append((words, marks))
+            words, marks = [], []
+            continue
+        m = _HD_MARK_RE.match(tok)
+        if m:
+            marks.append(int(m.group(1)))
+        else:
+            words.append(tok)
+    if words or marks:
+        segs.append((words, marks))
+    return segs
+
+
+def _program_head(words):
+    """Index of the word a simple command RUNS, past env assignments and wrappers, else None."""
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if _ASSIGN_WORD.match(w):
+            i += 1
+        elif os.path.basename(w) in _RUNS_NEXT:
+            i += 1
+            while i < len(words) and words[i].startswith("-"):
+                i += 1
+        elif os.path.basename(w) == "timeout":
+            i += 1
+            while i < len(words) and words[i].startswith("-"):
+                i += 1
+            i += 1                              # the duration
+        else:
+            return i
+    return None
+
+
+def _interp_code(lang, args):
+    """("arg", code) when ARGS carry the program as a flag's value, ("stdin", None) when the program
+    is read from standard input, or (None, None) when it runs a script or module from a file."""
+    letters, longs = _CODE_FLAG[lang]
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            return (None, None) if i + 1 < len(args) else ("stdin", None)
+        if a in longs or (a.startswith("-") and not a.startswith("--") and len(a) > 1
+                          and a[-1] in letters and a[1:].isalpha()):
+            return ("arg", args[i + 1]) if i + 1 < len(args) else (None, None)
+        if lang == "python" and a == "-m":
+            return None, None
+        if a in _VALUE_FLAGS[lang]:
+            i += 2
+            continue
+        if a == "-":
+            return "stdin", None
+        if a.startswith("-"):
+            i += 1
+            continue
+        return None, None                       # an operand: the program is that file
+    return "stdin", None
+
+
+def interpreter_programs(command, cwd):
+    """The programs COMMAND hands an interpreter as text, as dicts {lang, code, cwd, via, body}.
+    Pure. `via` is "arg" (a -c/-e value) or "heredoc"; `body` is the index into the here-doc list
+    for a heredoc, so a caller can find its lines. cwd follows a literal `cd`; one through a
+    variable makes it None, and relative paths after it cannot be placed. Raises ValueError when
+    the command's quotes do not balance."""
+    text, bodies = _lift_heredocs(command)
+    progs, here = [], cwd
+    for words, marks in _command_segments(text):
+        h = _program_head(words)
+        if h is None:
+            continue
+        head, args = words[h], words[h + 1:]
+        if head == "cd":
+            dest = args[0] if args else "~"
+            if "$" in dest or "`" in dest:
+                here = None
+            elif here is not None or os.path.isabs(os.path.expanduser(dest)):
+                here = os.path.normpath(os.path.join(here or "/", os.path.expanduser(dest)))
+            continue
+        lang = _interp_lang(head)
+        if not lang:
+            continue
+        via, code = _interp_code(lang, args)
+        if via == "arg":
+            progs.append({"lang": lang, "code": code, "cwd": here, "via": "arg", "body": None})
+        elif via == "stdin" and marks:
+            progs.append({"lang": lang, "code": bodies[marks[0]][2], "cwd": here,
+                          "via": "heredoc", "body": marks[0]})
+    return progs, bodies
+
+
+# ── Python, by ast ──
+_PY_OPENERS = {"open", "io.open", "codecs.open"}
+# Module functions that mutate a path, and which positional arguments are the paths they mutate
+# (a copy's source is only read). The keyword spellings are matched too.
+_PY_FILE_ARGS = {
+    "os.remove": (0,), "os.unlink": (0,), "os.rmdir": (0,), "os.removedirs": (0,),
+    "os.mkdir": (0,), "os.makedirs": (0,), "os.mkfifo": (0,), "os.truncate": (0,),
+    "os.chmod": (0,), "os.chown": (0,), "os.lchown": (0,), "os.utime": (0,),
+    "os.rename": (0, 1), "os.renames": (0, 1), "os.replace": (0, 1),
+    "os.symlink": (1,), "os.link": (1,),
+    "shutil.rmtree": (0,), "shutil.move": (0, 1), "shutil.copy": (1,), "shutil.copy2": (1,),
+    "shutil.copyfile": (1,), "shutil.copytree": (1,), "shutil.copymode": (1,),
+    "shutil.copystat": (1,), "shutil.chown": (0,),
+}
+_PY_ARG_KW = {0: ("path", "src", "name", "file"), 1: ("dst",)}
+# Path methods that mutate their receiver. The distinctive names are judged on any receiver; the
+# common ones only on a receiver KNOWN to be a Path, because str.replace is not a write.
+_PY_PATH_WRITES = {"write_text", "write_bytes", "symlink_to", "hardlink_to"}
+_PY_PATH_WRITES_IF_PATH = {"touch", "mkdir", "unlink", "rmdir", "chmod", "lchmod", "rename",
+                           "replace"}
+_PY_PATH_CTORS = {"pathlib.Path", "pathlib.PurePath", "pathlib.PosixPath", "pathlib.PurePosixPath"}
+_PY_SAME_TEXT = {"os.path.abspath", "os.path.realpath", "os.path.normpath", "os.path.expanduser",
+                 "os.fspath", "str"}
+_UNKNOWN = (None, False)
+
+
+def _py_aliases(tree):
+    """{bound name: dotted origin} from the imports, so `from shutil import rmtree as r` makes
+    `r(...)` read as shutil.rmtree."""
+    al = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                al[a.asname or a.name.split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
+        elif isinstance(n, ast.ImportFrom) and n.module and not n.level:
+            for a in n.names:
+                al[a.asname or a.name] = n.module + "." + a.name
+    return al
+
+
+def _py_dotted(node, al):
+    """The dotted name a call target spells, with its first part resolved through the imports."""
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    return ".".join([al.get(node.id, node.id)] + parts[::-1])
+
+
+def _py_value(node, al, env, depth=0):
+    """(text, is_path) for an expression whose value is knowable WITHOUT running anything, else
+    (None, is_path): a Path built from a runtime value is still known to be a Path."""
+    if depth > 30 or node is None:
+        return _UNKNOWN
+    d = depth + 1
+    if isinstance(node, ast.Constant):
+        return (node.value, False) if isinstance(node.value, str) else _UNKNOWN
+    if isinstance(node, ast.Name):
+        return env.get(node.id, _UNKNOWN)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        lv, lp = _py_value(node.left, al, env, d)
+        rv, _ = _py_value(node.right, al, env, d)
+        if not lp:
+            return _UNKNOWN
+        return (os.path.join(lv, rv) if lv is not None and rv is not None else None), True
+    if isinstance(node, ast.Attribute) and node.attr == "parent":
+        v, p = _py_value(node.value, al, env, d)
+        return ((os.path.dirname(v.rstrip("/")) or ".") if v is not None and p else None), p
+    if not isinstance(node, ast.Call):
+        return _UNKNOWN
+    name = _py_dotted(node.func, al)
+    args = [_py_value(a, al, env, d)[0] for a in node.args]
+    known = all(a is not None for a in args)
+    if name in _PY_PATH_CTORS:
+        if not args:
+            return ".", True
+        return (os.path.join(*args) if known else None), True
+    if name == "pathlib.Path.home":
+        return "~", True
+    if name in ("pathlib.Path.cwd", "os.getcwd"):
+        return ".", name.startswith("pathlib")
+    if name == "os.path.join":
+        return (os.path.join(*args) if args and known else None), False
+    if name in _PY_SAME_TEXT and len(args) == 1:
+        inner_p = _py_value(node.args[0], al, env, d)[1]
+        return args[0], (inner_p and name != "str")
+    if isinstance(node.func, ast.Attribute):
+        v, p = _py_value(node.func.value, al, env, d)
+        if p and node.func.attr in ("expanduser", "resolve", "absolute"):
+            return v, True
+        if p and node.func.attr == "joinpath":
+            return (os.path.join(v, *args) if v is not None and known else None), True
+    return _UNKNOWN
+
+
+def _py_env(tree, al):
+    """{name: (text, is_path)} for names bound exactly once, by a plain `name = <expr>`. A name
+    bound any other way, or twice, is left out: its value at the call is not knowable."""
+    stores = collections.Counter(n.id for n in ast.walk(tree)
+                                 if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+    simple = sorted((n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                     and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)),
+                    key=lambda n: (n.lineno, n.col_offset))
+    env = {}
+    for n in simple:
+        if stores[n.targets[0].id] == 1:
+            env[n.targets[0].id] = _py_value(n.value, al, env)
+    return env
+
+
+def _py_arg(call, i):
+    """Positional argument I of CALL, or its keyword spelling, else None."""
+    if i < len(call.args):
+        return call.args[i]
+    for kw in call.keywords:
+        if kw.arg in _PY_ARG_KW.get(i, ()):
+            return kw.value
+    return None
+
+
+def _py_mode(call, pos):
+    """The mode text an open-like call passes at position POS or as mode=, "" when it passes none
+    (which reads), or None when the mode is not a literal."""
+    node = call.args[pos] if pos < len(call.args) else next(
+        (k.value for k in call.keywords if k.arg == "mode"), None)
+    if node is None:
+        return ""
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def python_writes(code):
+    """(writes, unresolved) for a Python program, each a list of (path text or None, call, line).
+    Pure; never runs the code. Raises SyntaxError when it does not parse."""
+    tree = ast.parse(code)
+    al = _py_aliases(tree)
+    env = _py_env(tree, al)
+    writes, unresolved = [], []
+
+    def put(node, call, line):
+        v = _py_value(node, al, env)[0] if node is not None else None
+        (writes if v is not None else unresolved).append((v, call, line))
+
+    for n in ast.walk(tree):
+        if not isinstance(n, ast.Call):
+            continue
+        name = _py_dotted(n.func, al)
+        if name in _PY_OPENERS:
+            mode = _py_mode(n, 1)
+            if mode is None:
+                unresolved.append((None, "%s(…, <mode not a literal>)" % name, n.lineno))
+            elif set(mode) & set("wax+"):
+                put(_py_arg(n, 0), "%s(…, %r)" % (name, mode), n.lineno)
+            continue
+        if name in _PY_FILE_ARGS:
+            for i in _PY_FILE_ARGS[name]:
+                put(_py_arg(n, i), name + "()", n.lineno)
+            continue
+        if not isinstance(n.func, ast.Attribute):
+            continue
+        attr = n.func.attr
+        rv, rp = _py_value(n.func.value, al, env)
+        if attr in _PY_PATH_WRITES or (rp and attr in _PY_PATH_WRITES_IF_PATH):
+            put(n.func.value, "." + attr + "()", n.lineno)
+            if rp and attr in ("rename", "replace") and n.args:
+                put(n.args[0], "." + attr + "() destination", n.lineno)
+        elif rp and attr == "open":
+            mode = _py_mode(n, 0)
+            if mode is None:
+                unresolved.append((None, ".open(<mode not a literal>)", n.lineno))
+            elif set(mode) & set("wax+"):
+                put(n.func.value, ".open(%r)" % mode, n.lineno)
+    return writes, unresolved
+
+
+# ── node, ruby, perl, by table ──
+_LIT = r"""(?P<q%d>['"`])(?P<v%d>(?:\\.|(?!(?P=q%d)).)*)(?P=q%d)"""
+# (language, call pattern ending where the arguments begin, {function: path argument indices},
+# default indices). A function absent from its map writes argument 0.
+_TABLE_WRITES = (
+    ("node", re.compile(r"(?:\bfs\w*|\bfs\.promises|require\(\s*['\"](?:node:)?fs(?:/promises)?['\"]\s*\))"
+                        r"\s*\.\s*(?P<f>writeFileSync|writeFile|appendFileSync|appendFile|mkdirSync|"
+                        r"mkdir|rmSync|rm|rmdirSync|rmdir|unlinkSync|unlink|truncateSync|truncate|"
+                        r"createWriteStream|renameSync|rename|copyFileSync|copyFile|cpSync|cp|"
+                        r"symlinkSync|symlink|chmodSync|chmod)\s*\("),
+     {"renameSync": (0, 1), "rename": (0, 1), "copyFileSync": (1,), "copyFile": (1,),
+      "cpSync": (1,), "cp": (1,), "symlinkSync": (1,), "symlink": (1,)}),
+    ("ruby", re.compile(r"\b(?:File|IO)\s*\.\s*(?P<f>write|binwrite|delete|unlink|rename|truncate|"
+                        r"symlink|chmod)\b\s*\(?"),
+     {"rename": (0, 1), "symlink": (1,), "chmod": (1,)}),
+    ("ruby", re.compile(r"\bFileUtils\s*\.\s*(?P<f>rm_rf|rm_r|rm_f|rm|mkdir_p|makedirs|mkdir|mv|move|"
+                        r"cp_r|cp|copy|touch|ln_sf|ln_s|ln|rmdir|remove_dir|remove_file|"
+                        r"remove_entry|install)\b\s*\(?"),
+     {"mv": (0, 1), "move": (0, 1), "cp_r": (1,), "cp": (1,), "copy": (1,), "ln_sf": (1,),
+      "ln_s": (1,), "ln": (1,), "install": (1,)}),
+    ("ruby", re.compile(r"\bDir\s*\.\s*(?P<f>mkdir|rmdir|delete|unlink)\b\s*\(?"), {}),
+    ("perl", re.compile(r"\b(?P<f>unlink|mkdir|rmdir|rename)\b\s*\(?"), {"rename": (0, 1)}),
+)
+_TABLE_ARGS = re.compile(r"\s*" + _LIT % (0, 0, 0, 0) + r"(?:\s*,\s*" + _LIT % (1, 1, 1, 1) + r")?")
+# Opens that write, which need their MODE read: ruby File.open/new with a w/a/+ mode, and perl's
+# three-argument open with a > mode or its two-argument form with the mode glued to the path.
+_RUBY_OPEN = re.compile(r"\b(?:File|IO)\s*\.\s*(?:open|new)\b\s*\(?")
+_PERL_OPEN = re.compile(r"\bopen\s*\(?\s*(?:my\s+)?[\$\w]+\s*,\s*")
+
+
+def _table_literal(text):
+    """The literal's value, or None when it is interpolated (a template `${}`, or perl/ruby `$`/`#{}`)."""
+    return None if ("${" in text or "#{" in text or "$" in text) else text
+
+
+def table_writes(lang, code):
+    """(writes, unresolved) for a node/ruby/perl program, matched against _TABLE_WRITES. Pure."""
+    writes, unresolved = [], []
+
+    def put(lit, call, at):
+        line = code.count("\n", 0, at) + 1
+        v = _table_literal(lit) if lit is not None else None
+        (writes if v is not None else unresolved).append((v, call, line))
+
+    for tlang, pat, idx in _TABLE_WRITES:
+        if tlang != lang:
+            continue
+        for m in pat.finditer(code):
+            a = _TABLE_ARGS.match(code, m.end())
+            vals = (a.group("v0"), a.group("v1")) if a else (None, None)
+            for i in idx.get(m.group("f"), (0,)):
+                put(vals[i], m.group("f") + "()", m.start())
+    if lang == "ruby":
+        for m in _RUBY_OPEN.finditer(code):
+            a = _TABLE_ARGS.match(code, m.end())
+            if a and a.group("v1") is not None and set(a.group("v1")) & set("wa+"):
+                put(a.group("v0"), "File.open(…, %r)" % a.group("v1"), m.start())
+    if lang == "perl":
+        for m in _PERL_OPEN.finditer(code):
+            a = _TABLE_ARGS.match(code, m.end())
+            if not a:
+                continue
+            first, second = a.group("v0"), a.group("v1")
+            if second is not None and first.strip() in (">", ">>", "+<", "+>", "+>>"):
+                put(second, "open(…, %r)" % first.strip(), m.start())
+            elif second is None and re.match(r"\s*(?:\+?>>?|\+<)", first):
+                put(re.sub(r"^\s*(?:\+?>>?|\+<)\s*", "", first), "open(…, '>')", m.start())
+    return writes, unresolved
+
+
+def interpreter_writes(command, cwd):
+    """What the inline interpreter programs in a Bash command write, for the write guard. Pure.
+
+    Returns {targets: [{path, lang, call, line}], unresolved: [{lang, call, line}],
+    unparsed: [{lang, why}], shell_text}. `path` is absolute where a literal resolves; shell_text
+    is COMMAND with each Python heredoc body that PARSED blanked, so the guard's shell scan stops
+    reading Python as shell (#114) while every other line stays where it was."""
+    res = {"targets": [], "unresolved": [], "unparsed": [], "shell_text": command or ""}
+    try:
+        progs, bodies = interpreter_programs(command, cwd)
+    except ValueError as e:
+        res["unparsed"].append({"lang": "shell", "why": "the command's quotes do not balance (%s)" % e})
+        return res
+    lines = (command or "").split("\n")
+    for p in progs:
+        if p["lang"] == "python":
+            try:
+                writes, unresolved = python_writes(p["code"])
+            except (SyntaxError, ValueError) as e:
+                res["unparsed"].append({"lang": "python", "why": "it does not parse (%s)" %
+                                        (getattr(e, "msg", None) or e)})
+                continue
+            if p["via"] == "heredoc":
+                first, last, _ = bodies[p["body"]]
+                for k in range(first, last + 1):
+                    lines[k] = ""
+        else:
+            writes, unresolved = table_writes(p["lang"], p["code"])
+        for v, call, line in writes:
+            path = os.path.expanduser(v)
+            if not os.path.isabs(path):
+                if p["cwd"] is None:
+                    res["unresolved"].append({"lang": p["lang"], "call": call + " on " + repr(v) +
+                                              ", relative to a directory a variable chose",
+                                              "line": line})
+                    continue
+                path = os.path.normpath(os.path.join(p["cwd"], path))
+            res["targets"].append({"path": path, "lang": p["lang"], "call": call, "line": line})
+        for _v, call, line in unresolved:
+            res["unresolved"].append({"lang": p["lang"], "call": call, "line": line})
+    res["shell_text"] = "\n".join(lines)
+    return res
+
+
+# ── shipped stop attachments ────────────────────────────────────────────────────────────────────
+#
+# A CHECK GAME_LOOP SHIPS AND A PROJECT ATTACHES, rather than a mode of the Stop gate. Reported from
+# gravity_brew: with no mandate bound the gate is inert ON PURPOSE (`_stop_verdict`: it must never
+# sit between the human and a normal conversation), and that is most of an owner agent's day.
+# Jonah steers live, nobody binds a mandate, and an owner ended a turn on a closing "Next:" list
+# with nothing blocking it. Their workaround was a hand-rolled Stop hook, which then let a stall
+# through because its "allow the second stop" escape keyed on stop_hook_active, a flag any Stop
+# hook's block sets.
+#
+# WHY AN ATTACHMENT AND NOT A CONFIG SWITCH: the `stop` trigger runner already owns everything this
+# needs and gets right. It bounds blocks per attachment (STOP_TRIGGER_BLOCK_LIMIT, which counts
+# only this check's own blocks, so another hook cannot spend its escape), shares the turn-end
+# budget, fails open loudly, and reports every outcome in `status`. A config switch inside the gate
+# would need all of that a second time. As a verb it is one line in triggers.shared.json, and that
+# file is committed, so it reaches every checkout and every Crawler worktree.
+#
+# STRICTER THAN THE MANDATE GATE, deliberately, because a project opted in to it. The mandate gate
+# reads "next up is X" as an honest plan. Here a closing "Next:" label counts as announced work,
+# because that is the reported failure. What excuses it is POSITION: only a hand-back that comes
+# AFTER the last announcement counts. Measured by the reporter: an earlier "whenever you say" about
+# something else excused a later "Next, step 2: I'll start…".
+_NEXT_LABEL_PAT = re.compile(
+    r"^\s*(?:[-*•]\s*|\d+[.)]\s*)?\*{0,2}next(?:\s+(?:for me|up|steps?|step \d+))?\*{0,2}\s*[:,]",
+    re.I)
+_HANDBACK_PAT = re.compile(
+    r"\b(?:waiting (?:on|for)|blocked on|needs? (?:you|your)|when you(?:'re| are) ready|"
+    r"whenever (?:you|suits)|your (?:call|ok|go-ahead|decision)|let me know|tell me|"
+    r"(?:after|once|when) you (?:approve|confirm|decide|reply|answer|say|reload|restart))\b", re.I)
+_ANNOUNCE_TAIL_LINES = 12
+
+# WAITING ON IT, SAID OUT LOUD. The words that tie an announcement to work already in flight:
+# "once the suite finishes I'll commit", "the build is still running". They count only when the
+# host also lists something in flight, because the same sentence with nothing running is a stall
+# that sounds patient.
+_AWAIT_PAT = re.compile(
+    r"\b(?:once|when|after|as soon as|until)\b[^\n]{0,80}?\b(?:"
+    r"finish(?:es|ed)?|complete[sd]?|lands?|(?:is|are|it's|they're)\s+(?:done|back|green)|"
+    r"comes? back|returns?|reports?|pass(?:es)?|fails?|fires?|wakes?|exits?|ends?|arrives?|"
+    r"goes green)\b"
+    r"|\bstill (?:running|going|building|in progress)\b"
+    r"|\bin the background\b", re.I)
+# The host's array holds IN-FLIGHT work only ("running/pending + backgrounded", Claude Code 2.1.319's
+# own schema text). A status in this set is filtered out anyway, in case a later build stops
+# filtering and starts listing finished tasks as well.
+_TASK_ENDED = frozenset({"completed", "complete", "done", "failed", "killed", "stopped",
+                         "cancelled", "canceled", "error"})
+
+
+def in_flight_work(payload):
+    """One short label per thing the host says is still in flight for this session: background
+    tasks (shell, subagent, monitor, workflow, MCP task) and session crons. Pure.
+
+    The labels are what the block shows, so the agent sees WHICH task the check counted. A
+    `flutter run` on a phone and a test suite are both 'shell', and only the agent can tell
+    which one its next step is waiting on."""
+    out = []
+    for t in payload.get("background_tasks") or []:
+        if not isinstance(t, dict):
+            continue
+        if str(t.get("status") or "").strip().lower() in _TASK_ENDED:
+            continue
+        what = (t.get("description") or t.get("command") or t.get("name")
+                or t.get("agent_type") or t.get("id") or "")
+        out.append("%s: %s" % (t.get("type") or "task", " ".join(str(what).split())[:60]))
+    for cron in payload.get("session_crons") or []:
+        if isinstance(cron, dict):
+            out.append("scheduled wake-up: %s" % (cron.get("schedule") or "?"))
+    return out
+
+
+
+def _closing_lines(payload):
+    """(non-empty lines, judged, why_not) of the closing message, as the stop checks read it.
+
+    Quoted spans are blanked so a message can QUOTE an announcement or a leftovers label without
+    making one, the same protection _closing gives the mandate gate. Bold is KEPT: "**Next:**" and
+    "**Not done yet:**" are the reported shapes. Lines keep their leading whitespace, because an
+    indented line continues the list item above it. `lines` is None when the text could not be
+    read, and why_not then says why."""
+    text, why_not = _last_assistant_text(payload)
+    if not text:
+        return None, None, why_not
+    judged = " ".join(text.split())[:80]
+    blanked = re.sub(r'"[^"\n]*"', '""', text)
+    blanked = re.sub(r"`[^`\n]*`", "``", blanked)
+    return [ln.rstrip() for ln in blanked.strip().splitlines() if ln.strip()], judged, None
+
+def announced_work_verdict(payload, mandate_active=False):
+    """(block, why, judged) for one Stop payload. Pure, so the suite can drive every branch.
+
+    `judged` is the start of the closing text this verdict read, or None when it read none. An
+    allow is recorded with both, so a turn-end that should have been refused can be explained
+    after the fact.
+
+    Allows when: a mandate is bound (the Stop gate's own announce check owns that turn-end, and two
+    checks on one sentence would block it twice), the closing message cannot be read (a check that
+    cannot read its input must not start refusing), nothing is announced, the turn hands back to
+    the human after its last announcement, or the closing lines say the work waits on something
+    the host lists as in flight.
+
+    IN FLIGHT IS NOT ENOUGH ON ITS OWN, and this was measured. Any running task used to excuse
+    the stop. gravity_brew ended a turn on "Next I'm picking up the walkthrough fixes:" while a
+    `flutter run` to a phone and long-lived Monitors were listed as running. None of those would
+    ever finish into a wake-up for the fixes, and the human had to say "Harden the stop". A task
+    being in flight says something will wake the session. It does not say that the announced
+    work waits on it. Only the closing lines can say that.
+    """
+    if mandate_active:
+        return False, "a mandate is bound; the Stop gate's own announce check covers this turn-end", None
+    all_lines, judged, why_not = _closing_lines(payload)
+    if all_lines is None:
+        return False, "the closing message could not be read (%s)" % why_not, None
+    lines = all_lines[-_ANNOUNCE_TAIL_LINES:]
+    last = None
+    for i, ln in enumerate(lines):
+        if _NEXT_LABEL_PAT.search(ln) or _promised_to_continue(ln):
+            last = i
+    if last is None:
+        return False, "no announced work in the closing lines", judged
+    after = "\n".join(lines[last:])
+    if _asked_the_user(after) or _HANDBACK_PAT.search(after):
+        return False, "the turn hands back to the human after its last announcement", judged
+    waiting = in_flight_work(payload)
+    if waiting and _AWAIT_PAT.search(after):
+        return False, ("the closing lines wait on in-flight work (%s)"
+                       % "; ".join(waiting[:3])), judged
+    return True, lines[last].strip()[:160], judged
+
+
+ANNOUNCED_WORK_BLOCK = """announced-work: your closing message announces work and then ends the turn.
+
+    you wrote: %s
+
+Nothing after that line hands the turn back: no question, nothing waiting on the human, and
+nothing saying the work waits on a task still in flight. If the work is yours to do now, do it.
+If it really is blocked, say on what ("blocked on <fact>", "waiting for you to <x>"), and that
+line ends the turn honestly.%s
+
+This check is game_loop's `stopcheck announced-work`, attached by this project as a `stop` trigger."""
+
+ANNOUNCED_WORK_IN_FLIGHT = """
+
+In flight for this session right now:
+%s
+A task in flight excuses this only when your closing lines say the work waits on it ("once the
+suite finishes I'll commit"). A device run, a server or a watcher that never finishes will not
+wake you to do the announced work."""
+
+
+
+# ── LEFTOVERS: a closing list of work not done, that nothing hands back ─────────────────────────
+#
+# Reported from gravity_brew (2026-11-10, session 8af6d41d). The agent finished a wave, ran
+# `mandate --clear`, and ended the turn on a closing message whose last section was
+# "**Not done yet:**" over three bullets, two of them work it could do itself ("I left the split
+# for a later pass"). The human read it as an unintentional stop. This check DID read that message,
+# and allowed it as "no announced work in the closing lines": it knew "Next:" and "I'll continue",
+# and a list of what is NOT done announces nothing. It reports what is left, and that is the same
+# stop in the past tense.
+#
+# EACH ITEM ANSWERS FOR ITSELF. An item is excused when it hands back (a question, "needs your
+# call", "waiting on Weber"), names a blocker ("blocked on a second source"), is out of scope, or
+# waits on work the host lists as in flight. One human-owned item does not excuse a doable one
+# beside it, which a whole-section check would have allowed. A hand-back AFTER the section (a
+# closing "Want me to do these now?") excuses all of it, by the same position rule the announce
+# check uses.
+#
+# THE WHOLE MESSAGE IS READ, not the last twelve lines, because a leftovers section sits in the
+# middle of a closing message as often as at its end, and the label is narrow enough to afford it:
+# it must be a line of its own (a heading, a bold label, or a label with a colon).
+#
+# REJECTED: a `mandate --clear --leftovers none|<list>` flag, which the reporter offered. The clear's
+# notes in the reported case already said "done" and named nothing outstanding. A flag is one more
+# thing the agent writes about itself, while the closing message is what the human actually reads.
+#
+# WHAT IT CANNOT SEE: whether an item really needs nobody. "Blocked on a second source" ends the turn
+# whether or not a second search would have found one. It turns a silent leftover into a stated
+# reason, which a human can judge, and does no more than that.
+_LEFTOVER_LABEL_PAT = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:[-*•]\s*)?(\*{0,2})"
+    r"(not (?:done|finished)(?: yet)?|not yet (?:done|finished)|"
+    r"still (?:to do|open|outstanding|undone|left)|left (?:to do|undone|open|over)|"
+    r"leftovers?|remaining(?: work| items)?|outstanding(?: work| items)?|"
+    r"follow[- ]?ups?|to[- ]?dos?|open items|"
+    r"(?:left )?for (?:a|the) (?:later|next|future) (?:pass|session|turn|round|wave))"
+    r"\s*(?::\s*\1|\1\s*:)\s*(.*)$",
+    re.I)
+# A label with no colon counts only as a heading or a whole bold line: a bare "Remaining" on a line
+# of its own is as likely a table caption as a section.
+_LEFTOVER_HEADING_PAT = re.compile(
+    r"^\s*(?:#{1,6}\s*|\*\*)(?:not (?:done|finished)(?: yet)?|not yet done|still to do|"
+    r"still open|left to do|leftovers?|remaining(?: work| items)?|outstanding(?: work| items)?|"
+    r"follow[- ]?ups?|to[- ]?dos?|open items)(?:\*\*)?\s*$", re.I)
+_LIST_ITEM_PAT = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+(.*)$")
+# "Remaining: nothing." is the opposite of a leftover, and the suite's own default closing says it.
+_NOTHING_LEFT_PAT = re.compile(
+    r"^\W*(?:nothing|none|n/?a|nil|no(?:ne|thing)? (?:left|outstanding|remaining|open))\W*$", re.I)
+_OUT_OF_SCOPE_PAT = re.compile(
+    r"\b(?:out of (?:the )?scope|not in (?:the |this )?scope|outside (?:the |this )?scope|"
+    r"(?:by|as) design|won't do|will not do|declined)\b", re.I)
+
+
+def leftover_items(lines):
+    """[(first_line, end_line, [item, ...])] for every leftovers section in `lines`. Pure.
+
+    An item is a list line under the label, with any indented lines below it joined on. Text on the
+    label's own line ("Not done yet: the Mazzer split") is an item too. A label with neither takes
+    the next line as its one item, so a prose paragraph under a heading is judged instead of
+    skipped."""
+    out = []
+    i = 0
+    while i < len(lines):
+        m = _LEFTOVER_LABEL_PAT.match(lines[i])
+        if not m and not _LEFTOVER_HEADING_PAT.match(lines[i]):
+            i += 1
+            continue
+        start, items = i, []
+        inline = m.group(3).strip().strip("*").strip() if m else ""
+        if inline:
+            items.append(inline)
+        j = i + 1
+        while j < len(lines):
+            ln = lines[j]
+            if _LEFTOVER_LABEL_PAT.match(ln) or _LEFTOVER_HEADING_PAT.match(ln):
+                break
+            li = _LIST_ITEM_PAT.match(ln)
+            if li:
+                items.append(li.group(1).strip())
+            elif ln[:1].isspace() and items:
+                items[-1] += " " + ln.strip()
+            elif not items:
+                items.append(ln.strip())
+                j += 1
+                break
+            else:
+                break
+            j += 1
+        out.append((start, j, items))
+        i = j
+    return out
+
+
+def _leftover_excused(item, waiting):
+    return bool(_NOTHING_LEFT_PAT.match(item) or _asked_the_user(item) or _HANDBACK_PAT.search(item)
+                or _OUT_OF_SCOPE_PAT.search(item) or (waiting and _AWAIT_PAT.search(item)))
+
+
+def leftovers_verdict(payload):
+    """(block, why, judged) for one Stop payload: does the closing message list work left undone
+    that nothing hands back? Pure, so the suite can drive every branch. `why` on a block is the
+    unexcused items, one per line.
+
+    Takes no mandate flag, unlike announced_work_verdict: the Stop gate's own announce check does
+    not read a leftovers list, so nothing is checked twice. In practice it runs on every turn-end
+    the gate lets through (stop triggers run only then), which with a mandate bound means after a
+    checkpoint, an arm or a park has allowed it. Allows when the closing message cannot
+    be read, lists nothing left, every item hands back or names its blocker, or the lines after the
+    last section hand the turn back."""
+    lines, judged, why_not = _closing_lines(payload)
+    if lines is None:
+        return False, "the closing message could not be read (%s)" % why_not, None
+    sections = leftover_items(lines)
+    if not sections:
+        return False, "no leftovers listed", judged
+    after = "\n".join(lines[sections[-1][1]:])
+    if _asked_the_user(after) or _HANDBACK_PAT.search(after):
+        return False, "the turn hands back to the human after the leftovers", judged
+    waiting = in_flight_work(payload)
+    open_items = [it for _, _, items in sections for it in items
+                  if not _leftover_excused(it, waiting)]
+    if not open_items:
+        return False, "every leftover hands back or names its blocker", judged
+    return True, "\n".join("    - " + it[:160] for it in open_items[:6]), judged
+
+
+LEFTOVERS_BLOCK = """announced-work: your closing message lists work not done, and nothing hands it back.
+
+  left with no reason that needs anyone else:
+%s
+
+A list of what is left is the same stop as "Next:", in the past tense. For each item: if it is
+yours to do now, do it. If it is really blocked, say on what, on the item's own line ("blocked on
+<fact>", "needs your call on <x>", "waiting on <who>"), or say it is out of scope. One item that
+needs the human does not excuse the others beside it.%s
+
+This check is game_loop's `stopcheck announced-work`, attached by this project as a `stop` trigger."""
+
+
+# ── REFLEXIVE ASK: a closing question that was the agent's own call ─────────────────────────────
+#
+# Observed here, 2026-11-18, and the human named it in three words: "Reflexive ask? Harden if so."
+# An owner turn ended on "Do you want to go with that?" about a counter-proposal the human had
+# already been shown and had not answered, in a role whose standing instruction is "make the
+# decisions that are best for users". The Stop gate's _asked_the_user matched the sentence ("do you
+# want") and never ran: with no mandate bound the gate returns inert before any detector, which is
+# right for it (it must not sit between the human and a conversation) and is most of an owner's day.
+#
+# CHALLENGE ONCE, AND THE REPEAT PASSES. The shell gate's pricing, which the human proposed for
+# interpreter writes: a check that can be wrong must not be able to strand anyone, and the cost of
+# a genuine question is one more turn-end. Refusing every ask would be the nag `_stop_verdict`'s
+# docstring warns about; asking nothing at all would make this a reminder. The repeat is read from
+# the runner's own per-attachment streak (`consecutive_blocks`), not from state this subprocess
+# writes, because the Stop gate saves state AFTER its attachments run and would overwrite it.
+#
+# THREE OUTCOMES ARE LOGGED, because the ratio is the reading: `ask_challenge` (refused),
+# `ask_challenge_repeat` (the agent said it really is the human's), `ask_challenge_dropped` (the
+# next turn-end asked nothing: it acted instead). Mostly repeats means the check is noise here.
+#
+# WHAT IT CANNOT SEE: whether the question really is the human's. It converts an unexamined ask
+# into an examined one, and the examination is the agent's. Under a mandate it stands aside: the
+# Stop gate already prices asking there (`arm --question --read --predict`).
+# THE LAST THREE LINES, not announced-work's twelve. A hand-back is where the turn ENDS, and the
+# markers match anywhere in what they are given: across twelve lines, "if you want the detail, it
+# is in the log" in the middle of a report would read as the question. Three is the window
+# _asked_the_user already uses for a trailing "?".
+_ASK_TAIL_LINES = 3
+
+
+def reflexive_ask_verdict(payload, mandate_active=False):
+    """(block, why, judged, outcome) for one Stop payload. Pure, so the suite can drive every branch.
+
+    outcome is None when nothing was judged as an ask, else "challenge", "repeat" or "dropped"
+    ("dropped" is an allow: the turn-end after a challenge asked nothing)."""
+    if mandate_active:
+        return (False, "a mandate is bound; the Stop gate prices asking there (`arm`)", None, None)
+    lines, judged, why_not = _closing_lines(payload)
+    if lines is None:
+        return (False, "the closing message could not be read (%s)" % why_not, None, None)
+    try:
+        prior = int(payload.get("consecutive_blocks") or 0)
+    except (TypeError, ValueError):
+        prior = 0
+    tail = lines[-_ASK_TAIL_LINES:]
+    if not _asked_the_user("\n".join(tail)):
+        if prior:
+            return (False, "challenged last turn-end, and this one asks nothing", judged, "dropped")
+        return (False, "no ask in the closing lines", judged, None)
+    if prior:
+        return (False, "asked again after a challenge, so it is the human's", judged, "repeat")
+    asked = next((ln.strip() for ln in reversed(tail) if ln.strip().endswith("?")), tail[-1].strip())
+    return (True, asked[:200], judged, "challenge")
+
+
+REFLEXIVE_ASK_BLOCK = """reflexive-ask: your closing message hands a question to the human.
+
+    you asked: %s
+
+Before it goes, check that it is theirs. If the request, the code, a standing instruction or a
+sensible default answers it, act on that and say what you chose. If you already asked it and they
+moved on without answering, they have seen it: decide, or get on with the other work. Only a
+decision that really belongs to them should end the turn.
+
+If it does, end the turn again with the question. The next turn-end passes, and the repeat is
+logged, so a check that is wrong here shows up as repeats rather than as a session it stranded.
+
+This check is game_loop's `stopcheck reflexive-ask`, attached by this project as a `stop` trigger."""
+
+_STOPCHECK_KIND = {"challenge": "ask_challenge", "repeat": "ask_challenge_repeat",
+                   "dropped": "ask_challenge_dropped"}
+
+
+def _stopcheck_reflexive_ask(s, payload):
+    """(block, stderr text or allow reason, judged) for `stopcheck reflexive-ask`, logging the outcome."""
+    block, why, judged, outcome = reflexive_ask_verdict(
+        payload, bool((s.get("mandate") or {}).get("active")))
+    if outcome:
+        try:
+            logline({"kind": _STOPCHECK_KIND[outcome], "check": "reflexive-ask",
+                     "asked": (why if block else (judged or ""))[:200]})
+        except OSError:
+            pass   # an unwritable log must not turn a verdict into a crash, which reads as a block
+    return block, (REFLEXIVE_ASK_BLOCK % why if block else why), judged
+
+
+def cmd_stopcheck(s, a, payload):
+    """`stop` trigger entrypoint. exit 0 = no objection; exit 2 = block, stderr is the reason.
+
+    AN ALLOW SAYS WHY, on stdout, which the stop runner records as the trigger's detail and never
+    shows the model. An allow used to exit silently, and when gravity_brew's turn-end got through
+    that should have been refused, the log held `"detail": ""` and nothing could say which excuse
+    had fired.
+
+    FAILS OPEN ON ITS OWN ERROR, and says so: a non-zero exit from a trigger is read as a block, so
+    a crash here would refuse every turn-end for a reason nobody wrote."""
+    if getattr(a, "check", None) == "reflexive-ask":
+        try:
+            block, text, judged = _stopcheck_reflexive_ask(s, payload)
+        except Exception as exc:  # noqa: BLE001 — a crash would read as a block nobody wrote
+            print("stopcheck reflexive-ask could not decide (%s); not objecting" % exc,
+                  file=sys.stderr)
+            sys.exit(0)
+        if not block:
+            print("allowed: %s%s" % (text, " | judged: %s" % judged if judged else ""))
+            sys.exit(0)
+        print(text, file=sys.stderr)
+        sys.exit(2)
+    try:
+        block, why, judged = announced_work_verdict(
+            payload, bool((s.get("mandate") or {}).get("active")))
+        template = ANNOUNCED_WORK_BLOCK
+        if not block:
+            l_block, l_why, l_judged = leftovers_verdict(payload)
+            if l_block:
+                block, why, template = True, l_why, LEFTOVERS_BLOCK
+            else:
+                why, judged = "%s; %s" % (why, l_why), judged or l_judged
+    except Exception as exc:  # noqa: BLE001
+        print("stopcheck announced-work could not decide (%s); not objecting" % exc,
+              file=sys.stderr)
+        sys.exit(0)
+    if not block:
+        print("allowed: %s%s" % (why, " | judged: %s" % judged if judged else ""))
+        sys.exit(0)
+    waiting = in_flight_work(payload)
+    extra = (ANNOUNCED_WORK_IN_FLIGHT % "\n".join("  - " + w for w in waiting[:5])
+             if waiting else "")
+    print(template % (why, extra), file=sys.stderr)
+    sys.exit(2)
+
+
+# ── require_read: a file the project says must be READ before certain writes ───────────────────
+#
+# Reported from gravity_brew: the human kept having to ask for the design rules to be followed, because
+# a screen written several turns after reading docs/design_system.md is written without its rules
+# in front of the writer. Their own PreToolUse gate refused the first write to a screen file until
+# the doc had been Read since the last user message. It belongs here because it is INV2's shape
+# applied to a write: name a real file you read before acting on what it says.
+#
+# config.json (project policy, which a session cannot edit):
+#   "require_read": [{"writes": ["lib/**/*.dart"], "except": ["**/*.g.dart"],
+#                     "read": "docs/design_system.md"}]
+#
+# SINCE THE LAST HUMAN MESSAGE, not since the session began, at the reporter's measured request: the
+# human's message is often the new rule itself, so a read from before it misses exactly what was
+# just asked for. The cost they accepted: a long session re-reads after each human message.
+#
+# A SECTION COUNTS. A Read with an offset or a limit opens the gate like a whole-file Read, because
+# demanding the whole file pushes an agent into dumping it, which is not reading.
+#
+# WHAT IT CANNOT SEE: whether what was read was USED. It converts "never looked" into "looked",
+# which is a lower bar than "followed" and much higher than silence.
+_REQUIRE_READ_SCAN_BYTES = 64 * 1024 * 1024   # how far back a boundary is searched before giving up
+
+
+def _is_human_record(rec):
+    """True for a transcript record the HUMAN typed; False for anything the harness injected.
+
+    TWO HOSTS, TWO SHAPES, MEASURED. Under the VS Code extension (Claude Code 2.1.318, read
+    2026-11-09) a typed message carries origin {"kind": "human"}, and task notifications, Stop-hook
+    feedback and peer messages carry their own kinds. Under SRCode (2.1.322, read 2026-11-12 by
+    showrunner-code-owner over 10 of Jonah's messages) a typed message carries NO origin, while peer
+    wakes and task notifications still do. So an origin decides when present, and a record without
+    one is human unless it is meta, a compaction summary, a tool result, a task-notification body,
+    or the "[Request interrupted by user" marker, which is a marker and not something said.
+
+    SEND-NOW IS A QUEUED_COMMAND ATTACHMENT, not a user line: a message typed while a turn runs is
+    written as {"type": "attachment", "attachment": {"type": "queued_command", "commandMode":
+    "prompt", "prompt": ..}}. It counts only on the attachment's OWN marks, because the same shape
+    carries llm_chat peer wakes too: one read on this machine (harbor-owner, 2026-10-15) has an
+    attachment origin {"kind": "peer"} and isMeta true.
+
+    TWIN: bin/watchdog carries an identical copy, because it imports nothing from this file. The
+    suite drives both over one fixture set and requires them to agree.
+    """
+    def typed(text):
+        t = str(text or "").lstrip()
+        return not (t.startswith("<task-notification>")
+                    or t.startswith("[Request interrupted by user"))
+
+    if not isinstance(rec, dict):
+        return False
+    if rec.get("type") == "attachment":
+        att = rec.get("attachment")
+        if not isinstance(att, dict) or att.get("type") != "queued_command" \
+                or att.get("commandMode") != "prompt" or att.get("isMeta"):
+            return False
+        origin = att.get("origin")
+        if isinstance(origin, dict):
+            return origin.get("kind") == "human"
+        return typed(att.get("prompt"))
+    if rec.get("type") != "user":
+        return False
+    origin = rec.get("origin")
+    if isinstance(origin, dict):
+        return origin.get("kind") == "human"
+    if rec.get("isMeta") or rec.get("isCompactSummary"):
+        return False
+    content = (rec.get("message") or {}).get("content")
+    if isinstance(content, list):
+        if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+            return False
+        content = " ".join(str(b.get("text") or "") for b in content if isinstance(b, dict))
+    return typed(content)
+
+def _records_backwards(path, max_bytes=_REQUIRE_READ_SCAN_BYTES):
+    """Yield decoded transcript records from the END, without reading the whole file first."""
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        pos, buf, scanned = f.tell(), b"", 0
+        while pos > 0 and scanned < max_bytes:
+            step = min(1 << 20, pos)
+            pos -= step
+            scanned += step
+            f.seek(pos)
+            buf = f.read(step) + buf
+            lines = buf.split(b"\n")
+            buf = lines[0]
+            for raw in reversed(lines[1:]):
+                if raw.strip():
+                    try:
+                        yield json.loads(raw)
+                    except ValueError:
+                        continue
+        if pos == 0 and buf.strip():
+            try:
+                yield json.loads(buf)
+            except ValueError:
+                pass
+
+
+def reads_since_last_human(transcript_path):
+    """(realpaths Read since the last human message, None) or (None, why_not).
+
+    A boundary not found within the scan bound is reported as could-not-tell, never as "no human
+    message", because the second would credit every Read since the session began."""
+    if not transcript_path or not os.path.isfile(transcript_path):
+        return None, "no readable transcript_path in the payload"
+    reads = set()
+    for rec in _records_backwards(transcript_path):
+        if _is_human_record(rec):
+            return reads, None
+        if rec.get("type") != "assistant":
+            continue
+        for b in (rec.get("message") or {}).get("content") or []:
+            if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "Read":
+                fp = (b.get("input") or {}).get("file_path")
+                if isinstance(fp, str) and fp:
+                    reads.add(os.path.realpath(fp))
+    return None, "no human message found within the last %d MB of the transcript" % (
+        _REQUIRE_READ_SCAN_BYTES >> 20)
+
+
+def require_read_rules(cfg=None):
+    """The well-formed require_read rules, each {writes: [..], except: [..], read: <path>}."""
+    out = []
+    for r in ((cfg if cfg is not None else config()).get("require_read") or []):
+        if not isinstance(r, dict) or not isinstance(r.get("read"), str):
+            continue
+        writes = [w for w in (r.get("writes") or []) if isinstance(w, str)]
+        if writes:
+            out.append({"writes": writes, "read": r["read"],
+                        "except": [e for e in (r.get("except") or []) if isinstance(e, str)]})
+    return out
+
+
+def require_read_unmet(targets, rules, reads, repo_root):
+    """[(rule, repo-relative target)] for each write a rule covers whose file was not read.
+
+    Pure. A target outside repo_root is no rule's business (the write guard decides those), and the
+    required file itself is never gated by its own rule, or fixing the doc would need reading it
+    first. Globs are fnmatch patterns over the repo-relative path, so `*` also crosses `/`."""
+    import fnmatch
+    root = os.path.realpath(repo_root)
+    unmet = []
+    for t in targets:
+        real = os.path.realpath(t if os.path.isabs(t) else os.path.join(root, t))
+        if not real.startswith(root + os.sep):
+            continue
+        rel = os.path.relpath(real, root)
+        for r in rules:
+            doc = os.path.realpath(os.path.join(root, r["read"]))
+            if real == doc:
+                continue
+            if not any(fnmatch.fnmatch(rel, w) for w in r["writes"]):
+                continue
+            if any(fnmatch.fnmatch(rel, e) for e in r["except"]):
+                continue
+            if doc not in reads:
+                unmet.append((r, rel))
+    return unmet
+
+
+REQUIRE_READ_BLOCK = """BLOCKED: this project requires reading %(read)s before writing %(target)s.
+
+There is no Read of %(read)s since the human's last message. Read it, then retry. A section is
+enough: a Read with an offset or a limit counts. One Read opens every write this rule covers
+until the human's next message.
+
+Since the last HUMAN message, not since the session began: their message is often the new rule
+itself, so a Read from before it misses exactly what they just asked for. Task notifications and
+other injected messages do not reset it.
+
+This is the project's own rule (config.json -> require_read: writes %(writes)s). It cannot see
+whether what you read was used, only that you looked."""
+
+
+def cmd_readcheck(s, a, payload):
+    """The write guard's require_read check. Prints a refusal on stdout, or nothing; always exit 0.
+
+    Called only when config carries require_read, with the resolved write targets in
+    GL_READ_TARGETS (one per line). FAILS OPEN, and says so on stderr: a guard must never block its
+    own fix (INV5), and a transcript it cannot read is not evidence that nothing was read."""
+    try:
+        targets = [t for t in os.environ.get("GL_READ_TARGETS", "").splitlines() if t.strip()]
+        rules = require_read_rules()
+        if not (targets and rules):
+            sys.exit(0)
+        reads, why_not = reads_since_last_human(payload.get("transcript_path"))
+        if reads is None:
+            print("require_read could not tell (%s); not refusing" % why_not, file=sys.stderr)
+            sys.exit(0)
+        unmet = require_read_unmet(targets, rules, reads, REPO_ROOT)
+    except Exception as exc:  # noqa: BLE001
+        print("require_read could not decide (%s); not refusing" % exc, file=sys.stderr)
+        sys.exit(0)
+    if unmet:
+        rule, rel = unmet[0]
+        logline({"kind": "require_read_block", "read": rule["read"], "target": rel})
+        print(REQUIRE_READ_BLOCK % {"read": rule["read"], "target": rel,
+                                    "writes": ", ".join(rule["writes"])})
     sys.exit(0)
 
 
@@ -2563,11 +4264,13 @@ def cmd_notify(s, a):
         return
     text = a.text or ("test page from game_loop. If you are reading this, the channel ACCEPTED and "
                       "DELIVERED it — which is the half sending cannot prove on its own.")
-    res = notify.send("manual", text)
+    # --thread (wcs, 2026-11-12): send() always took a thread ts, but the verb never passed one,
+    # so every reply landed top-level and the human could not tell which message it answered.
+    res = notify.send("manual", text, thread_ts=(a.thread or None))
     if res is None:
         out("✗ page FAILED — see the last notify_error line in .game_loop/log.jsonl.")
         return
-    logline({"kind": "notify_manual", "text": text})
+    logline({"kind": "notify_manual", "text": text, "thread": a.thread or None})
     out("✓ the channel ACCEPTED the page." + ("" if res is True else f" (thread ts {res})"))
     if a.test:
         # ACCEPTED IS NOT DELIVERED, and this verb used to say "the notify channel works" — in the
@@ -3229,6 +4932,18 @@ def cmd_mandate(s, a):
         # needs --set" usage text — the right refusal reached by the wrong road, telling the caller
         # nothing about the flag they actually typed. Same shape as `--fault ""` and the misspelt
         # `expect`: a verdict that is correct while its reason sends you somewhere else.
+        if getattr(a, "wake_checks", None) and not a.set:
+            _wc = wake_checks_from(a.wake_checks)
+            if not m.get("active"):
+                die("no mandate is bound here, so there is nothing to set wake checks for.")
+            m["wake_checks"] = _wc
+            save(s)
+            logline({"kind": "mandate_wake_checks", "checks": _wc})
+            out("✓ wake checks " + ("set: " + ", ".join(_wc) if _wc else "cleared") + ".",
+                "  While every one is alive and nothing is owed in chat, an idle session is WAITING",
+                "  and the watchdog does not ring it. A dead waker or an owed reply rings as before.")
+            if not getattr(a, "wake_path", None):
+                return
         if getattr(a, "wake_path", None) == "":
             die("--wake-path was given but is EMPTY.\n\n"
                 "The field answers 'how does a signal reach this session while it is idle', and an\n"
@@ -3312,6 +5027,8 @@ def cmd_mandate(s, a):
             "    game_loop mandate --clear --notes \"superseded by: ..\"\n\n"
             "Re-setting the SAME words is allowed, so a retry or a re-bind after compaction costs\n"
             "nothing. What is refused is losing a live mandate without a decision.")
+    if getattr(a, "wake_checks", None):
+        m["wake_checks"] = wake_checks_from(a.wake_checks)
     if getattr(a, "wake_path", None):
         m["wake_path"] = a.wake_path
         if getattr(a, "wake_every", None):
@@ -3849,6 +5566,39 @@ def newest_mark():
     return None, None
 
 
+def triggers_seen_anywhere(s=None):
+    """The newest recorded run of each trigger, across EVERY session in this checkout.
+
+    A trigger's run is written into the state of the session that fired it, and `publish_gap` used
+    to read only the session asking. So the session that made a mark saw its attachments run, and
+    every session after it was told they never had: stable-eede147b was re-marked 2026-10-09 21:26
+    and all three attachments ran (recorded in that session), yet `status` in each later session
+    said "no run recorded at all" for four days. A release is a fact about the checkout, not about
+    whichever session happens to be looking.
+
+    WHAT IT CANNOT SEE: a session whose state.json is unreadable, and a run recorded in a different
+    checkout of the same project. Both read as "did not run", which is the safe direction here.
+    """
+    seen = dict(((s if isinstance(s, dict) else load()).get("triggers") or {}))
+    try:
+        names = os.listdir(SESSIONS_DIR)
+    except OSError:
+        names = []
+    for name in names:
+        try:
+            with open(os.path.join(SESSIONS_DIR, name, "state.json")) as fh:
+                theirs = (json.load(fh) or {}).get("triggers") or {}
+        except (OSError, ValueError, AttributeError):
+            continue
+        for trig, rec in theirs.items() if isinstance(theirs, dict) else ():
+            if not isinstance(rec, dict) or not rec.get("at"):
+                continue
+            mine = seen.get(trig) or {}
+            if not mine.get("at") or str(rec["at"]) > str(mine["at"]):
+                seen[trig] = rec
+    return seen
+
+
 def publish_gap(s=None, mark=None, seen=None, attachments=None):
     """Marks made while a `confidence` attachment did NOT run — a release nobody can reach.
 
@@ -3873,7 +5623,7 @@ def publish_gap(s=None, mark=None, seen=None, attachments=None):
     if not attachments:
         return []                    # nothing attached: a mark IS the whole of the release here
     if seen is None:
-        seen = ((s if isinstance(s, dict) else load()).get("triggers") or {})
+        seen = triggers_seen_anywhere(s)
     behind = []
     for name in attachments:
         rec = seen.get(name) or {}
@@ -4892,15 +6642,36 @@ def grant_live(a, now_iso=None):
     return int((a or {}).get("uses_left") or 0) > 0 and not grant_expired(a, now_iso)
 
 
+# HOST TOOLS A GRANT MAY NAME (#135). `authorize --path CronCreate` is stored realpathed, under the
+# directory it was typed in, so read back by full path it would match only from that directory, and a
+# hook does not promise that cwd. Read back by BASENAME instead, as a `gh ` verb is, and only for
+# names listed here, for grant_matches' own reason.
+HOST_TOOL_GRANTS = ("CronCreate",)
+
+
+def spend_tool_grant(s, tool):
+    """Spend one use of a live grant naming host tool `tool`, and return it; None when none is live.
+
+    Uses grant_live and grant_matches rather than its own test, so this gate cannot honour a grant
+    that `status` calls lapsed. Saves the decrement itself: a grant spent in memory and never written
+    is a hatch that stays open."""
+    for g in s.get("authorized", []) or []:
+        if grant_live(g) and grant_matches(g, tool):
+            g["uses_left"] = int(g.get("uses_left") or 0) - 1
+            save(s)
+            return g
+    return None
+
+
 def grant_matches(a, target):
     """Does grant `a` name `target`? Asked three ways, because `authorize` does not store what was
     typed: it realpaths `--path`, so a verb grant lands as `<cwd>/gh issue close` and the gh guard
     reads it back by BASENAME. A revoke that compared only the stored form would silently miss
     exactly the grants a human is most likely to name by hand.
 
-    The basename form is accepted ONLY for a `gh ` verb. Matching any grant by basename would let
-    `--revoke game_loop` disarm a grant on `/Users/x/dev/game_loop`, which is a different act than
-    the one asked for.
+    The basename form is accepted ONLY for a `gh ` verb or a name in HOST_TOOL_GRANTS. Matching any
+    grant by basename would let `--revoke game_loop` disarm a grant on `/Users/x/dev/game_loop`,
+    which is a different act than the one asked for.
     """
     stored = (a.get("path") or "").strip()
     t = (target or "").strip()
@@ -4909,7 +6680,7 @@ def grant_matches(a, target):
     if stored == t:
         return True
     base = os.path.basename(stored)
-    if base.startswith("gh ") and base == t:
+    if (base.startswith("gh ") or base in HOST_TOOL_GRANTS) and base == t:
         return True
     return stored == os.path.realpath(os.path.expanduser(t))
 
@@ -4981,6 +6752,128 @@ def authorize_revoke(s, a):
         "  human's original words, because the record that a hatch was opened outlives the hatch.")
 
 
+def recent_hooked_sessions(limit=3):
+    """[(sid, seconds since its hooks last ran)], newest first, from the write guard's mark.
+
+    The mark (`sessions/SID/write-guard-probe`) is the evidence `session_home` already trusts:
+    only a hook leaves it, so a session listed here is one whose guards really read that directory.
+    """
+    found = []
+    try:
+        names = os.listdir(SESSIONS_DIR)
+    except OSError:
+        return []
+    t = time.time()
+    for d in names:
+        try:
+            found.append((d, max(0, int(t - os.path.getmtime(
+                os.path.join(SESSIONS_DIR, d, "write-guard-probe"))))))
+        except OSError:
+            continue
+    return sorted(found, key=lambda x: x[1])[:limit]
+
+
+def sessionless_grant_refusal(a):
+    """The refusal text when a grant would be recorded where no guard can spend it (#143), else None.
+
+    Reported from the desktop app: the human typed the suggested `authorize` into its inline shell,
+    which carries no session id, so the grant went to the repo-global legacy state. It printed
+    "AUTHORIZED", and the retry was refused again, because every guard reads the CALLING session's
+    own state (sessions/SID/state.json, SID from the hook payload) and none reads the legacy file.
+    A hatch reported open that cannot open is the silent wrong answer this tool exists to refuse,
+    and the human cannot see it from the output.
+
+    REFUSED ONLY WHERE HOOKS HERE HAVE PROVED THEY CARRY SESSION IDS, i.e. some session has left the
+    write guard's mark. A harness that delivers no session id spends from the legacy state, so with
+    no such mark the old behaviour stands. `GAME_LOOP_SESSION=""` (set and empty) is the documented
+    deliberate choice of the legacy state and is honoured.
+
+    FIXED HERE, NOT IN EACH REFUSAL. A dozen refusals across three guards print an authorize hint;
+    filling a session id into each would be a dozen places to keep in step. Every grant passes
+    through this verb, so this is the one place that can catch all of them.
+    """
+    if SESSION or "GAME_LOOP_SESSION" in os.environ:
+        return None
+    recent = recent_hooked_sessions()
+    if not recent:
+        return None
+    bin_ = os.path.join(CODE_ROOT, "bin", "game_loop")
+    lines = ["REFUSED — no session id here, so this grant would land where no guard reads it.",
+             "",
+             "Every guard spends grants from the session that made the refused call (its own",
+             "state under .game_loop/sessions/). This shell carries no GAME_LOOP_SESSION or",
+             "CLAUDE_CODE_SESSION_ID (a terminal, or the desktop app's inline shell), so the grant",
+             "would go to the repo-wide .game_loop/state.json, report AUTHORIZED, and never be",
+             "spent (#143).",
+             "",
+             "Name the session that was refused. Sessions whose guards ran most recently:"]
+    for sid, age in recent:
+        lines.append(f"  {sid[:8]}  guards last ran {_fmt_age(age)} ago")
+    lines += ["", "and re-run with its id, e.g. for the newest:",
+              f"  GAME_LOOP_SESSION={recent[0][0]} {bin_} authorize --path {shlex.quote(a.path)} "
+              f"--reason {shlex.quote(a.reason)}" + (f" --uses {a.uses}" if a.uses else ""),
+              "",
+              "Inside an agent's own Bash the id is already set, so the agent can run it unchanged.",
+              "A harness whose hooks carry NO session id spends from the repo-wide state; choose it",
+              "on purpose with GAME_LOOP_SESSION=\"\" (set and empty)."]
+    return "\n".join(lines)
+
+
+
+# NAMED GRANTS, said as what they are (#148). `authorize` realpaths whatever --path it is given, so
+# the rm-rf hatch the rm guard prints was confirmed as "one mutation outside this repo" with a path
+# under the cwd, which reads as a grant for a file that does not exist. A Crawler took it at its
+# word, saw the next delete still refused (on a release before the hatch was wired), and armed
+# another, and another. The guards spend these families by basename (guard-writes-impl.sh:
+# consume_named_hatch; guard-mcp-impl.sh: the mcp__ candidates), and the suite checks that every
+# family either guard spends is named here. The MCP family was missed in the first version of this
+# list and found the same day, by spending an MCP grant and reading its confirmation.
+#
+# (family, matched as a prefix, what one use buys; {name} is the granted name)
+_NAMED_HATCHES = (
+    ("rm-rf", False, "one `rm` with recursive+force, refused while a mandate is live"),
+    ("gh ", True, "one outward GitHub write from the shell matching `{name}`"),
+    ("mcp__", True, "one call to `{name}` (or to any tool it prefixes) the MCP guard refuses as "
+                    "mutating"),
+)
+
+
+def named_hatch(path):
+    """What a named grant buys, or None when `path` is an ordinary path grant. Pure."""
+    base = os.path.basename(os.path.realpath(os.path.expanduser(str(path or ""))))
+    for family, prefix, buys in _NAMED_HATCHES:
+        if base == family.strip() or (prefix and base.startswith(family)):
+            return buys.format(name=base)
+    return None
+
+
+def _grant_family(real):
+    """What a grant is FOR, for spotting the same thing granted twice: the MCP tool or named hatch
+    (rm-rf, a gh verb) by its name, and anything else by its path. Pure."""
+    base = os.path.basename(str(real or ""))
+    if base.startswith("mcp__") or named_hatch(real):
+        return base
+    return str(real or "")
+
+
+def _standing_remedy(real):
+    """The config that would make this grant unnecessary, as lines to print."""
+    base = os.path.basename(str(real or ""))
+    if base.startswith("mcp__"):
+        server = "__".join(base.split("__")[:2]) + "__"
+        return ['  .game_loop/config.local.json → "mcp_trusted_servers": ["%s"]   (the whole server)'
+                % server,
+                '  or                           → "mcp_standing_writes": ["%s"]   (this tool only)' % base,
+                "  That file is site wiring, so it takes the human's words once:",
+                "    game_loop authorize --path .game_loop/config.local.json --reason \"<their words>\""]
+    if named_hatch(real):
+        return ["  There is no standing allowance for %r. If the human authorized several at once, ask"
+                " for one" % base,
+                "  grant that says so: `--uses N`. For GitHub writes, the MCP door has one: trust",
+                '  the server with "mcp_trusted_servers" in .game_loop/config.local.json.']
+    return ['  ~/.game_loop/config.json → "allow_write_roots": ["%s"]   (machine-wide)' % _tilde(real),
+            "  It is the human's file, so it takes their words once."]
+
 def cmd_authorize(s, a):
     """Record ONE human-authorized mutation outside this repo. Consumed on use, logged forever.
 
@@ -4998,6 +6891,9 @@ def cmd_authorize(s, a):
     if not a.path or not a.reason:
         die("authorize needs --path <prefix> and --reason \"<the human's own words>\".\n"
             "This is a HUMAN escape hatch, not a convenience. Quote them, don't paraphrase.")
+    unreachable = sessionless_grant_refusal(a)
+    if unreachable:
+        die(unreachable)
     # A BRIEF IS NOT A HUMAN (#68). An unattended Crawler spent this hatch twice on its own prompt,
     # recording "brief instructs: ..." as the human's words. From inside that session the brief IS
     # the instruction from its principal — the only voice it hears, arriving exactly as a human
@@ -5031,6 +6927,39 @@ def cmd_authorize(s, a):
     except ValueError as e:
         die("REFUSED — %s" % e)
     real = os.path.realpath(os.path.expanduser(a.path))
+    # THE SECOND GRANT FOR THE SAME THING IS A DECISION, NOT A NOTICE (showrunner-code-owner and
+    # Jonah, 2026-11-13). Eight grants in one session for gh writes, each printing "the config
+    # entry is the remedy", and the remedy was raised with the human only after about five. His
+    # words: "I built that in so you could make the decision on the first one you did, not N
+    # number." A notice beside a call that succeeded reads as background, so the repeat is refused
+    # until the agent decides: put the standing remedy to the human, or say why not with --again,
+    # which is logged. KEYED ON WHAT THE GRANT IS FOR (path, MCP tool, named hatch), never on the
+    # reason's wording, which a rephrase walks past; the reason-match notice below stays a notice.
+    # NOT A BLOCK ON THE FIX (INV5): --again gets through, so this hatch can always still be spent.
+    _fam = _grant_family(real)
+    _same = [g for g in (s.get("authorized") or [])
+             if isinstance(g, dict) and _grant_family(g.get("path")) == _fam]
+    # THE IN-TOOL FORM IS NAMED HERE TOO (showrunner-code-owner, 2026-11-18): Jonah had to remind
+    # an agent, over a long run, that one grant can carry several uses for a bounded time. The
+    # remedies above are config files, and a human who would say "yes for this week" to the hatch
+    # is not always one who wants machine-wide config changed. `--expires` ALONE does not make a
+    # grant standing — uses still deplete (grant_live) — so the line names both flags together.
+    if _same and not (getattr(a, "again", None) or "").strip():
+        die("REFUSED — this session has already been granted %r %d time(s). A second one is a "
+            "decision, not a formality:\n\n"
+            "  1. put the STANDING remedy to the human now, so they decide it once:\n%s\n"
+            "     or, without config, ONE grant that covers the run, if that is what they said:\n"
+            "       game_loop authorize --path %s --reason \"..\" --again \"<why>\" --uses 20 --expires 7d\n"
+            "     (--expires alone does not do it: each use still spends one of --uses)\n"
+            "  2. or, if a standing allowance is wrong here, say why and grant once more:\n"
+            "       game_loop authorize --path %s --reason \"..\" --again \"<why not standing>\"\n\n"
+            "Jonah, 2026-11-13: \"I built that in so you could make the decision on the first one "
+            "you did, not N number.\""
+            % (os.path.basename(_fam) or _fam, len(_same), "\n".join(_standing_remedy(real)),
+               a.path, a.path))
+    if (getattr(a, "again", None) or "").strip():
+        logline({"kind": "authorize_again", "path": real, "family": _fam,
+                 "prior_in_session": len(_same), "why_not_standing": a.again})
     # BEFORE the append and the logline below, or this grant counts itself as its own precedent.
     recur = recurrence_lines(a.reason, real, a.path)
     # PROVENANCE THE AGENT DID NOT TYPE. `arm` is the T3 mechanism and it writes state; an
@@ -5038,6 +6967,8 @@ def cmd_authorize(s, a):
     # Not a gate — an interactive human speaks directly and arms nothing — but the difference between
     # "a human was asked here" and "nobody was" stops being invisible in the record.
     _armed = s.get("t3_armed") or {}
+    if _armed.get("spent"):
+        _armed = {}       # asked already: that is asked_spent's claim below, not a live question's
     auth = {"path": real, "reason": a.reason, "at": now(), "uses_left": int(a.uses or 1),
             "expires_at": expires_at,
             "asked_via_arm": bool(_armed.get("question")),
@@ -5052,8 +6983,13 @@ def cmd_authorize(s, a):
     save(s)
     logline({"kind": "authorize", "path": real, "reason": a.reason, "uses": auth["uses_left"],
              "asked_via_arm": auth["asked_via_arm"], "asked_spent": auth["asked_spent"]})
-    out("✓ AUTHORIZED — one mutation outside this repo.",
-        f"  path  : {real}",
+    _named = named_hatch(a.path)
+    out(*(["✓ AUTHORIZED — a NAMED grant, not a path: %r." % os.path.basename(real),
+           f"  buys  : {_named}",
+           f"  stored: {real} (the guard matches the name; no file is involved)"]
+          if _named else
+          ["✓ AUTHORIZED — one mutation outside this repo.",
+           f"  path  : {real}"]),
         f"  reason: {a.reason}",
         f"  uses  : {auth['uses_left']}",
         # SAID EITHER WAY. "no expiry" printed beside a grant is the one line that makes an
@@ -5132,8 +7068,12 @@ def attribution_tree():
     Same answer the commit gate resolves for the tree a commit LANDS in (#28), so the two sets
     describe one world. A cwd somewhere else entirely falls back to the project rather than
     attributing a foreign checkout's refs.
+
+    RECORD_REPO, not REPO_ROOT: the attribution is written into the session's record and read back
+    by the commit gate of the checkout that owns it, so "the project" is that checkout. They differ
+    only when a main-checkout session runs a worktree's copy (session_home).
     """
-    root = os.path.realpath(REPO_ROOT)
+    root = os.path.realpath(RECORD_REPO)
     try:
         cwd = os.getcwd()
     except OSError:
@@ -5180,7 +7120,8 @@ def merge_files(tree, ref):
     diff = _git_out(tree, "diff", "--name-only", base + ".." + sha)
     if diff is None:
         return None, "git could not diff %s..'%s' in %s" % (base[:8], ref, tree)
-    prefix = os.path.relpath(tree, os.path.realpath(REPO_ROOT))
+    # The record's path space (RECORD_REPO), for the reason attribution_tree gives.
+    prefix = os.path.relpath(tree, os.path.realpath(RECORD_REPO))
     paths = []
     for line in diff.splitlines():
         p = line.strip()
@@ -6642,7 +8583,26 @@ _ASK_MARKERS = [
     # "you'd rather" is not "would you rather" — a contraction and a different word order.
     "you would rather", "unless you", "if you would prefer", "if you prefer",
     "say the word", "up to you", "your preference", "or i can ", "or i could ",
+    # #137: an owner turn offered two options and ended "nothing gets written until you've chosen".
+    # Kept to the one bare phrase the report named; the deferral itself is _DEFER_TO_HUMAN_PAT.
+    "if you want",
 ]
+
+# DEFERRING UNTIL THE HUMAN PICKS IS AN ASK WITH NO QUESTION IN IT (#137). The reported ending was
+# "Either way, nothing gets written until you've chosen": no question mark, and no marker covered
+# deferring until the human chooses. A pattern rather than the reporter's eight strings, for the
+# reason _CONTRACTIONS gives: the next tense or connective nobody listed is already covered.
+_DEFER_TO_HUMAN_PAT = re.compile(
+    # "when" and "after" are left out on purpose: "it refuses when you choose X" is how a report
+    # explains a rule, while "until"/"once"/"whichever" put the next step in the human's hands.
+    r"\b(?:until|once|whichever|whatever) you (?:have )?"
+    r"(?:choose|chose|chosen|decide|decided|pick|picked|prefer)\b")
+
+# A MENU IS THE ASK EVEN WITH EVERY SENTENCE A STATEMENT (#137): "**Recommended:** X" on one line and
+# "**Or** Y" on another hands the human a choice. Both lines are required, at line start (after a list
+# bullet), so neither a lone "recommended:" note nor a sentence that opens with "Or" fires it.
+_MENU_RECOMMENDED = re.compile(r"^(?:[-*•]|\d+[.)])?\s*\*{0,2}recommended\*{0,2}\s*:", re.M)
+_MENU_ALTERNATIVE = re.compile(r"^(?:[-*•]|\d+[.)])?\s*\*{0,2}or\b", re.M)
 
 # CONTRACTIONS ARE WHY THE LIST MISSED IT, and expanding them is worth more than the two strings
 # it would have taken to patch that one sentence. Every marker here is written expanded, so
@@ -6653,6 +8613,9 @@ _CONTRACTIONS = (
     ("i'll", "i will"), ("we'll", "we will"), ("you'll", "you will"),
     ("i'd", "i would"), ("you'd", "you would"), ("we'd", "we would"),
     ("let's", "let us"), ("i'm", "i am"), ("you're", "you are"),
+    # #137's sentence said "until you've chosen", and with no expansion for 've the deferral
+    # pattern below could not see it.
+    ("i've", "i have"), ("you've", "you have"), ("we've", "we have"),
 )
 
 # A WORD INSERTED BETWEEN VERB AND PARTICLE also slipped past: the list had "i'll pick up" and the
@@ -6696,9 +8659,12 @@ def _asked_the_user(text):
     if not text:
         return False
     t = _normalise(text)
-    if any(_normalise(mk) in t for mk in _ASK_MARKERS):
+    if any(_normalise(mk) in t for mk in _ASK_MARKERS) or _DEFER_TO_HUMAN_PAT.search(t):
         return True
-    tail = [ln.strip() for ln in (text or "").lower().strip().splitlines() if ln.strip()][-3:]
+    lowered = text.lower()
+    if _MENU_RECOMMENDED.search(lowered) and _MENU_ALTERNATIVE.search(lowered):
+        return True
+    tail =[ln.strip() for ln in (text or "").lower().strip().splitlines() if ln.strip()][-3:]
     return any(ln.endswith("?") for ln in tail)
 
 
@@ -7050,7 +9016,13 @@ def _stop_verdict(s, payload):
         if m.get("cleared_at") and s.get("stops_since_clear", 0) < 3:
             _t, _ = _last_assistant_text(payload)
             if _promised_to_continue(_t):
-                return False, "cleared-then-announced", (
+                # (allow, REASON, LOG RECORD), in that order. This branch shipped with the tag in
+                # the reason slot and the explanation in the record slot, so cmd_stopgate passed a
+                # STRING to logline and died on `{**stamp, **rec}`: exit 1, which Claude Code reads
+                # as a non-blocking hook error. Every time it fired, the turn ended anyway. The
+                # suite drove this function directly and asserted on slot [2], so it encoded the
+                # bug; it now also runs the branch end to end through `stopgate`.
+                return False, (
                     "STOP GATE — you cleared the mandate and then said you were carrying on.\n\n"
                     "  cleared: %s\n\n"
                     "Those two cannot both be true at a turn-end. Clearing says the work is done;\n"
@@ -7058,7 +9030,9 @@ def _stop_verdict(s, payload):
                     "gate stays armed for — three turn-ends after a clear and no longer.\n\n"
                     "Either DO the thing you just named, or end with what is actually true:\n"
                     "the work is finished and you are waiting for them."
-                    % (m.get("cleared_at") or "?"))
+                    % (m.get("cleared_at") or "?")), {
+                    "kind": "stop_cleared_then_announced", "cleared_at": m.get("cleared_at"),
+                    "stops_since_clear": s.get("stops_since_clear", 0)}
         # With no mandate bound, this gate is otherwise INERT. It must never sit between the human
         # and a normal conversation, or it earns its own removal.
         return True, "no mandate bound — gate inert", None
@@ -7289,9 +9263,63 @@ def _stop_verdict(s, payload):
 # tighter: what it asks for is a command in this session, where a `stop` attachment asks for an
 # effect somewhere else, and an effect somewhere else legitimately needs a retry.
 STOP_TRIGGER_BLOCK_LIMIT = 3
+# THE GATE MUST FINISH INSIDE ITS OWN HOOK (#133). The harness kills a Stop hook at its `timeout`,
+# a killed hook is non-blocking, and the consume (arm spent, checkpoint used) runs AFTER the
+# triggers. So with triggers summing past the hook's 10s, every turn-end was an unchecked allow and
+# one arm was "spent" 683 times while its count moved 16. The triggers now share a budget that
+# leaves STOP_GATE_RESERVE_SEC of the hook's timeout for the verdict itself.
+STOP_TRIGGER_BUDGET_SEC = 60.0
+STOP_GATE_RESERVE_SEC = 4.0
 
 
-def stop_trigger_block(s, payload, notices):
+def stop_hook_timeout():
+    """The `timeout` this project's Stop hook gives `stopgate`, read from .claude/settings*.json.
+
+    None when it cannot be read or no Stop hook runs stopgate: COULD NOT TELL, and the caller then
+    keeps its own budget rather than inventing a hook limit."""
+    best = None
+    for fn in ("settings.json", "settings.local.json"):
+        try:
+            with open(os.path.join(REPO_ROOT, ".claude", fn)) as f:
+                hooks = (json.load(f).get("hooks") or {}).get("Stop") or []
+        except (OSError, ValueError, AttributeError):
+            continue
+        for grp in hooks if isinstance(hooks, list) else []:
+            for h in (grp.get("hooks") or []) if isinstance(grp, dict) else []:
+                if isinstance(h, dict) and "stopgate" in str(h.get("command") or ""):
+                    try:
+                        t = float(h.get("timeout"))
+                    except (TypeError, ValueError):
+                        continue
+                    best = t if best is None else min(best, t)
+    return best
+
+
+def stop_trigger_budget():
+    """(seconds the stop triggers may spend in total, the hook timeout it was cut to or None)."""
+    try:
+        budget = float(config().get("stop_trigger_budget_sec") or STOP_TRIGGER_BUDGET_SEC)
+    except (TypeError, ValueError):
+        budget = STOP_TRIGGER_BUDGET_SEC
+    hook = stop_hook_timeout()
+    if hook is not None and hook - STOP_GATE_RESERVE_SEC < budget:
+        return max(0.0, hook - STOP_GATE_RESERVE_SEC), hook
+    return budget, None
+
+
+# WHY THE GATE IS LETTING THIS TURN END, as the attachments are told it (#134). Without it an
+# attachment could not see that the session had just done what it asked: a stall check whose own
+# advice is `arm` blocked the arm it asked for three turn-ends running, because the arm stays unspent
+# while anything blocks and nothing in the payload said one was there. Only the ATTACHMENT can know
+# whether an arm answers it ("the session is waiting on a human" does; "the tree is dirty" does not),
+# so the gate states the fact and decides nothing for it. Public words, not the log's `kind`s: a
+# consumer's script keys on these, and a log field renamed for the log's sake must not break it.
+STOP_ALLOWED_BY = {None: "no_mandate", "t3_spend": "arm", "checkpoint": "checkpoint",
+                   "mandate_park_stop": "park", "stop_gate_exhausted": "breaker",
+                   "stop_after_block": "reentry"}
+
+
+def stop_trigger_block(s, payload, notices, allowed_by=None):
     """Run this project's `stop` attachments. Returns the text that BLOCKS turn-end, or None.
 
     Non-zero exit blocks and its stderr goes back to the model — cmd_stopgate's contract, handed to
@@ -7308,11 +9336,31 @@ def stop_trigger_block(s, payload, notices):
     # whether a turn may end wants the same evidence this gate uses — the closing message above all,
     # since "did it answer the question" is a question about that text — and re-deriving it from the
     # transcript is work the harness has already done.
-    fields = ("session_id", "transcript_path", "stop_hook_active", "last_assistant_message")
+    # background_tasks rides along because a turn that ends while one is RUNNING is an honest wait
+    # (its completion re-invokes the session), which is the first thing an announce check must
+    # tell apart from a stall. Missing from this list, `stopcheck announced-work` read every such
+    # wait as a stall: the check existed and its input never arrived.
+    # session_crons for the same reason: a ScheduleWakeup or a CronCreate is the host saying the
+    # session will be woken again, which is in-flight work just as a background task is.
+    fields = ("session_id", "transcript_path", "stop_hook_active", "last_assistant_message",
+              "background_tasks", "session_crons")
     tp = {k: payload.get(k) for k in fields if payload.get(k) is not None}
-    tp.update({"event": "stop", "project": config().get("project_name"), "session": SESSION})
+    tp.update({"event": "stop", "project": config().get("project_name"), "session": SESSION,
+               "gate_allowed_by": allowed_by})
     blocks, seen = [], s.setdefault("stop_triggers", {})
+    budget, hook_cut = stop_trigger_budget()
+    deadline = time.time() + budget
+    skipped = []
     for t in trigs:
+        left = deadline - time.time()
+        if left < 1.0:
+            # OUT OF BUDGET: not run at all, which is COULD NOT TELL, same as a timeout. The streak is
+            # left alone for the same reason. Skipping is what lets the verdict below be written.
+            _nm = str(t.get("name") or "(unnamed)")
+            skipped.append(_nm)
+            logline({"kind": "stop_trigger_failed_open", "name": _nm, "why": "budget",
+                     "budget_sec": budget, "hook_timeout": hook_cut})
+            continue
         # ALL OF THEM RUN, even after one has already said no, and that is a decision rather than an
         # oversight. Short-circuiting would save nothing on the passing path (every attachment must
         # pass for the turn to end, so all of them run anyway) and would cost two things on the
@@ -7321,7 +9369,15 @@ def stop_trigger_block(s, payload, notices):
         # otherwise cost N turns to surface — and a skipped attachment can neither increment nor
         # reset its own count, so its bound would stop being measured in turn-ends and could sit on
         # a stale streak indefinitely. The latency is the sum of the timeouts either way.
-        name, ran, code, body, err = _run_trigger(s, t, "stop", tp, default_timeout=10.0)
+        # ITS OWN STREAK, so an attachment can price a repeat. `reflexive-ask` challenges a
+        # closing question once and lets the next turn-end through, and it cannot keep that fact
+        # itself: it runs as a subprocess, and this process saves `s` after every attachment has
+        # run, so anything it wrote to state.json would be overwritten. The count lives here
+        # already; this hands each attachment ITS count, never another one's.
+        tp["consecutive_blocks"] = int(
+            (seen.get(str(t.get("name") or "(unnamed)")) or {}).get("consecutive", 0) or 0)
+        name, ran, code, body, err = _run_trigger(s, t, "stop", tp, default_timeout=10.0,
+                                                  max_timeout=left)
         rec = seen.setdefault(name, {})
         n = rec.get("consecutive", 0)
         if not ran:
@@ -7370,6 +9426,17 @@ def stop_trigger_block(s, payload, notices):
         logline({"kind": "stop_trigger_block", "name": name, "consecutive": n,
                  "limit": STOP_TRIGGER_BLOCK_LIMIT, "detail": detail[:200]})
         blocks.append((name, n, detail))
+    if skipped:
+        why = (f"the Stop hook gives stopgate {hook_cut:.0f}s and the verdict needs "
+               f"{STOP_GATE_RESERVE_SEC:.0f}s of it" if hook_cut is not None
+               else f"stop_trigger_budget_sec is {budget:.0f}s")
+        notices.append(
+            f"⚠ STOP TRIGGERS SKIPPED — {len(skipped)} not run, out of time: {', '.join(skipped)}.\n"
+            f"  The triggers share {budget:.0f}s because {why}. Running past it would get this whole\n"
+            "  gate killed by the harness, which ends the turn UNCHECKED and leaves an armed question\n"
+            "  unspent (#133). The skipped ones are not a pass: nothing they check was looked for.\n"
+            + ("  Raise the stopgate Stop hook's \"timeout\" in .claude/settings.json (120 fits\n"
+               "  the default budget), or shorten the triggers.\n" if hook_cut is not None else ""))
     if not blocks:
         return None
     lines = ["STOP GATE CLOSED — this project attached a check to turn-end, and it says no.\n"]
@@ -7381,8 +9448,11 @@ def stop_trigger_block(s, payload, notices):
         "which is the entire reason it holds every time rather than most times. Do ONE of these:\n\n"
         "  1. DO WHAT IT ASKS, then end the turn again. Nearly always correct: the check is cheap\n"
         "     and it passes the moment the thing it wants is true.\n"
-        "  2. If it is WRONG, it is not a law — it is a line in .game_loop/triggers.json. Fix the\n"
-        "     command or detach it. Nothing here stops you editing the file that configures it.\n\n"
+        "  2. If it is WRONG, it is not a law — it is a line in .game_loop/triggers.json (this\n"
+        "     machine's) or .game_loop/triggers.shared.json (the project's, committed). Fix the\n"
+        "     command or detach it. Nothing here stops you editing the file that configures it.\n"
+        "     A project rule is the team's: change it in a commit they can see, or override it\n"
+        "     for this machine with an entry of the same name in triggers.json.\n\n"
         f"It stands down after {STOP_TRIGGER_BLOCK_LIMIT} consecutive blocks and lets the turn end,\n"
         "so an attachment whose condition nobody present can satisfy cannot trap this session.")
     return "\n".join(lines)
@@ -7538,7 +9608,9 @@ def cmd_stopgate(s, a, payload):
                 "  BLIND SPOT: an in-process subagent in the SAME tree shares this cwd and cannot be\n"
                 "  told apart here at all. The words are the only tell, which is where #88 landed too.")
         try:
-            tblock = stop_trigger_block(s, payload, notices)
+            tblock = stop_trigger_block(
+                s, payload, notices,
+                allowed_by=STOP_ALLOWED_BY.get((rec or {}).get("kind"), "other"))
         except Exception as exc:  # noqa: BLE001 — belt beside the braces in _run_trigger
             # That runner already turns everything a command can do into an answer, so reaching here
             # means the promise was wrong. This is the one case that would gate every turn-end in
@@ -7623,10 +9695,16 @@ def cmd_stopgate(s, a, payload):
             # one session, on two authorizations the human had explicitly granted out loud.
             s["t3_last_asked"] = {"question": (s["t3_armed"].get("question") or ""),
                                   "at": now()}
-            if s["t3_armed"].get("slack_ts"):
-                s["t3_armed"]["spent"] = True
-            else:
-                s["t3_armed"] = None
+            # A DESK ARM IS KEPT TOO (harbor-owner, 10-08). Nulling it told the watchdog nobody was
+            # waiting while the human held an unanswered question, and it rang every turn-end until
+            # they answered. Kept spent, with the transcript offset it was asked at, so the watchdog
+            # can tell the human's next typed message (the answer) from everything after it.
+            s["t3_armed"]["spent"] = True
+            s["t3_armed"]["asked_at"] = now()
+            try:
+                s["t3_armed"]["asked_size"] = os.path.getsize(payload.get("transcript_path"))
+            except (OSError, TypeError):
+                s["t3_armed"]["asked_size"] = None
             s["t3_spend_count"] = s.get("t3_spend_count", 0) + 1
         s["stop_ok"] = False                # CONSUME: one checkpoint == one turn-end
         s["stop_ok_notes"] = None
@@ -7781,6 +9859,33 @@ def hooks_live_warning():
     return None
 
 
+
+def host_without_statusline():
+    """A phrase naming this session's host when it never runs the statusline command, else None.
+
+    The statusline is the ONLY source of usage limits (see limits_inert_warning), so on such a host
+    a snapshot can never refresh and limit protection is unavailable rather than pending.
+
+    SRCODE_HOST=1 IS CHECKED FIRST, and it is the supported marker (SRCode's docs/ARCHITECTURE.md).
+    SRCODE_HOST=1 WITHOUT SRCODE_STATUSLINE=1, so it clears on its own when SRCode starts feeding the
+    statusline. MEASURED 2026-11-10 in a session SRCode hosted (SRCODE_VERSION 0.1.0+1, Claude Code 2.1.322 run as
+    `claude -p --input-format stream-json`): the statusline is registered with refreshInterval 60, the
+    tap writes limits.json when handed a payload, and over four minutes of an active session, with the
+    Stop hook firing, neither limits.json nor probe/context-window.json was written. Not
+    CLAUDE_CODE_ENTRYPOINT=sdk-cli: any Agent SDK run sets that, and whether every one of them lacks a
+    statusline was not measured.
+    """
+    # SRCODE_STATUSLINE=1 means SRCode runs the session's statusLine command itself, from the
+    # rate_limit_event frames it receives (agreed with showrunner 2026-11-10, their leaf
+    # statusline-host). Then the tap is fed and this warning must clear by itself.
+    if os.environ.get("SRCODE_HOST") == "1" and os.environ.get("SRCODE_STATUSLINE") != "1":
+        return ("SRCode (SRCODE_HOST=1), which hosts Claude Code in print mode and runs no "
+                "statusline")
+    if os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "claude-vscode":
+        return ("the VSCode extension (CLAUDE_CODE_ENTRYPOINT=claude-vscode), whose UI renders no "
+                "terminal statusline")
+    return None
+
 def limits_inert_warning(snap):
     """The usage-limit family has exactly ONE source of truth, and it can go missing in silence.
 
@@ -7799,16 +9904,22 @@ def limits_inert_warning(snap):
     Returns None only when a snapshot actually carries a window; both "no file" and "file with no
     windows" are inert and say so, because for the human waiting on a page they are the same thing.
     """
-    if snap and (snap.get("windows") or {}):
-        return None
     cost = ("  While this is true: no page at the threshold, no park at exhaustion, and no ring "
             "when the\n  window resets — a limit will stop the run silently.")
-    if os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "claude-vscode":
-        return ("⚠ USAGE-LIMIT PROTECTION IS INERT — no limits snapshot, and this host is the "
-                "VSCode\n  extension (CLAUDE_CODE_ENTRYPOINT=claude-vscode), whose UI renders no "
-                "terminal statusline.\n" + cost + "\n"
+    host = host_without_statusline()
+    has_windows = bool(snap and (snap.get("windows") or {}))
+    # A STALE SNAPSHOT ON SUCH A HOST IS THE SAME SILENCE. Its windows used to end this function, so
+    # a session SRCode hosted, with an 18-day-old snapshot from another host, was told nothing here
+    # while the gates were ignoring that snapshot as stale. It cannot refresh, so it is said.
+    if has_windows and (fresh_snapshot(snap, time.time()) is not None or not host):
+        return None
+    if host:
+        what = ("the only snapshot is stale and cannot refresh here"
+                if has_windows else "no limits snapshot")
+        return ("⚠ USAGE-LIMIT PROTECTION IS INERT — %s: this host is\n  %s.\n" % (what, host)
+                + cost + "\n"
                 "  → Treat it as UNAVAILABLE here rather than pending. A session run from a "
-                "terminal\n    (`claude` in a shell) does fire the tap; in this window, hand off "
+                "terminal\n    (`claude` in a shell) does fire the tap; in this host, hand off "
                 "on your own clock.")
     if snap is None:
         return ("⚠ USAGE-LIMIT PROTECTION IS INERT — the statusline tap has never fired in this "
@@ -8287,9 +10398,24 @@ def cmd_sessionstart(s, a, payload):
     agent chooses to act on it, which is rung 6 of the ladder applied to the gap that decides whether
     any other rung runs at all (INV1). So this runs the verb, not an advertisement for it.
 
-    PostCompact matters as much as SessionStart: compaction is exactly when a run loses the mandate,
-    the pins and the invariants, and this repo's own instruction has always been "run status every
-    session AND after any compaction". Now the harness does it.
+    A compaction matters as much as a fresh start: it is exactly when a run loses the mandate, the
+    pins and the invariants, and this repo's own instruction has always been "run status every
+    session AND after any compaction". Claude Code covers it by running SessionStart hooks AGAIN
+    after a compaction, with `source: "compact"`, and their additionalContext reaches the model.
+
+    NOT PostCompact (#141). This was registered on PostCompact too, on the reading that the event
+    was in the settings schema's enum. What this hook printed was JSON `hookSpecificOutput`, and
+    read in the Claude Code 2.1.318 binary that is VALIDATED against an event list PostCompact is
+    not in. So echoing the event name failed validation after every compaction, loudly in the
+    /compact output, while the SessionStart(compact) run beside it delivered the context.
+    NARROWED, NOT GENERAL: this used to say a PostCompact result "never reaches the model". That
+    was read from the JSON path of one binary. showrunner measured 2.1.319 on 2026-11-09: PLAIN
+    STDOUT from a PostCompact hook did reach the model, beside the SessionStart(compact) text. So
+    the event is not inert; it is redundant here, because SessionStart(compact) already carries
+    the full context, and a second copy would only cost a second rehydration's worth of tokens. A
+    PostCompact payload is answered with silence, for installs that still carry the registration;
+    install.sh retires it. Relabelling the output "SessionStart" was rejected: it would validate,
+    and then print the whole status as JSON at the human after every compaction.
 
     THREE THINGS IT HAS TO GET RIGHT, or it becomes the defect it fixes:
       * NEVER BLOCKS. A first impression that bricks a session is one nobody gives a second chance,
@@ -8306,6 +10432,10 @@ def cmd_sessionstart(s, a, payload):
     """
     if not config().get("session_start", True):
         return                       # a project that wants silence gets silence, opt-out not opt-in
+    if payload.get("hook_event_name") == "PostCompact":
+        # Silent, and BEFORE the probe and the triggers: SessionStart(compact) runs next and does
+        # all three. Firing triggers here too would act twice for one compaction (#141).
+        return
     try:
         os.makedirs(os.path.dirname(SESSION_START_PROBE), exist_ok=True)
         with open(SESSION_START_PROBE, "w") as f:
@@ -8344,6 +10474,14 @@ def cmd_sessionstart(s, a, payload):
     except Exception:  # noqa: BLE001 — mid-install, half-written state, anything: say nothing
         pass           # ...about STATUS. A trigger that has already ACTED still gets to report it:
         #                dropping its output would leave a session that was acted upon and not told.
+    # THE TOOLS INDEX, on every source, compact included (showrunner_code#138): after a compaction
+    # an agent keeps the habits it came with and forgets the verbs. Its own try, like the triggers:
+    # an index that cannot be built must not cost the session its status.
+    try:
+        role, why = session_role()
+        parts.append("\n".join(guide_index_lines(build_parser(), role, why)))
+    except Exception:  # noqa: BLE001 — the index is an addition to the moment, never a precondition
+        pass
     if fired:
         parts.append("\n".join(fired))
     if not parts:
@@ -10877,6 +13015,117 @@ def _short(p):
 COVERAGE_SHOWN = 5
 
 
+BYPASS_WINDOW_DAYS = 7
+
+
+def recent_log_records(kinds, now=None, days=BYPASS_WINDOW_DAYS):
+    """The log records of these kinds from the last `days` days, oldest first. Raises OSError when
+    the log exists and cannot be read: the caller must say UNKNOWN, never "none". A missing log is
+    a fresh install and reads as no records."""
+    now = now or datetime.datetime.now()
+    since = now - datetime.timedelta(days=days)
+    kinds = set(kinds)
+    needles = ['"%s"' % k for k in kinds]
+    recs = []
+    try:
+        with open(LOG_F) as f:
+            for line in f:
+                if not any(n in line for n in needles):
+                    continue
+                try:
+                    r = json.loads(line)
+                    t = datetime.datetime.fromisoformat(r.get("t") or "")
+                except ValueError:
+                    continue
+                if r.get("kind") in kinds and t >= since:
+                    recs.append(r)
+    except FileNotFoundError:
+        pass
+    return recs
+
+
+def bypass_lines(now=None):
+    """The `bypass` line of the COVERAGE block: --no-verify commits recorded in the last week.
+
+    The commit gate's refusal offers --no-verify "to skip it on the record", and the write guard now
+    keeps that record (commit_gate_bypassed). A gate walked past is the other half of what it covers:
+    a rule nobody can see being skipped is a rule whose reach nobody can argue about. showrunner
+    measured 6 of 102 --no-verify commits coming straight after a refusal, and 48 pre-emptive where
+    the gate was armed (2026-11-09), so this counts the ones that still OWED a check separately.
+
+    Always one line, never silent: "none recorded" is a reading, and an unreadable log says so
+    rather than reading as none.
+    """
+    try:
+        recs = recent_log_records(["commit_gate_bypassed"], now)
+    except OSError as e:
+        return [f"  bypass : UNKNOWN — .game_loop/log.jsonl could not be read ({e.strerror}), so "
+                "--no-verify commits cannot be counted."]
+    if not recs:
+        return [f"  bypass : no --no-verify commit recorded in the last {BYPASS_WINDOW_DAYS} days."]
+    owed = [r for r in recs if r.get("verdict") == "owed"]
+    out = [f"  bypass : {len(recs)} --no-verify commit(s) in the last {BYPASS_WINDOW_DAYS} days, "
+           f"{len(owed)} of them with checks still OWED"]
+    if owed:
+        last = owed[-1]
+        names = ", ".join(last.get("owed") or []) or (last.get("report") or "see the log")
+        out.append(f"           latest {last.get('t', '?')}: {names[:150]}")
+    return out
+
+
+def shell_gate_lines(now=None):
+    """The `shell` line of the COVERAGE block: shell-gate refusals and overrides in the last week.
+
+    The shell gate's opt-out is repeating the command, so a check that misreads commands does not
+    strand anyone; it shows up HERE instead, as overrides piling up against one check. The ratio is
+    the reading: a refusal followed by a rewritten command is the gate working, an override is the
+    agent saying the gate was wrong. Always one line, and an unreadable log is UNKNOWN.
+    """
+    try:
+        recs = recent_log_records(["shell_gate_block", "shell_gate_override"], now)
+    except OSError as e:
+        return [f"  shell  : UNKNOWN — .game_loop/log.jsonl could not be read ({e.strerror}), so "
+                "shell-gate refusals and overrides cannot be counted."]
+    if not recs:
+        return [f"  shell  : no shell-gate refusal recorded in the last {BYPASS_WINDOW_DAYS} days."]
+    by = {}
+    for r in recs:
+        b = by.setdefault(r.get("check") or "?", [0, 0])
+        b[r.get("kind") == "shell_gate_override"] += 1
+    parts = ", ".join("%s refused %d, overridden %d" % (k, v[0], v[1]) for k, v in sorted(by.items()))
+    return [f"  shell  : last {BYPASS_WINDOW_DAYS} days — {parts}"]
+
+
+def ask_challenge_lines(now=None):
+    """The `asks` line of the COVERAGE block: `stopcheck reflexive-ask` outcomes in the last week.
+
+    Silent only when the check is not attached and has no record, because it is an attachment a
+    project opts into and most do not. Attached with nothing recorded says so, since that silence
+    and "never wired" must not read the same. Repeats against challenges is the reading:
+    mostly repeats means the check is noise for this project, and mostly dropped means it is
+    catching asks that were the agent's own call."""
+    kinds = list(_STOPCHECK_KIND.values())
+    try:
+        recs = recent_log_records(kinds, now)
+    except OSError as e:
+        return [f"  asks   : UNKNOWN — .game_loop/log.jsonl could not be read ({e.strerror}), so "
+                "reflexive-ask outcomes cannot be counted."]
+    if not recs:
+        try:
+            attached = any("reflexive-ask" in str(x.get("command") or "")
+                           for x in triggers_for("stop"))
+        except Exception:  # noqa: BLE001 — a status line must not take `status` down
+            attached = None
+        if attached is False:
+            return []
+        return [f"  asks   : reflexive-ask {'is attached' if attached else 'may be attached'}; "
+                f"no closing question challenged in the last {BYPASS_WINDOW_DAYS} days."]
+    n = {k: sum(1 for r in recs if r.get("kind") == k) for k in kinds}
+    return [f"  asks   : last {BYPASS_WINDOW_DAYS} days — reflexive-ask challenged "
+            f"{n['ask_challenge']}, then acted {n['ask_challenge_dropped']}, "
+            f"asked again {n['ask_challenge_repeat']}"]
+
+
 def coverage_report(s):
     """The COVERAGE block for `status` — what these rails are NOT looking at (issue #25).
 
@@ -10934,6 +13183,9 @@ def coverage_report(s):
         if unchecked:
             lines.append('           → add a rule, or list it under "unchecked-ok" in '
                          ".game_loop/verify.yaml")
+    lines.extend(bypass_lines())
+    lines.extend(shell_gate_lines())
+    lines.extend(ask_challenge_lines())
     lines.append("  writes : ALLOWLIST — only this repo, the temp dir, agent memory and "
                  f"{len(cfg.get('allow_write_roots') or [])} configured allow_write_roots may be")
     lines.append("           written. Everything else is denied WITHOUT being named, so nothing "
@@ -11129,6 +13381,69 @@ def _same_bytes(a, b):
         return None
 
 
+def _local_key_diff(here, there):
+    """Which config.local.json keys differ between two trees, and how (showrunner, 2026-11-16).
+
+    showrunner writes one allow_write_roots entry into a Crawler's tree, and `notes-drifted` told it
+    only that the FILE differed, so it recomputed its own entry to excuse exactly that. This names
+    the keys. A list value is compared as a set of entries: {"only_here": [...], "only_there": [...]}.
+    Anything else is {"here": v, "there": v}, with a key absent on one side given as null and
+    "present" naming the side that has it. A file that is not a JSON object gives
+    {"unparsed": [the side(s)]}: the bytes differ and the keys cannot be told, which is never {}.
+    """
+    sides = {}
+    for name, path in (("here", here), ("there", there)):
+        try:
+            with open(path) as fh:
+                d = json.load(fh)
+            sides[name] = d if isinstance(d, dict) else None
+        except (OSError, ValueError):
+            sides[name] = None
+    bad = [n for n in ("here", "there") if sides[n] is None]
+    if bad:
+        return {"unparsed": bad}
+    h, t = sides["here"], sides["there"]
+    out = {}
+    for k in sorted(set(h) | set(t)):
+        a, b = h.get(k), t.get(k)
+        if a == b and (k in h) == (k in t):
+            continue
+        if isinstance(a, list) and isinstance(b, list):
+            ja = [json.dumps(x, sort_keys=True) for x in a]
+            jb = [json.dumps(x, sort_keys=True) for x in b]
+            out[k] = {"only_here": [x for x, j in zip(a, ja) if j not in jb],
+                      "only_there": [x for x, j in zip(b, jb) if j not in ja]}
+        else:
+            ent = {"here": a, "there": b}
+            if (k in h) != (k in t):
+                ent["present"] = "here" if k in h else "there"
+            out[k] = ent
+    return out
+
+
+def _local_keys_sentence(keys):
+    """One sentence over _local_key_diff's answer, for the human-facing detail."""
+    if not keys:
+        return ("The keys could not be told apart: the bytes differ but every key holds the same "
+                "value (formatting or order), so the effective policy matches.")
+    if "unparsed" in keys:
+        return ("Its keys could not be compared: the copy " + " and ".join(
+            "in this tree" if n == "here" else "in the main checkout" for n in keys["unparsed"])
+            + " is not a readable JSON object.")
+    parts = []
+    for k, v in keys.items():
+        if "only_here" in v:
+            bits = []
+            if v["only_here"]:
+                bits.append("only here: " + ", ".join(json.dumps(x) for x in v["only_here"]))
+            if v["only_there"]:
+                bits.append("only in the main checkout: " + ", ".join(json.dumps(x) for x in v["only_there"]))
+            parts.append("%s (%s)" % (k, "; ".join(bits) or "same entries, different order"))
+        else:
+            parts.append("%s (here %s, main checkout %s)" % (k, json.dumps(v["here"]), json.dumps(v["there"])))
+    return "Keys that differ: " + "; ".join(parts) + "."
+
+
 # `worktree --porcelain` verdicts, and what each is FOR. Only "clean" means compared-and-matching,
 # and it is the only 0 — the ways of not knowing are deliberately NOT folded in with it, because a
 # caller that reads "cannot determine" as "clean" is the exact silent-and-wrong failure this exists
@@ -11256,24 +13571,19 @@ def worktree_drift():
         return {**base, "status": "unreadable",
                 "detail": "rule file(s) could not be read, so they are NOT known to match: "
                           + ", ".join(rules["unreadable"])}
-    # These two ask about the OWNED files specifically. Testing `harness` here once `harness`
-    # included code meant a drifted SCRIPT returned "notes-drifted" and never reached its own
-    # branch -- the widening silently swallowing the finding it was added to surface.
+    # EVERY "COULD NOT TELL" AND EVERY ENFORCING FINDING COMES BEFORE ANY NOTES FINDING (2026-11-16).
+    # The owned-file branch used to sit here, above the code checks, and it returned notes-drifted
+    # (exit 3, warn) for ANY owned difference. LEDGER.md is owned and differs between trees as a
+    # matter of course, so a tree whose ledger had notes in it and whose SCRIPT differed answered
+    # notes-drifted, and an orchestrator that blocks on exit 1 integrated a drifted harness. Its
+    # detail sentence was also the config.local.json one, so a ledger difference was reported as a
+    # policy difference. Found by reproducing both while adding the key diff showrunner asked for.
+    # The order is now: rules, then the ways of not knowing, then code, then notes.
     _local = _compare(["config.local.json"], pdir)
-    base["local_override"] = _local
+    base["local_override"] = {**_local, "keys": (_local_key_diff(
+        os.path.join(ROOT, "config.local.json"), os.path.join(pdir, "config.local.json"))
+        if _local["drifted"] else {})}
     base["compares"]["local_override"] = ["config.local.json"]
-    if owned["drifted"]:
-        return {**base, "status": "notes-drifted",
-                    "detail": "config.local.json differs between these trees. It is not a rule file, "
-                              "but its keys MERGE WITH UNION semantics — allow_write_roots, "
-                              "deploy_verbs, read_roots and every mcp_* grant — so the two trees can "
-                              "enforce different EFFECTIVE policy while every rule file is "
-                              "byte-identical."
-                              + (" Owned files also differ: " + ", ".join(owned["drifted"])
-                                 if owned["drifted"] else "")}
-        return {**base, "status": "notes-drifted",
-                "detail": "the rules match; these owned-but-not-rule file(s) differ, which is "
-                          "ordinary for per-tree notes: " + ", ".join(owned["drifted"])}
     if owned["unreadable"]:
         return {**base, "status": "unreadable",
                 "detail": "owned file(s) could not be read: " + ", ".join(owned["unreadable"])}
@@ -11301,7 +13611,7 @@ def worktree_drift():
                           + ". A game_loop before this fix reported THIS tree as clean, exit 0."}
     if code["drifted"]:
         return {**base, "status": "code-drifted",
-                "detail": "the rules and notes match, but these harness SCRIPTS differ, so the two "
+                "detail": "the rules match, but these harness SCRIPTS differ, so the two "
                           "trees do not enforce them the same way: " + ", ".join(code["drifted"])}
     # LAST, BELOW EVERY DETERMINED FINDING ABOUT THE HARNESS ITSELF. config.local.json changes
     # EFFECTIVE policy — its keys merge with UNION semantics, so allow_write_roots and every mcp_*
@@ -11319,12 +13629,19 @@ def worktree_drift():
     # would keep. The attack path (a session authoring one) is closed at the WRITE by #65; this
     # comparison exists so that two trees which BOTH carry local wiring and disagree stop looking
     # byte-identical to the layer above.
+    notes = []
+    if owned["drifted"]:
+        notes.append("these owned-but-not-rule file(s) differ, which is ordinary for per-tree "
+                     "notes: " + ", ".join(owned["drifted"]))
     if _local["drifted"]:
+        notes.append("config.local.json differs between these trees. Not a rule file, but its "
+                     "keys MERGE WITH UNION semantics — allow_write_roots, deploy_verbs, "
+                     "read_roots and every mcp_* grant — so these trees can enforce different "
+                     "EFFECTIVE policy while every rule file is byte-identical. "
+                     + _local_keys_sentence(base["local_override"]["keys"]))
+    if notes:
         return {**base, "status": "notes-drifted",
-                "detail": "config.local.json differs between these trees. Not a rule file, but its "
-                          "keys MERGE WITH UNION semantics — allow_write_roots, deploy_verbs, "
-                          "read_roots and every mcp_* grant — so these trees can enforce different "
-                          "EFFECTIVE policy while every rule file is byte-identical."}
+                "detail": "the rules and harness scripts match; " + " Also, ".join(notes)}
     pin_note = ""
     if there_pinned and not here_pinned:
         # STATED, NOT AUTO-FIXED (#38). A pin is deliberately not carried into a worktree: a
@@ -11994,6 +14311,7 @@ def self_hooks_block(code):
         wire("guard-writes.sh"),
         wire("guard-mcp.sh"),
         wire("game_loop limitgate"),
+        wire("game_loop crongate"),
         wire("game_loop stopgate"),
         wire("game_loop sessionstart"),
         wire("watchdog"),
@@ -12324,8 +14642,7 @@ def cmd_status(s, a):
     snap = load_limits()
     lim = limits_summary(snap) if snap else None
     if lim:
-        over = binding_windows(snap, float(limits_cfg()["threshold_pct"]), time.time())
-        out("limits: " + lim + ("  ⚠ HANDOFF DUE — the limitgate is closed" if over else ""))
+        out(*limits_status_lines(snap, lim, time.time()))
     if (w := limits_inert_warning(snap)):   # says what is OFF, not merely that a file is missing
         out(w)
     if notify:
@@ -12749,6 +15066,41 @@ HARDEN_LADDER = [
 ]
 
 
+def harden_rung(text):
+    """argparse type for `harden --rung`: a ladder rung 1..6, returned as an int.
+
+    It was a free string, so the record and the trigger payload carried "3", and two consumers'
+    harden triggers (llm_chat's learnings-broadcast, wcs's broadcast-learning) each found that out
+    from a captured payload after shaping code to an int. Free text also let the wrong ladder in:
+    wcs's log holds two hardens at rung "T0", which is the COST ladder (T0-T3), not this one. A rung
+    nobody can read as a number is not a rung, so it is refused where it is typed (rung 2, LOUD).
+    Records written before this keep their strings; anything reading the log must take both."""
+    t = (text or "").strip()
+    if t in {"1", "2", "3", "4", "5", "6"}:
+        return int(t)
+    hint = ("  (T0-T3 is the cost ladder for spending effort; --rung is the HARDEN ladder)"
+            if re.fullmatch(r"[Tt]\d", t) else "")
+    raise argparse.ArgumentTypeError(
+        "%r is not a harden rung. Take one of:\n  %s%s"
+        % (text, "\n  ".join(HARDEN_LADDER), ("\n" + hint) if hint else ""))
+
+
+def artifact_relative(paths):
+    """Each resolved artifact path relative to this repo, or None for one outside it.
+
+    The payload's `artifact` holds ABSOLUTE paths, which is right for a trigger that opens the file
+    and wrong for one that shares the learning: a room or an issue would see this machine's
+    layout. wcs's broadcast-learning reduced them by hand. This is that reduction, done once,
+    beside the absolute list rather than instead of it, so no existing trigger changes."""
+    repo = os.path.realpath(REPO_ROOT)
+    out = []
+    for p in paths:
+        rp = os.path.realpath(p)
+        out.append(os.path.relpath(rp, repo)
+                   if rp == repo or rp.startswith(repo + os.sep) else None)
+    return out
+
+
 def cmd_harden(s, a):
     """Record a learning converted into an artifact the harness enforces.
 
@@ -12807,7 +15159,9 @@ def cmd_harden(s, a):
         out("", n)
     out(*fire_triggers(s, "harden", {
         "event": "harden", "learning": a.learning, "general": general or None,
-        "artifact": list(resolved.values()), "mechanism": a.mechanism, "rung": a.rung,
+        "artifact": list(resolved.values()),
+        "artifact_relative": artifact_relative(resolved.values()),
+        "mechanism": a.mechanism, "rung": a.rung,
         "project": config().get("project_name"), "session": SESSION}))
     flair_out(s, "harden")
 
@@ -13028,6 +15382,8 @@ PROSE_OPTS = ("--assert", "--learning", "--mechanism", "--general", "--reason", 
               "--notes", "--text", "--because", "--confidence", "--promises", "--doing",
               # the autonomy loop's own prose, and the most expensive to corrupt
               "--set", "--question", "--predict", "--next",
+              # why a repeated grant is not a standing allowance: read later by whoever audits it
+              "--again",
               # the evidence family's descriptive halves — what a thing MEANS, not where it lives
               "--known-state", "--measures", "--connects", "--recheck",
               # a recovery path is read by a session that has ALREADY lost the context to spot a
@@ -13126,10 +15482,339 @@ def resolve_prose(p, a):
                 "bounds the exposure, it does not remove it.")
 
 
-def main():
-    p = argparse.ArgumentParser(prog="game_loop")
+# ── the verb guide ───────────────────────────────────────────────────────────────────────────────
+#
+# ONE ENTRY PER VERB: purpose, when to reach for it, and an example that parses. Asked for by
+# showrunner-code-owner (2026-11-18, SupposedlySam/showrunner_code#138): SRCode builds a searchable
+# Tools guide that reminds an agent of a verb it has forgotten — the incident behind it was an agent
+# that, over a long run, stopped remembering `authorize --expires` existed. It read `--help`, and 36
+# of the 38 verbs printed no one-line summary there.
+#
+# THIS TABLE IS THE ONE SOURCE. `build_parser` hands `purpose` to every sub-parser as its help and
+# description, so `game_loop --help` and `game_loop <verb> --help` print it, and `guide --json` reads
+# purpose and flags back OUT of the built parser rather than from here — so a flag added to the
+# parser shows up in the guide with no second edit, and nothing here can describe a flag that is
+# gone. The suite refuses a verb with no entry, an entry with no verb, and an example that does not
+# parse, which is the whole of what keeps prose next to code from drifting.
+#
+# The JSON shape is showrunner's `guide --json` on purpose, field for field, so SRCode needs one
+# reader for both tools: {"schema": 1, "version", "verbs": [{"verb", "purpose", "when", "example",
+# "flags": [{"flag", "help", "default"}]}]}. Bump GUIDE_SCHEMA only when a field is renamed or
+# removed; adding one is safe.
+#
+# HOOK VERBS ARE LISTED TOO, with a `when` that says not to run them. A guide that left them out
+# would leave an agent who meets `stopgate` in a hook line with nothing to look it up in.
+GUIDE_SCHEMA = 1
+VERB_GUIDE = {
+    "status": ("Orientation: mandate, tier, claims, gates armed, coverage, what is owed.",
+               "First thing every session and after every compaction; again whenever unsure what "
+               "the harness thinks is going on.",
+               "game_loop status"),
+    "claim": ("Assert something about external reality, backed by a real file you read.",
+              "Before telling the human anything about a dependency, a harness or another repo. A "
+              "claim about a SET (\"only X\") needs --scope and two --probe members.",
+              'game_loop claim --assert "lamp pins by sha" --read ../lamp/README.md'),
+    "note": ("Write a line to the log; --recovery carries a remedy to a session that will wake later.",
+             "To record something a later reader needs that is not a claim or a learning, or with "
+             "--woke when an external wake landed.",
+             'game_loop note --text "suite slow on this machine: 9 min, not 6"'),
+    "doorbell": ("Print the wake-up prompt for this run, filled from live state.",
+                 "When wiring or checking what a wake (cron, waker, human) will hand the session.",
+                 "game_loop doorbell"),
+    "guardtest": ("Run your own hook script against recorded payloads and assert the exits.",
+                  "When a project writes its own hook or trigger script and wants it tested like "
+                  "game_loop's gates are.",
+                  "game_loop guardtest --fixture test/hooks.json"),
+    "harden": ("Record a learning as ENFORCED: the artifact that now checks it and how it fails.",
+               "After turning something you would have had to remember into a test, a guard or a "
+               "check. --general is the transferable form and is published to other agents.",
+               'game_loop harden --learning "pipe test output to a file" --artifact test/run.py '
+               '--mechanism "the shell gate refuses the pipe" --rung 2'),
+    "mutate": ("Prove a test is load-bearing: the tool breaks the code and the test must go red.",
+               "Before claiming a test pins a behaviour; a test that stays green with the code "
+               "broken was decoration.",
+               'game_loop mutate --prove "rejects empty input" --test "python3 -m pytest tests/" '
+               '--file src/parse.py --replace "if not text:" --with "if False:"'),
+    "kinds": ("Print the log record kinds this code writes, with their fields.",
+              "When writing a trigger or a report that reads log.jsonl, instead of guessing a kind.",
+              "game_loop kinds"),
+    "contribute": ("Record an upstream review of your learnings: what was filed, and a judgement.",
+                   "When status says learnings are due for review: ask of each whether it named a "
+                   "tool's behaviour (file it upstream) or this repo's.",
+                   'game_loop contribute --reviewed --filed none --note "all three were repo-local"'),
+    "stepback": ("Open a retro: what was learned, what was hardened, what is still remembered.",
+                 "At a milestone or when stuck. --show previews without recording; "
+                 "--nothing-to-harden --reason makes an empty retro a decision.",
+                 "game_loop stepback --show"),
+    "trans": ("Move along the cost ladder: set the tier, milestone and what you are doing now.",
+              "When the kind of work changes, e.g. from reading source (T0) to building (T2) or to "
+              "spending the human's attention (T3).",
+              'game_loop trans --tier T2 --doing "running the suite"'),
+    "authorize": ("Record a human-authorized bypass of a guard, in their words; consumed on use.",
+                  "When a guard refuses something the human said yes to. For a standing yes, ONE "
+                  "grant with --uses N --expires 7d, not a grant per call; --expires alone still "
+                  "spends a use each time.",
+                  'game_loop authorize --path ~/other-repo --reason "yes, edit that repo" '
+                  '--uses 10 --expires 7d'),
+    "attribute": ("Declare that a commit lands work another session produced, by git ref.",
+                  "When the commit gate flags files this session never edited because you are "
+                  "merging a sibling's branch.",
+                  'game_loop attribute --merge feature/x --reason "landing the sibling session\'s fix"'),
+    "mandate": ("Bind an autonomy mandate: while bound, the Stop gate refuses stopping early.",
+                "When the human hands over a task to run without them. --clear when it is done; "
+                "--park when they call a break.",
+                'game_loop mandate --set "fix the flaky suite, release when green" '
+                '--wake-path "llm_chat waker"'),
+    "arm": ("Arm ONE spend of the human's attention: the question, what you read, what you predict.",
+            "Before asking the human something under a mandate. If you can predict the answer, "
+            "do not ask.",
+            'game_loop arm --question "ship to prod tonight?" --read docs/release.md '
+            '--predict "probably tomorrow"'),
+    "checkpoint": ("Report and hand back under a mandate, without asking anything.",
+                   "When work reaches a natural stop under a mandate and nothing needs the human's "
+                   "decision.",
+                   'game_loop checkpoint --notes "suite green, released stable-abc123; next: docs"'),
+    "pin": ("Carry a load-bearing environment fact, with its reason, across sessions.",
+            "When local state the work depends on (a pinned dep, an SDK path) would be tidied away "
+            "by someone who did not know. --expect makes it a check.",
+            'game_loop pin --fact "flutter 3.22 at ~/sdk" --reason "3.24 breaks the build" '
+            '--path ~/sdk/flutter'),
+    "effector": ("Prove an action verb (click, scroll, type) really acts, before a finding leans on it.",
+                 "Before reporting what a UI does after an automated input; an exit code is not "
+                 "proof the input landed.",
+                 'game_loop effector --prove scroll --known-state "list overflows" '
+                 '--before before.png --observed after.png'),
+    "instrument": ("Admit a metric as evidence: the harm it stands for, plus a null and a positive control.",
+                   "Before a claim cites a number (latency, memory, a count) as proof.",
+                   'game_loop instrument --register rss --measures "app memory a user feels" '
+                   '--connects "ps rss of the app pid" --null 100,100 --positive 100,180'),
+    "fix": ("Prove a fix holds by exercising what it produces, not the repro of the bug.",
+            "Before reporting a fix done: a verified diagnosis is not a verified fix.",
+            'game_loop fix --prove "export keeps unicode" --promises "names survive export" '
+            '--produces out/export.csv --before before.txt --observed after.txt'),
+    "measure": ("One reading of an admitted instrument: before and after, delta computed here.",
+                "Each time you read a registered instrument across an interaction.",
+                'game_loop measure --instrument rss --before 100 --after 140 --notes "opened 50 tabs"'),
+    "notify": ("Page the configured Slack channel by hand.",
+               "When the human must see something now and is not watching the session. --test "
+               "checks the channel.",
+               "game_loop notify --test"),
+    "owned": ("Print the user-owned file set (the harness's own files), for tools.",
+              "When a tool needs to know which files are game_loop's rather than the project's.",
+              "game_loop owned --porcelain"),
+    "watchdog": ("Is the waiting seam armed, and what did the watchdog last say?",
+                 "When a session should be woken while idle and you need to know whether anything "
+                 "will ring.",
+                 "game_loop watchdog --porcelain"),
+    "worktree": ("Does this tree carry the project's rules, or its own drifted copy?",
+                 "In a git worktree or a copy, before trusting that the gates here are the project's.",
+                 "game_loop worktree --porcelain"),
+    "self": ("Run the harness from a pinned checkout of itself, so editing it cannot break the hooks.",
+             "In game_loop's own repo, after a commit you want the hooks to run: --pin <sha>.",
+             "game_loop self --pin HEAD"),
+    "stopgate": ("Stop-hook entrypoint: the turn-end gate.",
+                 "Never by hand; the Stop hook runs it with the payload on stdin.",
+                 "game_loop stopgate"),
+    "limitgate": ("PreToolUse entrypoint: the usage-limit handoff gate and the shell gate.",
+                  "Never by hand; the PreToolUse hook runs it with the payload on stdin.",
+                  "game_loop limitgate"),
+    "crongate": ("PreToolUse entrypoint: refuses a recurring CronCreate.",
+                 "Never by hand; the PreToolUse hook runs it with the payload on stdin.",
+                 "game_loop crongate"),
+    "statusline": ("Statusline entrypoint: taps usage limits and renders one row.",
+                   "Never by hand; Claude Code's statusLine runs it.",
+                   "game_loop statusline"),
+    "sessionstart": ("SessionStart entrypoint: orientation at start and after compaction.",
+                     "Never by hand; the SessionStart hook runs it.",
+                     "game_loop sessionstart"),
+    "readcheck": ("The write guard's require-read check.",
+                  "Never by hand; the write guard calls it.",
+                  "game_loop readcheck"),
+    "stopcheck": ("A stop check game_loop ships (announced-work, reflexive-ask), to attach as a trigger.",
+                  "Attach it as a `stop` trigger in .game_loop/triggers.json; it reads the Stop "
+                  "payload on stdin, so it is not run by hand.",
+                  "game_loop stopcheck reflexive-ask"),
+    "model": ("Report the models this session has run on.",
+              "When a parent or human needs to know whether the session ran on the model it was "
+              "meant to.",
+              "game_loop model --json"),
+    "limitprobe": ("Fetch a usage reading by spawning a session, where no statusline can report it.",
+                   "Only on a host with no statusline; it costs about 24k input tokens a run.",
+                   "game_loop limitprobe --interval-only"),
+    "threads": ("Which handover chain is which: every handoff hop, joined into chains.",
+                "When several handoffs exist and you need the one for this task.",
+                "game_loop threads --json"),
+    "successor": ("Start the session that takes over from this one, from its handoff.",
+                  "When this session must end (limits, context) and the work should continue in a "
+                  "new one. --dry-run shows what it would start.",
+                  'game_loop successor --task "finish the release" --dry-run'),
+    "confidence": ("Report or mark what this project will say about a commit: beta or stable.",
+                   "After a commit is verified: --mark stable releases it (and fires confidence "
+                   "triggers such as lamp-publish). With no --mark it reports.",
+                   'game_loop confidence --mark stable --notes "what landed"'),
+    "guide": ("Every verb with its purpose, when to use it, an example and its flags.",
+              "When you remember a verb exists but not its name or flags. --json is the form a tool "
+              "reads.",
+              "game_loop guide --json"),
+}
+
+# WHO EACH VERB IS FOR: the index printed at every session start (Jonah via wbot, 2026-11-19,
+# SupposedlySam/showrunner_code#138). Agents drifted back to their default habits after a
+# compaction instead of using the tools, and the whole guide (about 2.5k tokens here, 4k for
+# showrunner) is too long to inject every time. So the index is one line per verb, filtered by who
+# is reading it.
+#
+#   "worker" — a Crawler doing a task: assert, prove, record, ask. Shown to a lead as well.
+#   "lead"   — whoever runs the project: mandates, releases, handoffs, the harness's own wiring.
+#   "hook"   — run by a hook, never by hand. Listed in the full guide (an agent who meets one in a
+#              hook line needs to look it up) and never in an index.
+#
+# The role names and the JSON fields are showrunner's (`guide --index --role worker|lead`,
+# top-level "index": true, per-entry "hook"), so SRCode keys on one shape for both tools. A verb
+# missing from this table fails the suite; at runtime it is shown to a lead rather than hidden,
+# because a verb nobody can find is the failure this table exists to prevent.
+GUIDE_ROLES = ("worker", "lead")
+VERB_AUDIENCE = {
+    "status": "worker", "guide": "worker", "claim": "worker", "note": "worker",
+    "harden": "worker", "mutate": "worker", "fix": "worker", "effector": "worker",
+    "instrument": "worker", "measure": "worker", "trans": "worker", "pin": "worker",
+    "authorize": "worker", "arm": "worker", "checkpoint": "worker", "stepback": "worker",
+    "worktree": "worker",
+    "mandate": "lead", "confidence": "lead", "successor": "lead", "threads": "lead",
+    "attribute": "lead", "contribute": "lead", "doorbell": "lead", "notify": "lead",
+    "watchdog": "lead", "model": "lead", "self": "lead", "guardtest": "lead", "kinds": "lead",
+    "owned": "lead", "limitprobe": "lead",
+    "stopgate": "hook", "limitgate": "hook", "crongate": "hook", "statusline": "hook",
+    "sessionstart": "hook", "readcheck": "hook", "stopcheck": "hook",
+}
+
+
+def verb_roles(verb):
+    """The roles whose index lists `verb`: [] for a hook verb, ["lead"] for one not in the table."""
+    aud = VERB_AUDIENCE.get(verb, "lead")
+    if aud == "hook":
+        return []
+    return list(GUIDE_ROLES) if aud == "worker" else ["lead"]
+
+
+def _verb_flags(vp):
+    """A sub-parser's own arguments as guide entries. Read from argparse, so they cannot drift."""
+    flags = []
+    for act in vp._actions:
+        if isinstance(act, argparse._HelpAction):
+            continue
+        d = act.default
+        if d is argparse.SUPPRESS or isinstance(d, bool) and not d and act.nargs == 0:
+            d = None
+        if d is not None and not isinstance(d, (str, int, float, bool, list)):
+            d = str(d)
+        flags.append({"flag": ", ".join(act.option_strings) or act.dest,
+                      "help": act.help if act.help not in (None, argparse.SUPPRESS) else "",
+                      "default": d})
+    return flags
+
+
+def guide_entries(p, only=None):
+    """[{verb, purpose, when, example, flags, hook, roles}] for every verb of `p`, in parser order."""
+    sp = next(x for x in p._actions if isinstance(x, argparse._SubParsersAction))
+    rows = []
+    for verb, vp in sp.choices.items():
+        if only and verb != only:
+            continue
+        purpose, when, example = VERB_GUIDE.get(verb, (vp.description or "", "", ""))
+        rows.append({"verb": verb, "purpose": purpose, "when": when, "example": example,
+                     "flags": _verb_flags(vp), "hook": VERB_AUDIENCE.get(verb) == "hook",
+                     "roles": verb_roles(verb)})
+    return rows
+
+
+def guide_index_lines(p, role=None, why=""):
+    """The index: a header naming the role, then `verb — purpose` for each verb that role uses.
+
+    No role means every verb a person runs. Hook verbs are never listed. The header says how to get
+    the rest, since an index is only worth injecting if it leads somewhere.
+    """
+    rows = [r for r in guide_entries(p) if not r["hook"] and (role is None or role in r["roles"])]
+    who = (" for a %s" % role) if role else ""
+    head = "game_loop verbs%s%s — `game_loop guide <verb>` gives when to use it, an example and " \
+           "its flags:" % (who, (" (%s)" % why) if why else "")
+    return [head] + ["  %s — %s" % (r["verb"], r["purpose"]) for r in rows]
+
+
+def session_role():
+    """(role, why) for the session-start index: "worker" in a linked worktree, else "lead".
+
+    A linked worktree is where a Crawler works (showrunner's seats resolve the same way: the main
+    checkout is the orchestrator's), and git says so structurally: --git-dir differs from
+    --git-common-dir. When git cannot answer, the lead index is shown. That is the safe direction:
+    the larger list costs a few lines, and the smaller one would hide verbs from a lead.
+    """
+    try:
+        r = subprocess.run(["git", "rev-parse", "--git-dir", "--git-common-dir"],
+                           capture_output=True, text=True, timeout=GIT_TIMEOUT)
+        gd, cd = [os.path.realpath(x.strip()) for x in r.stdout.strip().splitlines()[:2]]
+    except Exception:  # noqa: BLE001 — no git, no repo, a hung index, a short answer
+        return "lead", "git could not say whether this is a worktree"
+    if r.returncode != 0:
+        return "lead", "git could not say whether this is a worktree"
+    if gd != cd:
+        return "worker", "this is a linked worktree"
+    return "lead", "this is the main checkout"
+
+
+def cmd_guide(p, a):
+    """`game_loop guide [--json] [verb]`. Pure: reads no state and writes none."""
+    if a.role and a.role not in GUIDE_ROLES:
+        die("guide: no role named %r. The roles are: %s." % (a.role, ", ".join(GUIDE_ROLES)))
+    if a.index:
+        if a.verb or a.json:
+            die("guide: --index is the one-line-per-verb form; it takes no verb and no --json.")
+        out(*guide_index_lines(p, a.role))
+        return
+    rows = guide_entries(p, a.verb)
+    if a.verb and not rows:
+        die("guide: no verb named %r. `game_loop guide` lists them all." % a.verb)
+    if a.role:
+        rows = [r for r in rows if a.role in r["roles"]]
+    if a.json:
+        # "index": true says this install has the index form, so a reader (SRCode) can tell from
+        # the installed version whether this tool's own SessionStart hook prints one.
+        print(json.dumps({"schema": GUIDE_SCHEMA, "version": running_version(), "index": True,
+                          "verbs": rows}, indent=2, ensure_ascii=False))
+        return
+    for r in rows:
+        out("%s — %s" % (r["verb"], r["purpose"]), "    when: " + r["when"],
+            "    e.g.: " + r["example"], "")
+
+
+def build_parser():
+    """The whole CLI, built once, so `guide` can read the same parser that parses."""
+    p = _Parser(prog="game_loop",
+                description="game_loop: gates for an AI Crawler. `game_loop guide` explains every verb.")
     sub = p.add_subparsers(dest="cmd", required=True)
+    # EVERY SUB-PARSER TAKES ITS ONE-LINE HELP FROM VERB_GUIDE. Wrapped here rather than passed at
+    # each call so a new verb cannot be added without it showing up: the suite refuses a verb with
+    # no entry, and this is what makes the entry reach `--help`.
+    _raw_add = sub.add_parser
+
+    def _add_parser(name, **kw):
+        g = VERB_GUIDE.get(name)
+        if g:
+            kw.setdefault("help", g[0])
+            kw.setdefault("description", g[0] + "\n\nwhen: " + g[1] + "\ne.g.: " + g[2])
+            kw.setdefault("formatter_class", argparse.RawDescriptionHelpFormatter)
+        return _raw_add(name, **kw)
+    sub.add_parser = _add_parser
+
     sub.add_parser("status")
+    gd = sub.add_parser("guide")
+    gd.add_argument("verb", nargs="?", help="one verb only")
+    gd.add_argument("--json", action="store_true",
+                    help="emit {schema, version, index, verbs: [{verb, purpose, when, example, "
+                         "flags, hook, roles}]}")
+    gd.add_argument("--index", action="store_true",
+                    help="one line per verb, `verb — purpose`, without hook verbs")
+    gd.add_argument("--role", help="only the verbs this role uses: worker or lead")
 
     cl = sub.add_parser("claim")  # THE gate: assert external reality only with sourced evidence
     cl.add_argument("--assert", dest="assert_", help="what you're about to tell the human")
@@ -13159,10 +15844,9 @@ def main():
                    help="record that an external wake LANDED — the half of a wake path that can be "
                         "observed from inside the run")
 
-    sub.add_parser("doorbell", help="print the wake-up prompt for THIS run, filled from live state")
+    sub.add_parser("doorbell")
 
-    gt = sub.add_parser("guardtest", help="run a consumer's own hook script against recorded "
-                                          "payloads and assert the exits")
+    gt = sub.add_parser("guardtest")
     gt.add_argument("--fixture", help="JSON file: the script, and the cases with their payloads")
     gt.add_argument("--script", help="the hook script to run (overrides the fixture's own key)")
     gt.add_argument("--timeout", type=int, help="seconds per case (default 30)")
@@ -13181,7 +15865,8 @@ def main():
     hd.add_argument("--learning", help="the one-line rule you'd otherwise have to REMEMBER")
     hd.add_argument("--artifact", help="real path[,path] to the code/assert/check/tool that enforces it")
     hd.add_argument("--mechanism", help="how it now fails loudly / becomes impossible")
-    hd.add_argument("--rung", help="ladder rung 1..6 (1 IMPOSSIBLE .. 6 doc-last-resort)")
+    hd.add_argument("--rung", type=harden_rung,
+                    help="ladder rung 1..6 (1 IMPOSSIBLE .. 6 doc-last-resort)")
     hd.add_argument("--general", help="the TRANSFERABLE form — what another agent could use without "
                                       "knowing this codebase (fed to any `harden` trigger)")
 
@@ -13216,6 +15901,9 @@ def main():
     az.add_argument("--uses", help="how many mutations (default 1)")
     az.add_argument("--expires", metavar="WHEN",
                     help="when this grant lapses: 30m / 2h / 7d / 1w / 2026-09-30 / never")
+    az.add_argument("--again", metavar="WHY",
+                    help="grant the same thing a second time this session, saying why a standing "
+                         "allowance is wrong here (logged)")
     az.add_argument("--revoke", metavar="PATH",
                     help="withdraw live grants on PATH: uses_left to 0, kept in the record")
 
@@ -13233,6 +15921,10 @@ def main():
                     help="minutes between expected wakes on that path. With it, a path that has "
                          "STOPPED delivering becomes visible from inside: one missed wake proves "
                          "nothing, a cadence gone silent proves the path is dead")
+    md.add_argument("--wake-check", dest="wake_checks", action="append",
+                    help="a wake path the watchdog can CHECK: pid:<file> (a waker's pid file) or "
+                         "slack. While all are alive and nothing is owed in chat, an idle session "
+                         "is waiting and is not rung. Repeatable; `none` clears them")
     md.add_argument("--set", help="the mandate, in the human's words")
     md.add_argument("--because", metavar="QUOTE",
                     help="the instruction that PROMPTED this mandate, verbatim. Optional, "
@@ -13316,6 +16008,7 @@ def main():
     nf = sub.add_parser("notify")  # page the configured Slack channel by hand
     nf.add_argument("--text", help="the message the run's human should see")
     nf.add_argument("--test", action="store_true", help="send a test page to verify the channel")
+    nf.add_argument("--thread", help="reply in the thread of this message ts, not at top level")
 
     ow = sub.add_parser("owned")  # the user-owned file set, published so nobody re-lists it (#30)
     ow.add_argument("--porcelain", action="store_true", help="emit the set as JSON, for tools")
@@ -13347,8 +16040,15 @@ def main():
 
     sub.add_parser("stopgate")    # Stop-hook entrypoint; not for humans
     sub.add_parser("limitgate")   # PreToolUse entrypoint (usage-limit handoff gate); not for humans
+    sub.add_parser("crongate")    # PreToolUse entrypoint (recurring CronCreate refusal); not for humans
     sub.add_parser("statusline")  # statusline entrypoint (limits tap + one-row render); not for humans
-    sub.add_parser("sessionstart")  # SessionStart/PostCompact entrypoint; not for humans
+    sub.add_parser("sessionstart")  # SessionStart entrypoint (also after compaction); not for humans
+    sub.add_parser("readcheck")   # the write guard's require_read check; not for humans
+    stc = sub.add_parser("stopcheck")  # a `stop` trigger game_loop ships; attach it, do not run it
+    stc.add_argument("check", choices=["announced-work", "reflexive-ask"],
+                     help="announced-work: refuse a turn-end whose closing lines announce work "
+                          "with nothing after them handing the turn back. reflexive-ask: "
+                          "challenge a closing question once; the next turn-end passes")
     md = sub.add_parser("model")
     md.add_argument("--json", action="store_true",
                     help="emit the verdict as JSON — the form a PARENT reads, since the session "
@@ -13393,9 +16093,20 @@ def main():
                     help="do not trust the tag: run the gate the level claims")
 
     add_prose_file_options(sub)
+    return p
+
+
+def main():
+    p = build_parser()
     a = p.parse_args()
     resolve_prose(p, a)
-    if a.cmd in ("stopgate", "limitgate", "statusline", "sessionstart"):
+    if a.cmd == "guide":
+        # BEFORE set_session and load: a guide reads no state, so it must not create any, and it
+        # must answer in a tree whose state is unreadable.
+        cmd_guide(p, a)
+        return
+    if a.cmd in ("stopgate", "limitgate", "crongate", "statusline", "sessionstart",
+                 "stopcheck", "readcheck"):
         # The hook payload is the authoritative session source — the env is a fallback for harnesses
         # that deliver payloads without a session_id. Parsed BEFORE load(): it decides whose state.
         try:
@@ -13414,9 +16125,10 @@ def main():
             # Publish where the PARENT reads, on every hook run, so the verdict stays current
             # without the Crawler knowing or cooperating.
             write_model_verdict()
-        {"stopgate": cmd_stopgate, "limitgate": cmd_limitgate,
+        {"stopgate": cmd_stopgate, "limitgate": cmd_limitgate, "crongate": cmd_crongate,
          "statusline": cmd_statusline,
-         "sessionstart": cmd_sessionstart}[a.cmd](load(), a, payload)
+         "sessionstart": cmd_sessionstart, "stopcheck": cmd_stopcheck,
+         "readcheck": cmd_readcheck}[a.cmd](load(), a, payload)
         return
     set_session(env_session())
     s = load()

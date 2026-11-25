@@ -36,11 +36,19 @@
 #         resolved target is outside the allow roots. Paths resolved by realpath, `cd` tracked across
 #         segments, every offending path collected (not just the first).
 #   DOES: Bash invoking a configured deploy/publish verb, anywhere (config.json -> deploy_verbs).
-#   DOES NOT: catch mutations made via MCP tools, an interpreter one-liner (`python3 -c 'os.remove(..)'`),
-#             an interpreter fed a heredoc (`python3 -` reading a here-doc body that calls
-#             open('/abs/x','w'), and node/ruby/perl the same), a path built from a shell variable (`rm $TARGET/x`), or a
-#             script that mutates without naming the path on the command line. Those need tool-level matching this does not do.
-#             Do not read silence here as safety.
+#   DOES: read the program an inline interpreter is handed (`python3 -c`, `python3 -` fed a
+#         here-doc, `node -e`, `ruby -e`, `perl -e`) in that program's grammar, and judge the paths
+#         its write calls name by the rules above (_gl_impl.interpreter_writes). Python is parsed
+#         with ast; node, ruby and perl are matched against a table of their write calls. Such a
+#         write outside the allow roots is refused once, and the identical command repeated within
+#         10 minutes passes and is logged; a policy file still needs authorize. A write whose path
+#         is built at runtime, and a program that does not parse, are WARNED about, never judged.
+#         A Python here-doc body that parses is no longer scanned as shell (#114).
+#   DOES NOT: catch mutations made via MCP tools; a write an interpreter makes through a shelled-out
+#             command (subprocess, os.popen), eval/exec, `bash -c` or a substitution; a program
+#             read from a FILE (`python3 x.py`); a node/ruby/perl write call missing from the table;
+#             a path built from a shell variable (`rm $TARGET/x`); or a script that mutates without
+#             naming the path on the command line. Do not read silence here as safety.
 #   DOES: at `git commit`, NAME the staged files this session never wrote — a warning about a
 #         commit widened past the work (a directory-wide formatter, a codemod, `git add -A`). It is
 #         STATED, NEVER BLOCKED: sweeping edits are sometimes the intent.
@@ -417,6 +425,24 @@ note() {
   exit 0
 }
 
+# REQUIRE_READ (reported from gravity_brew): a project can name a file that must be READ, since the
+# human's last message, before writes matching its globs. The decision lives in `game_loop
+# readcheck`, which is pure Python the suite drives; this only hands it the targets this guard has
+# already resolved, so there is one parser of where a command writes, not two.
+# FREE WHEN UNUSED: no rule in config means no fork at all. FAILS OPEN on any error, because a guard
+# must never block its own fix (INV5), and readcheck prints nothing when it cannot tell.
+# CODE_DIR, not GAMELOOP_DIR: under a pin the check must be the pinned code's, like this script.
+require_read_gate() {
+  case "$CONFIG_MERGED" in *require_read*) ;; *) return 0 ;; esac
+  [ -n "$1" ] || return 0
+  local _rr_out
+  _rr_out=$(printf '%s' "$payload" | GL_READ_TARGETS="$1" "$CODE_DIR/bin/game_loop" readcheck 2>/dev/null) || return 0
+  if [ -n "$_rr_out" ]; then
+    deny "$_rr_out"
+  fi
+  return 0
+}
+
 MEM_NOTE=$(cat <<'MEMEOF'
 📝 THIS IS RUNG 6 — the last resort on the game_loop ladder.
 
@@ -593,6 +619,66 @@ for a in st.get("authorized", []):
         print((a.get("reason") or "").replace("\n", " ").strip())
         print(a.get("uses_left", 0))
         break
+PY
+}
+
+# A NAMED HATCH: a grant matched on a NAME rather than on a path. `authorize` realpaths what it is
+# given, so `--path "gh issue comment"` or `--path rm-rf` is recorded as "<cwd>/<name>", and the
+# basename is what carries meaning. FAMILY keeps the hatches apart in both directions: a candidate
+# must start with it ("gh ", "rm-rf"), so a path grant can never be spent by a named act, nor a
+# named grant by a filesystem write, nor a gh grant by a delete. Prints the same three lines as
+# consume_authorization (yes / reason / uses left) when a grant was spent, nothing otherwise.
+#
+# ONE CONSUMER FOR EVERY NAMED HATCH, because the second one was never written. The rm -rf refusal
+# printed `authorize --path rm-rf` as its remedy from the day it shipped, and nothing read that
+# grant: a human's words were recorded, the next delete was refused identically, and the grant sat
+# unspent (showrunner, 2026-11-10). The gh door had its own inline copy of this loop; a remedy that
+# names a hatch now has one function to call instead of one to write.
+consume_named_hatch() {
+  OFFENDER="$1" FAMILY="$2" LOG_KIND="$3" LOG_CMD="${4:-}" STATE_F="$STATE_F" \
+    GAMELOOP_DIR="$GAMELOOP_DIR" SID="$SID" python3 <<'PY'
+import datetime, json, os, sys
+off = os.environ["OFFENDER"]
+family = os.environ["FAMILY"]
+state_f = os.environ["STATE_F"]
+try:
+    with open(state_f) as f:
+        st = json.load(f)
+except (OSError, ValueError):
+    sys.exit(0)
+for a in st.get("authorized", []):
+    if a.get("uses_left", 0) <= 0:
+        continue
+    # LAPSED IS ITS OWN ANSWER, and it is checked HERE rather than only in `status` because
+    # a grant the report calls dead while the guard still honours it is worse than no expiry
+    # at all. All three consumers carry the identical two lines for that reason.
+    _exp = a.get("expires_at")
+    if _exp and datetime.datetime.now().isoformat(timespec="seconds") >= str(_exp):
+        continue          # the clock closed this hatch; it spends nothing
+    for cand in (a.get("path", "") or "", os.path.basename(a.get("path", "") or "")):
+        if not cand.startswith(family):
+            continue
+        if off == cand or off.startswith(cand):
+            a["uses_left"] -= 1
+            try:
+                with open(state_f, "w") as f:
+                    json.dump(st, f, indent=2); f.write("\n")
+                with open(os.path.join(os.environ["GAMELOOP_DIR"], "log.jsonl"), "a") as f:
+                    rec = {"t": datetime.datetime.now().isoformat(timespec="seconds")}
+                    sid = os.environ.get("SID", "")
+                    if sid:
+                        rec["sid"] = sid[:8]
+                    rec.update({"kind": os.environ["LOG_KIND"], "verb": off,
+                                "reason": a.get("reason"), "uses_left": a["uses_left"]})
+                    if os.environ.get("LOG_CMD"):
+                        rec["command"] = os.environ["LOG_CMD"][:200]
+                    f.write(json.dumps(rec) + "\n")
+            except OSError:
+                sys.exit(0)
+            print("yes")
+            print((a.get("reason") or "").replace("\n", " ").strip())
+            print(a.get("uses_left", 0))
+            sys.exit(0)
 PY
 }
 
@@ -809,6 +895,7 @@ else:
 PY
 )
     if [ "$verdict" = "yes" ]; then
+      require_read_gate "$fp"                  # a project rule may want a file read first
       record_edit "$fp"                        # an in-repo write IS this session's work (issue #21)
       # A MEMORY IS RUNG 6, AND RUNG 6 IS THE LAST RESORT ON THIS PROJECT'S OWN LADDER. `harden`
       # exists to turn a learning into something ENFORCED instead of remembered; a memory is exactly
@@ -955,6 +1042,25 @@ while i < len(lines):
         # nothing (`tee f HD X` is already caught by its head) and cost the masquerade —
         # `bash -c cat HD X` ends in "cat" and would have been waved through as data.
         is_data = (os.path.basename(head[0]) if head else "") in DATA_SINKS
+        # A COMMIT MESSAGE READ FROM STDIN IS A MESSAGE (2026-10-09, found committing a doc fix).
+        # `git commit -F -` with its message in a here-doc had every message line scanned as shell,
+        # so the commit gate named the subject line as a segment that "WRITES BEFORE IT COMMITS".
+        # Never `git` as a whole: `git apply` fed a here-doc writes files. Only commit, only with
+        # its message file being stdin.
+        if not is_data and head and os.path.basename(head[0]) == "git" and "commit" in head \
+                and re.search(r"(?:^|\s)(?:-F\s*-|--file(?:=|\s+)-)(?:\s|$)", tail_cmd):
+            is_data = True
+        # A SHOWRUNNER PROSE FLAG READ FROM STDIN IS PROSE (showrunner, 2026-11-16). Its
+        # `--<prose>-file -` reads stdin into that option's text and never runs it (read in
+        # showrunner's lib/showrunner/cli.py, _resolve_prose, for the six PROSE_OPTS). A Crawler's
+        # `showrunner close <leaf> --reason-file -` whose report named <tree>/.game_loop/config.local.json
+        # was refused as a redirect to that path. Never `showrunner` as a whole, only these flags
+        # with the dash: `add --body-file` does not take one, and a verb this list does not name
+        # stays scanned, which is the safe direction.
+        if not is_data and head and os.path.basename(head[0]) == "showrunner" \
+                and re.search(r"(?:^|\s)--(?:reason|title|who|stale-proof-reason|note|prompt)-file"
+                              r"(?:=|\s+)-(?:\s|$)", tail_cmd):
+            is_data = True
         delims = [d for _q, d in found]
         i += 1
         di = 0
@@ -1004,8 +1110,11 @@ try:
 except Exception:
     sys.exit(0)
 m=d.get("mandate") or {}
-# a PARKED mandate is not an unattended run — the human called the break and is by definition present
-print("yes" if m.get("text") and not m.get("parked") else "")' 2>/dev/null)
+# a PARKED mandate is not an unattended run — the human called the break and is by definition present.
+# A CLEARED one is not a run at all: `mandate --clear` keeps the text for the record and sets active
+# false, and this test once read the text alone, so a session cleared in September was still refused
+# "while a MANDATE is live" in November while status said none (showrunner, 2026-11-10).
+print("yes" if m.get("active") and m.get("text") and not m.get("parked") else "")' 2>/dev/null)
       if [ -n "$_gl_mandated" ]; then
         # RECURSIVE AND FORCE, and they need not share a token: `rm -r -f` is the same command as
         # `rm -rf`, and a regex demanding one flag carrying both letters misses it. Found by
@@ -1062,7 +1171,15 @@ while i < len(toks):
 if hit:
     sys.stdout.write(hit)
 ' 2>/dev/null)
+        _gl_rmrf_auth=""
         if [ -n "$_gl_rmrf" ]; then
+          _gl_rmrf_auth=$(consume_named_hatch "rm-rf" "rm-rf" "authorized_rmrf" "$scan_cmd")
+        fi
+        if [ -n "$_gl_rmrf" ] && [ -n "$_gl_rmrf_auth" ]; then
+          note "$(consumed_note "rm-rf" \
+                    "$(printf '%s\n' "$_gl_rmrf_auth" | sed -n '2p')" \
+                    "$(printf '%s\n' "$_gl_rmrf_auth" | sed -n '3p')")"
+        elif [ -n "$_gl_rmrf" ]; then
           deny "BLOCKED: \`rm\` with recursive+force, while a MANDATE is live.
 
 This is not a judgement about the delete. It is that an interactive approval is the one hazard in
@@ -1079,6 +1196,9 @@ There is essentially always a non-prompting way:
 
 If the delete genuinely has to happen this way, say so on the record:
     ${GAMELOOP_DIR}/bin/game_loop authorize --path rm-rf --reason \"<the human's exact words>\"
+One grant buys one recursive delete, and the spend is logged with the command. Run the authorize as
+its OWN call: this gate fires before any part of a command runs, so authorize-then-rm in one command
+is refused as a whole and the hatch is never granted.
 
 WHAT THIS CANNOT SEE (INV6): a delete inside a script, a python3 -c shutil.rmtree, or any MCP tool.
 It reads the Bash command string only. This covers an observed failure, never the class — the full
@@ -1121,7 +1241,7 @@ prompt surface is not knowable from inside a hook."
     # read by a verify started afterwards, and this repo routinely has twenty sessions committing
     # into one checkout. Two of them sharing a scope file would gate each other's commits.
     SCOPE_OUT="/tmp/.game_loop_scope.${SLUG:-default}.${SID:-nosid}"
-    rm -f "$SCOPE_OUT" "$SCOPE_OUT.inband" "$SCOPE_OUT.writes"
+    rm -f "$SCOPE_OUT" "$SCOPE_OUT.inband" "$SCOPE_OUT.writes" "$SCOPE_OUT.bypass" "$SCOPE_OUT.bypass.scope"
     commit_scan=$(REPO_REAL="$REPO_REAL" GAMELOOP_DIR="$GAMELOOP_DIR" SCAN_CMD="$scan_cmd" SCOPE_OUT="$SCOPE_OUT" python3 - "$payload" <<'PY'
 import io, json, os, re, shlex, subprocess, sys
 payload = json.loads(sys.argv[1])
@@ -1139,6 +1259,8 @@ unresolved = ""            # the raw fragment that made a COMMIT's target unread
 inband_seg = ""            # the FIRST such segment, so the note can name it
 index_touched = False      # an in-band segment that RESTAGES — see _INDEX_VERBS below
 writes_in_band = False    # an in-band segment not PROVABLY read-only — see reads_only
+bypass_target = None      # the tree a `--no-verify` commit lands in, when it is this project's
+bypass_args = None        # ...and that commit's argv, so the record reads what it CARRIES
 
 # The git verbs that can change WHAT IS STAGED. Only these invalidate an index read; `git status &&
 # git commit` is left narrow, because over-gating a clean bundle is the cost #28 was written to
@@ -1164,10 +1286,71 @@ _READ_ONLY_GIT = {"status", "diff", "log", "show", "rev-parse", "branch", "remot
                   "ls-files", "config", "tag", "blame", "shortlog"}
 
 
+_ASSIGN_WORD = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _subst_bodies(text):
+    """The bodies of every command substitution in TEXT, depth-aware. A body cut off by the
+    segment splitter (which does not track them) runs to the end of TEXT."""
+    dp, bq = chr(36) + chr(40), chr(96)
+    out, i, n = [], 0, len(text)
+    while i < n:
+        if text.startswith(dp, i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if text.startswith(dp, j):
+                    depth, j = depth + 1, j + 2
+                    continue
+                if text[j] == ")":
+                    depth -= 1
+                j += 1
+            out.append(text[i + 2:j - 1] if not depth else text[i + 2:])
+            i = j
+            continue
+        if text[i] == bq:
+            j = text.find(bq, i + 1)
+            out.append(text[i + 1:] if j < 0 else text[i + 1:j])
+            i = n if j < 0 else j + 1
+            continue
+        i += 1
+    return out
+
+
+def _assignment_reads_only(seg):
+    """A segment of nothing but NAME=value words writes no file of its own (kass-owner, 10-08:
+    'L=[a substitution]; git commit' was told it WRITES BEFORE IT COMMITS). It writes only if a
+    command substitution in it does, so each body is held to the same proof. Anything else in the
+    segment -- a command after the assignments -- is not decided here: False, as before."""
+    bodies = _subst_bodies(seg)
+    rest = seg
+    for b in bodies:
+        rest = rest.replace(b, "", 1)
+    try:
+        words = shlex.split(rest)
+    except ValueError:
+        return False
+    if not words or not all(_ASSIGN_WORD.match(w) for w in words):
+        return False
+    for b in bodies:
+        for sub in shell_segments(b):
+            sub = sub.strip().rstrip(")").strip()
+            if not sub:
+                continue
+            try:
+                sargv = shlex.split(sub)
+            except ValueError:
+                return False
+            if sargv and not reads_only(sub, sargv, os.path.basename(sargv[0])):
+                return False
+    return True
+
+
 def reads_only(seg, argv, verb):
     """True only for a segment this can PROVE does not write. Unrecognised is False, always."""
     if ">" in seg or "<" in seg:
         return False                 # a redirection turns any of these into a writer
+    if argv and _ASSIGN_WORD.match(argv[0]):
+        return _assignment_reads_only(seg)
     if verb == "git":
         rest = [a for a in argv[1:] if not a.startswith("-")]
         return bool(rest) and rest[0] in _READ_ONLY_GIT
@@ -1306,6 +1489,31 @@ def strip_redirections(args):
     return out
 
 
+# The closing word of a data here-doc survives scan_cmd (its body does not), and on a line of its own
+# it reads as a one-word command nothing can prove read-only. Collected here so it is skipped, not
+# reported as the segment that "WRITES BEFORE IT COMMITS".
+_HD_CLOSERS = {d for _q, d in re.findall(
+    re.escape(chr(60) * 2) + r"-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", cmd)}
+def commit_target(args, cwd, cwd_dynamic, cwd_raw):
+    """(tree, dynamic, raw) for a commit segment: where it lands, whether a variable decides that, and
+    the fragment that does. `git -C <dir>` beats the tracked cwd."""
+    tgt, dyn, raw = cwd, cwd_dynamic, (cwd_raw if cwd_dynamic else "")
+    if "-C" in args and args.index("-C") + 1 < len(args):
+        raw_c = args[args.index("-C") + 1]
+        if _DYNAMIC.search(raw_c.replace("$HOME", "")):
+            dyn, raw = True, raw_c
+        c = os.path.expanduser(raw_c.replace("$HOME", home))
+        tgt = c if os.path.isabs(c) else os.path.join(cwd, c)
+    return tgt, dyn, raw
+
+
+def in_project(tgt):
+    root = os.path.realpath(repo).rstrip(os.sep)
+    real = os.path.realpath(tgt)
+    return real == root or real.startswith(root + os.sep)
+
+
+cwd_raw = ""
 for seg in shell_segments(cmd):
     seg = seg.strip()
     if not seg:
@@ -1315,6 +1523,8 @@ for seg in shell_segments(cmd):
     except ValueError:
         argv = seg.split()
     if not argv:
+        continue
+    if len(argv) == 1 and argv[0] in _HD_CLOSERS:
         continue
     verb = os.path.basename(argv[0])
     args = argv[1:]
@@ -1337,6 +1547,16 @@ for seg in shell_segments(cmd):
         # NARROW, so the gate falls back to the whole tree -- the same fallback every other
         # unreadable command already takes, costing speed and never the gate.
         index_touched = True
+    if verb == "git" and "commit" in args and "--no-verify" in args and bypass_target is None:
+        # A BYPASS IS RECORDED, NEVER REFUSED. --no-verify is the gate's own documented way out, and
+        # its refusal says "skip it on the record" -- which was untrue until this: nothing wrote it
+        # down, so how often the gate was walked past, and with what still owed, was unanswerable.
+        # showrunner measured it (2026-11-09): 6 of 102 --no-verify commits came right after a
+        # refusal, 48 were pre-emptive in repos where the gate was armed. A target a variable
+        # decides is not recorded: the commit lands somewhere this cannot name.
+        _t, _dyn, _raw = commit_target(args, cwd, cwd_dynamic, cwd_raw)
+        if not _dyn and in_project(_t):
+            bypass_target, bypass_args = _t, strip_redirections(args)
     if verb == "git" and "commit" in args and "--no-verify" not in args:
         # #40: FAIL CLOSED when the target cannot be READ, not merely when it is elsewhere.
         # A variable resolves to nothing this scan can match against the repo, so the commit used to
@@ -1350,20 +1570,13 @@ for seg in shell_segments(cmd):
         # two legitimate messages in one afternoon — prose ABOUT a commit is not a commit, and the
         # agents most likely to write such prose are the ones reporting guard defects. A guard that
         # refuses too much is the one that gets switched off (INV5).
-        tgt, dyn, raw = cwd, cwd_dynamic, (cwd_raw if cwd_dynamic else "")
-        if "-C" in args and args.index("-C") + 1 < len(args):
-            raw_c = args[args.index("-C") + 1]
-            if _DYNAMIC.search(raw_c.replace("$HOME", "")):
-                dyn, raw = True, raw_c
-            c = os.path.expanduser(raw_c.replace("$HOME", home))
-            tgt = c if os.path.isabs(c) else os.path.join(cwd, c)
+        tgt, dyn, raw = commit_target(args, cwd, cwd_dynamic, cwd_raw)
         if dyn:
             found = True
             if not unresolved:
                 unresolved = raw
             continue
-        if os.path.realpath(tgt).startswith(os.path.realpath(repo).rstrip(os.sep) + os.sep) \
-                or os.path.realpath(tgt) == os.path.realpath(repo):
+        if in_project(tgt):
             found = True
             commit_count += 1
             if target is None:
@@ -1504,21 +1717,24 @@ def resolve_scope(mode, paths, tree):
     return None
 
 
-answerable = ""
-if unresolved:
-    answerable = "unresolvable:" + unresolved
-elif found:
-    own = "root:" + os.environ["GAMELOOP_DIR"]
+def answerable_for(tgt):
+    """root:<.game_loop> whose record this commit answers to, or undetermined:<tree>."""
     root = os.path.realpath(repo).rstrip(os.sep)
-    top = tree_of(target)
+    top = tree_of(tgt)
     if top and top != root and top.startswith(root + os.sep):
         # A DIFFERENT tree, nested inside the project: a worktree, or a repo of its own. Its files
         # are the ones being committed, so its record is the only evidence that describes them.
         gl = os.path.join(top, ".game_loop")
-        answerable = ("root:" + gl if os.path.exists(os.path.join(gl, "bin", "verify"))
-                      else "undetermined:" + top)
-    else:
-        answerable = own
+        return ("root:" + gl if os.path.exists(os.path.join(gl, "bin", "verify"))
+                else "undetermined:" + top)
+    return "root:" + os.environ["GAMELOOP_DIR"]
+
+
+answerable = ""
+if unresolved:
+    answerable = "unresolvable:" + unresolved
+elif found:
+    answerable = answerable_for(target)
 scope_mode = ""
 if commit_args is not None and commit_count == 1 and answerable.startswith("root:"):
     _mode, _paths = read_scope_mode(commit_args)
@@ -1545,6 +1761,29 @@ if writes_in_band and commit_count:
             _f.write(inband_seg + "\n")
     except OSError:
         pass                     # cannot mark it -> no note, which is the behaviour before this
+if bypass_target is not None:
+    # Line 1 the record to read, line 2 the scope mode ("tree" = everything dirty). The scope file
+    # beside it lists what the commit carries, the same set a gated commit would be checked on.
+    _b = answerable_for(bypass_target)
+    _bmode = "tree"
+    if _b.startswith("root:"):
+        _mode, _paths = read_scope_mode(bypass_args)
+        if index_touched and _mode in ("index", "all", "include"):
+            _mode = "tree"
+        if _mode != "tree":
+            _files = resolve_scope(_mode, _paths, os.path.dirname(_b[len("root:"):]))
+            if _files is not None:
+                try:
+                    with open(os.environ["SCOPE_OUT"] + ".bypass.scope", "w") as _f:
+                        _f.write("\n".join(_files) + ("\n" if _files else ""))
+                    _bmode = _mode
+                except OSError:
+                    pass
+    try:
+        with open(os.environ["SCOPE_OUT"] + ".bypass", "w") as _f:
+            _f.write(_b + "\n" + _bmode + "\n")
+    except OSError:
+        pass                     # cannot mark it -> not recorded, which is the behaviour before this
 print("yes" if found else "")
 print(answerable)
 print(scope_mode)
@@ -1558,6 +1797,55 @@ PY
     # what this gate did for its whole life before the line existed. Chained segments start at 4.
     commit_scope=$(printf '%s\n' "$commit_scan" | sed -n '3p')
     chained_segs=$(printf '%s\n' "$commit_scan" | tail -n +4 | grep -v '^$' || true)
+    # A --no-verify COMMIT IS WRITTEN DOWN, never refused (see bypass_target in the scan). The
+    # refusal below has always said "commit with --no-verify to skip it on the record", and until
+    # this nothing kept that record: how often the gate is walked past, and with what still owed,
+    # had no answer. `verify --check` is asked the same question the gate would have asked, about
+    # the same set the commit carries, and the answer is logged as commit_gate_bypassed; `status`
+    # counts them. It reads timestamps and runs no check, so the bypass stays cheap.
+    # WHAT THIS DOES NOT SEE: a commit made outside this harness's Bash tool (a terminal, a script
+    # that commits once run), and one whose target a variable decides.
+    if [ -s "$SCOPE_OUT.bypass" ]; then
+      _bp_root=$(sed -n 1p "$SCOPE_OUT.bypass")
+      _bp_mode=$(sed -n 2p "$SCOPE_OUT.bypass")
+      _bp_verdict="undetermined"
+      _bp_report=""
+      case "$_bp_root" in
+        root:*)
+          _BP_ARGS=()
+          [ "$_bp_mode" != "tree" ] && [ -f "$SCOPE_OUT.bypass.scope" ] \
+            && _BP_ARGS=(--scope-from "$SCOPE_OUT.bypass.scope")
+          if _bp_report=$(run_verify "${_bp_root#root:}" --check ${_BP_ARGS[@]+"${_BP_ARGS[@]}"} 2>&1); then
+            _bp_verdict="nothing-owed"
+          else
+            _bp_verdict="owed"
+          fi
+          ;;
+      esac
+      [ -d "$GAMELOOP_DIR" ] && python3 - "$GAMELOOP_DIR/log.jsonl" "$_bp_root" "$_bp_mode" \
+          "$_bp_verdict" "$_bp_report" "$SID" <<'PYLOG' 2>/dev/null || true
+import datetime, json, re, sys
+log, root, mode, verdict, report, sid = sys.argv[1:7]
+owed = []
+if verdict == "owed":
+    # The stale RULES, read off verify's own refusal: each is a two-space-indented pattern under
+    # its header. A refusal of another shape (an unreadable manifest) leaves this empty and the
+    # verdict still says owed, with the report's first line kept beside it.
+    body = report.split("VERIFY REFUSED", 1)
+    if len(body) == 2:
+        owed = [m.group(1) for m in re.finditer(r"(?m)^  (\S[^\n]*?)(?:   \(.*)?$", body[1])]
+rec = {"t": datetime.datetime.now().isoformat(timespec="seconds"), "kind": "commit_gate_bypassed",
+       "session": sid, "tree": root.split(":", 1)[-1], "scope": mode, "verdict": verdict,
+       "owed": owed}
+if verdict == "owed" and not owed:
+    rec["report"] = (report.strip().splitlines() or [""])[0][:200]
+try:
+    with open(log, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+except OSError:
+    pass
+PYLOG
+    fi
     if [ "$commit_here" = "yes" ]; then
       case "$commit_root" in
         unresolvable:*)
@@ -2005,6 +2293,12 @@ for v in verbs:
 PY
 )
     if [ -n "$deploy_hit" ]; then
+      # THE EXAMPLE BELOW IS ESCAPED, QUOTES AND DOLLAR BOTH, AND MUST STAY SO (#147). Unescaped,
+      # its own double quotes closed this string, leaving $(cat <file>) as a real, unquoted command
+      # substitution. bash 5.3 refuses to PARSE the file with it (the `<file>)` is a syntax error),
+      # so the whole guard failed open for a user who had upgraded. bash 3.2 parses it and then RUNS
+      # it: every deploy refusal printed "" where the example belonged, plus a syntax error on
+      # stderr. The suite parses every .sh under each bash it can find, and checks this text.
       deny "BLOCKED: deploy/publish verb '$deploy_hit'.
 
 This is an irreversible, outward-facing action (a real publish/release/deploy). An unattended agent
@@ -2013,7 +2307,7 @@ hatch, by design. (Configured in .game_loop/config.json -> deploy_verbs.)
 
 WRITING ABOUT THE VERB RATHER THAN RUNNING IT? A commit message, an issue body, a doc quoting a
 command — then your PROSE tripped this, not a deploy. Put the text in a file and pass the path:
-  git commit -F <file>   ·   <verb> --<option>-file <file>   ·   <verb> --<option> "$(cat <file>)"
+  git commit -F <file>   ·   <verb> --<option>-file <file>   ·   <verb> --<option> \"\$(cat <file>)\"
 The whole word in prose is matched deliberately: narrowing to command position would miss a real
 deploy nested in an interpreter argument, and missing a real publish is the expensive direction.
 That trade is worth stating here rather than only in the source, because this message is where
@@ -2072,52 +2366,7 @@ for piece in re.split(r"(?:\|\||&&|[;|&\n])", cmd):
 PY
 )
     if [ -n "$gh_hit" ]; then
-      gh_auth=$(OFFENDER="$gh_hit" STATE_F="$STATE_F" GAMELOOP_DIR="$GAMELOOP_DIR" SID="$SID" python3 <<'PY'
-# THE SAME HATCH THE MCP DOOR SPENDS, matched on the verb string rather than a path, exactly as
-# guard-mcp does for a tool name. `authorize` realpaths what it is given, so "gh issue comment"
-# is recorded as "<cwd>/gh issue comment"; the basename is what carries meaning. Requiring the
-# candidate to start with "gh " keeps the hatches separate in both directions -- a path grant can
-# never be spent by a gh call, nor a gh grant by a filesystem write.
-import datetime, json, os, sys
-off = os.environ["OFFENDER"]
-state_f = os.environ["STATE_F"]
-try:
-    with open(state_f) as f:
-        st = json.load(f)
-except (OSError, ValueError):
-    sys.exit(0)
-for a in st.get("authorized", []):
-    if a.get("uses_left", 0) <= 0:
-        continue
-    # LAPSED IS ITS OWN ANSWER, and it is checked HERE rather than only in `status` because
-    # a grant the report calls dead while the guard still honours it is worse than no expiry
-    # at all. All three consumers carry the identical two lines for that reason.
-    _exp = a.get("expires_at")
-    if _exp and datetime.datetime.now().isoformat(timespec="seconds") >= str(_exp):
-        continue          # the clock closed this hatch; it spends nothing
-    for cand in (a.get("path", "") or "", os.path.basename(a.get("path", "") or "")):
-        if not cand.startswith("gh "):
-            continue
-        if off == cand or off.startswith(cand):
-            a["uses_left"] -= 1
-            try:
-                with open(state_f, "w") as f:
-                    json.dump(st, f, indent=2); f.write("\n")
-                with open(os.path.join(os.environ["GAMELOOP_DIR"], "log.jsonl"), "a") as f:
-                    rec = {"t": datetime.datetime.now().isoformat(timespec="seconds")}
-                    sid = os.environ.get("SID", "")
-                    if sid:
-                        rec["sid"] = sid[:8]
-                    rec.update({"kind": "authorized_gh", "verb": off,
-                                "reason": a.get("reason"), "uses_left": a["uses_left"]})
-                    f.write(json.dumps(rec) + "\n")
-            except OSError:
-                sys.exit(0)
-            print("yes")
-            print((a.get("reason") or "").replace("\n", " ").strip())
-            sys.exit(0)
-PY
-)
+      gh_auth=$(consume_named_hatch "$gh_hit" "gh " "authorized_gh")
       if [ -n "$gh_auth" ]; then
         printf '%s\n' "gh: '$gh_hit' allowed by a spent human authorization — $(printf '%s' "$gh_auth" | sed -n 2p)" >&2
       else
@@ -2146,7 +2395,7 @@ prose quoting the command is not affected, and neither is a --body-file whose CO
     fi
 
     # 2. Mutation aimed OUTSIDE the allow roots, decided by RESOLVING PATHS — not matching names.
-    offender=$(REPO_REAL="$REPO_REAL" SLUG="$SLUG" CONFIG_F="$CONFIG_F" CONFIG_MERGED="$CONFIG_MERGED" SCAN_CMD="$scan_cmd" GAMELOOP_DIR="$GAMELOOP_DIR" python3 - "$payload" <<'PY'
+    offender=$(REPO_REAL="$REPO_REAL" SLUG="$SLUG" CONFIG_F="$CONFIG_F" CONFIG_MERGED="$CONFIG_MERGED" SCAN_CMD="$scan_cmd" GAMELOOP_DIR="$GAMELOOP_DIR" CODE_DIR="$CODE_DIR" python3 - "$payload" <<'PY'
 import io, json, os, re, shlex, subprocess, sys
 
 payload = json.loads(sys.argv[1])
@@ -2154,6 +2403,22 @@ cmd = os.environ.get("SCAN_CMD", "")          # here-doc DATA bodies already str
 cwd = payload.get("cwd") or os.environ["REPO_REAL"]
 home = os.path.expanduser("~")
 repo = os.path.realpath(os.environ["REPO_REAL"])
+
+# INLINE INTERPRETER PROGRAMS ARE READ IN THEIR OWN GRAMMAR (_gl_impl.interpreter_writes). Their
+# write calls are judged below by the same rules as every other target, and a Python here-doc body
+# that PARSED is taken out of the shell scan, which used to refuse it for text like i < len(x)
+# (#114). Imported only when an interpreter is named, so most commands never pay for the import.
+# A failure here is reported as a warning and the shell scan runs as before: never a silent pass.
+interp = {"targets": [], "unresolved": [], "unparsed": []}
+if re.search(r"(?:^|[^A-Za-z0-9_.-])(?:python[0-9.]*|node(?:js)?|ruby|perl)(?:[^A-Za-z0-9_.-]|$)", cmd):
+    try:
+        sys.path.insert(0, os.path.join(os.environ["CODE_DIR"], "bin"))
+        import _gl_impl
+        interp = _gl_impl.interpreter_writes(cmd, cwd)
+        cmd = interp["shell_text"]
+    except Exception as e:
+        interp = {"targets": [], "unresolved": [], "unparsed": [
+            {"lang": "guard", "why": "the interpreter reader failed (%s: %s)" % (type(e).__name__, e)}]}
 
 allow = [os.environ["REPO_REAL"], "/tmp", "/private/tmp", "/var/folders",
          os.path.join(home, ".claude", "projects", os.environ["SLUG"]),
@@ -2463,6 +2728,7 @@ offenders = []
 policy_hits = []
 unresolved = []
 temp_hits = []
+inrepo_hits = []
 _TEMP_ROOTS = sorted({os.path.realpath(r) for r in
                       ["/tmp", "/private/tmp", "/var/folders"]
                       + ([os.environ["TMPDIR"]] if os.environ.get("TMPDIR") else [])})
@@ -2560,6 +2826,47 @@ def shell_segments(cmd):
     return segs
 
 
+def judge(raw, cwd, via=None):
+    """Sort one mutation target into the lists printed below. VIA is set for a target the
+    interpreter reader found, as lang TAB call TAB line, so its refusal can say where it came from."""
+    bad = offends(raw, cwd)
+    if bad:
+        # Only when it would have been REFUSED anyway. A variable that resolves lexically to
+        # somewhere inside the repo is allowed today, and turning those into refusals would
+        # break ordinary work (`> $TMP/x`) on a guess. The gap that leaves -- a variable whose
+        # real value points outside -- is the one already named under "WHAT THIS CANNOT SEE".
+        # A literal from an interpreter's program is not shell text: a dollar sign in it is a
+        # character, not a variable, so it is never sent to the unexpandable branch.
+        fab = None if via else unexpandable(raw, cwd)
+        if fab:
+            unresolved.append(raw + chr(9) + fab)
+        elif via:
+            interp_hits.append(bad + chr(9) + via)
+        else:
+            offenders.append(bad)
+    # A WRITE INTO A TEMP ROOT (#132) is allowed, and cleared on reboot; bash decides whether it
+    # was already noted this session. A variable or substitution is skipped: unexpandable here.
+    if "$" not in raw and chr(96) not in raw:   # chr(96): a lone backquote breaks bash 3.2 here
+        _tp = os.path.realpath(os.path.join(cwd, os.path.expanduser(raw)))
+        if any(_tp == r or _tp.startswith(r + os.sep) for r in _TEMP_ROOTS):
+            temp_hits.append(_tp)
+    # THE POLICY FILES, ON THE BASH PATH TOO (#86). Registered on Write/Edit only, the gate that
+    # bounds the session was a suggestion against `>>` — and because nothing was refused,
+    # nothing was logged either, which removes the very evidence #65 exists to preserve.
+    # Same resolved paths as the rule above, so redirects, sed -i, tee and cp/mv are covered by
+    # construction rather than by a second list of verbs to keep in step.
+    pol = policy_name(raw, cwd)
+    if pol:
+        policy_hits.append(pol)
+    # IN-REPO TARGETS, for require_read. Only a target that resolves without expansion: a variable
+    # is unknown here, and guessing its value would refuse or allow on a guess.
+    if not bad and "$" not in raw and chr(96) not in raw:
+        _ir = os.path.realpath(os.path.join(cwd, os.path.expanduser(raw)))
+        if _ir == repo or _ir.startswith(repo + os.sep):
+            inrepo_hits.append(_ir)
+
+
+interp_hits = []
 for seg in shell_segments(cmd):
     try:
         argv = shlex.split(seg)
@@ -2621,31 +2928,11 @@ for seg in shell_segments(cmd):
     check.extend(redirect_targets(seg))            # redirects mutate regardless of the verb
 
     for raw in check:
-        bad = offends(raw, cwd)
-        if bad:
-            # Only when it would have been REFUSED anyway. A variable that resolves lexically to
-            # somewhere inside the repo is allowed today, and turning those into refusals would
-            # break ordinary work (`> $TMP/x`) on a guess. The gap that leaves -- a variable whose
-            # real value points outside -- is the one already named under "WHAT THIS CANNOT SEE".
-            fab = unexpandable(raw, cwd)
-            if fab:
-                unresolved.append(raw + chr(9) + fab)
-            else:
-                offenders.append(bad)
-        # A WRITE INTO A TEMP ROOT (#132) is allowed, and cleared on reboot; bash decides whether it
-        # was already noted this session. A variable or substitution is skipped: unexpandable here.
-        if "$" not in raw and chr(96) not in raw:   # chr(96): a lone backquote breaks bash 3.2 here
-            _tp = os.path.realpath(os.path.join(cwd, os.path.expanduser(raw)))
-            if any(_tp == r or _tp.startswith(r + os.sep) for r in _TEMP_ROOTS):
-                temp_hits.append(_tp)
-        # THE POLICY FILES, ON THE BASH PATH TOO (#86). Registered on Write/Edit only, the gate that
-        # bounds the session was a suggestion against `>>` — and because nothing was refused,
-        # nothing was logged either, which removes the very evidence #65 exists to preserve.
-        # Same resolved paths as the rule above, so redirects, sed -i, tee and cp/mv are covered by
-        # construction rather than by a second list of verbs to keep in step.
-        pol = policy_name(raw, cwd)
-        if pol:
-            policy_hits.append(pol)
+        judge(raw, cwd)
+
+
+for t in interp["targets"]:
+    judge(t["path"], cwd, chr(9).join([t["lang"], t["call"], str(t["line"])]))
 
 for o in dict.fromkeys(offenders):
     print(o)
@@ -2655,14 +2942,27 @@ for u_ in dict.fromkeys(unresolved):
     print("UNRESOLVED\t" + u_)
 for t_ in dict.fromkeys(temp_hits):
     print("TEMP\t" + t_)
+for i_ in dict.fromkeys(inrepo_hits):
+    print("INREPO\t" + i_)
+for h_ in dict.fromkeys(interp_hits):
+    print("INTERP\t" + h_)
+for w_ in interp["unresolved"]:
+    print("INTERP_WARN\t%s: %s, line %s of that program, writes a path not written as a literal"
+          % (w_["lang"], w_["call"], w_["line"]))
+for w_ in interp["unparsed"]:
+    print("INTERP_WARN\t%s: not read for writes, because %s" % (w_["lang"], w_["why"]))
 PY
 )
 
     pol_line=$(printf '%s' "$offender" | grep '^POLICY\t' | head -1)
     unres_line=$(printf '%s' "$offender" | grep '^UNRESOLVED\t' | head -1)
     temp_lines=$(printf '%s' "$offender" | grep '^TEMP\t' | cut -f2)
+    inrepo_lines=$(printf '%s' "$offender" | grep '^INREPO\t' | cut -f2)
+    interp_line=$(printf '%s' "$offender" | grep '^INTERP\t' | head -1)
+    interp_warn=$(printf '%s' "$offender" | grep '^INTERP_WARN\t' | cut -f2-)
     offender=$(printf '%s' "$offender" | grep -v '^POLICY\t' | grep -v '^UNRESOLVED\t' \
-               | grep -v '^TEMP\t' | head -1)
+               | grep -v '^TEMP\t' | grep -v '^INREPO\t' | grep -v '^INTERP' | head -1)
+    require_read_gate "$inrepo_lines"
     if [ -n "$pol_line" ]; then
       pol_name=$(printf '%s' "$pol_line" | cut -f2)
       pol_real=$(printf '%s' "$pol_line" | cut -f3)
@@ -2705,8 +3005,9 @@ preserve.
 If a HUMAN approved this change, quote them and it goes on the record:
   \$GAMELOOP_DIR/bin/game_loop authorize --path $pol_real --reason \"<their exact words>\"
 
-WHAT THIS STILL CANNOT SEE (INV6): a \`python3 -c\` that writes the file, a path built from a shell
-variable, or any MCP tool. It reads the command string. Prevention where it is cheap; the file's
+WHAT THIS STILL CANNOT SEE (INV6): a write through subprocess or another shell-out inside an interpreter's
+program such as python3 -c or node -e (the program's own write calls ARE read), a path built from a shell variable, or any MCP
+tool. It reads the command string. Prevention where it is cheap; the file's
 own hash is the detection this does not yet do."
     fi
 
@@ -2728,6 +3029,14 @@ import os, re
 cmd, off = os.environ["CMD"], os.environ["OFF"]
 HD = chr(60) + chr(60)                       # no literal here-doc operator in this file
 NON_SHELL = {"python", "python3", "node", "nodejs", "ruby", "perl", "php", "osascript", "awk"}
+# Programs that RUN their stdin as shell. A body fed to one of these is code, the refusal is real, and
+# no hint is owed. Every OTHER consumer whose body reached the scan is one the guard does not know:
+# the data readers (cat, tee, llm_chat, gh, jq, git commit -F -) were stripped before scanning, so
+# only an unlisted program is left. showrunner, 2026-11-16: a showrunner verb fed a heredoc whose
+# prose named <tree>/.game_loop/config.local.json was refused as a write to that path, and the
+# refusal pointed at authorize, which is the wrong way out of a write nobody was making.
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "fish", "eval", "source", ".", "xargs", "sudo",
+          "env", "exec", "command", "nohup", "time"}
 opener = re.compile(re.escape(HD) + r"-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 lines, i, hit = cmd.split("\n"), 0, ""
 while i < len(lines):
@@ -2749,8 +3058,9 @@ while i < len(lines):
             # the BASENAME: the offender is the RESOLVED path and the body holds what was written,
             # so `~/x.txt` in the body never contains `/Users/me/x.txt` and an exact test fired
             # never, silently, on the one case that prompted this.
-            elif who in NON_SHELL and off and os.path.basename(off.rstrip("/")) in lines[i]:
-                hit = who
+            elif who and who not in SHELLS and off \
+                    and os.path.basename(off.rstrip("/")) in lines[i]:
+                hit = ("nonshell " if who in NON_SHELL else "unknown ") + who
             i += 1
         continue
     i += 1
@@ -2763,7 +3073,25 @@ PY
                   "$(printf '%s\n' "$consumed_raw" | sed -n '2p')" \
                   "$(printf '%s\n' "$consumed_raw" | sed -n '3p')")"
       fi
-      if [ -n "$hd_hint" ]; then
+      hd_kind=${hd_hint%% *}; hd_who=${hd_hint#* }
+      if [ "$hd_kind" = "unknown" ]; then
+        hd_note="
+
+READ THIS FIRST — THE TEXT ABOVE CAME OUT OF A HERE-DOC BODY READ BY \`$hd_who\`, A PROGRAM THIS GUARD
+DOES NOT KNOW. Bodies fed to a known data reader (cat, tee, llm_chat, gh, jq, git commit -F -) are
+skipped as text. A body fed to anything else is scanned as SHELL, in case the program runs it, so
+an unquoted \`<\` or \`>\` in prose (a placeholder like <tree>/path is the usual one) reads as a
+redirect to that path. If \`$hd_who\` only reads its input as text, this is a FALSE REFUSAL: nothing
+was going to be written there, and \`authorize\` below is the wrong way out.
+
+The way through: write the text to a file first (\`cat > <file> <<'EOF'\` is read as data), then
+hand the program the file's path; or quote the token. If \`$hd_who\` is a program that never runs
+its input, tell game_loop's owner, who can list it as a data reader.
+
+The refusal itself stays. An unknown reader is treated as one that might run what it is given,
+which costs a refusal you can clear rather than a write nobody sees."
+      elif [ -n "$hd_hint" ]; then
+        hd_hint=$hd_who
         hd_note="
 
 READ THIS FIRST — THE TEXT ABOVE CAME OUT OF A \`$hd_hint\` HERE-DOC BODY, WHICH THIS GUARD SCANNED
@@ -2819,6 +3147,70 @@ is meant to land outside and a HUMAN authorized that, quote them against the RES
   \$GAMELOOP_DIR/bin/game_loop authorize --path <the real prefix> --reason \"<their exact words>\""
     fi
 
+    # A WRITE FOUND BY READING AN INTERPRETER'S PROGRAM (_gl_impl.interpreter_writes). Refused ONCE,
+    # and the identical command repeated within the shell gate's window passes and is logged
+    # (kind shell_gate_override, check interpreter-write, so status counts it on the shell line).
+    # Why a repeat and not authorize alone, as for a shell write: this reading is new, and a table
+    # of calls can misjudge a program, so its refusal must be one the Crawler can clear on its own
+    # judgement. The repeat is on the record either way. A POLICY file found this way took the
+    # POLICY branch above, which only authorize clears: the repeat is not offered there.
+    interp_note=""
+    if [ -n "${interp_line:-}" ]; then
+      interp_path=$(printf '%s' "$interp_line" | cut -f2)
+      interp_lang=$(printf '%s' "$interp_line" | cut -f3)
+      interp_call=$(printf '%s' "$interp_line" | cut -f4)
+      interp_at=$(printf '%s' "$interp_line" | cut -f5)
+      consumed_raw=$(consume_authorization "$interp_path")
+      if [ "$(printf '%s\n' "$consumed_raw" | sed -n '1p')" = "yes" ]; then
+        note "$(consumed_note "$interp_path" \
+                  "$(printf '%s\n' "$consumed_raw" | sed -n '2p')" \
+                  "$(printf '%s\n' "$consumed_raw" | sed -n '3p')")"
+      fi
+      interp_verdict=$(CODE_DIR="$CODE_DIR" STATE_DIR="$(dirname "$STATE_F")" \
+          LOG_F="$GAMELOOP_DIR/log.jsonl" CMD="$cmd" GL_SID="${SID:-}" python3 -c '
+import os, sys, time
+sys.path.insert(0, os.path.join(os.environ["CODE_DIR"], "bin"))
+import _gl_impl
+print(_gl_impl.guard_retry(os.environ["STATE_DIR"], os.environ["LOG_F"], "interpreter-write",
+                           os.environ["CMD"], time.time(), os.environ.get("GL_SID", "")))
+' 2>/dev/null)
+      if [ "$interp_verdict" = "override" ]; then
+        interp_note="game_loop: an interpreter-write refusal was OVERRIDDEN by repeating the command, and that
+is logged. The $interp_lang program writes $interp_path ($interp_call, line $interp_at of that program)."
+      else
+        deny "BLOCKED: the $interp_lang program in this command writes outside this repo → $interp_path
+
+    the call : $interp_call, line $interp_at of that program
+
+This came from PARSING the program, not from shell grammar: the guard read the $interp_lang code this
+command hands its interpreter and found a write call whose path is a literal outside the allow
+roots. Everything outside this project is READ-ONLY by default, and a refused Write routed through
+an interpreter is the same write.
+
+IF THE READING IS WRONG (the call never runs, or the path is not what is written): run the IDENTICAL
+command again within 10 minutes and it passes. The repeat is logged as an override.
+
+If a HUMAN authorized this path, quote them and try again:
+  \$GAMELOOP_DIR/bin/game_loop authorize --path <prefix> --reason \"<their exact words>\"
+
+WHAT THIS DOES NOT READ: a write made through subprocess or another shell-out, code run by eval or exec,
+a program in a FILE (python3 x.py), code inside bash -c or a substitution, and any node, ruby or
+perl write call missing from its table."
+      fi
+    fi
+    if [ -n "${interp_warn:-}" ]; then
+      interp_warn_note="game_loop: these interpreter writes were NOT judged, so nothing checked where they land:
+$(printf '%s\n' "$interp_warn" | sed 's/^/    /')
+A path built at runtime, or a program that does not parse, cannot be judged from the command
+text. If one can land outside this repo, knowing where is on you."
+      if [ -n "$interp_note" ]; then
+        interp_note="$interp_note
+$interp_warn_note"
+      else
+        interp_note=$interp_warn_note
+      fi
+    fi
+
     # LAST, deliberately: these warnings are the only non-blocking output here, so they are emitted
     # after every check that can deny. A denial means the command never ran, and a warning about a
     # commit that did not happen is noise. `note` exits, so the two are joined into one body — a
@@ -2831,6 +3223,288 @@ This gate is PreToolUse. A file that segment is about to change is not stale YET
 and can land in this commit unchecked — the checks above did not look at it and cannot. Run the
 edit as its own call, then commit, and the gate sees the change it is meant to see."
     fi
+    # A FAILED CHECK THAT LOOKS LIKE A PASS (kass-owner, gravity-brew-owner, 2026-10-08). The Bash tool
+    # runs the user's shell, and on this machine that is zsh, where two habits carried over from bash
+    # make a check that never ran indistinguishable from one that passed:
+    #   A. zsh does not word-split an unquoted parameter, so a list built with name=... and passed as
+    #      an unquoted name arrives as ONE argument, newlines and all, and the tool fails on a path
+    #      that does not exist. Measured by the reporter: args=1 in zsh, 2 in bash, same variable.
+    #   B. a check joined to a push/commit/publish by ; or a newline gates nothing, and a check piped
+    #      into tail/grep hands && the LAST stage's status. Two branches were pushed that way with a
+    #      check that never ran; a dart test run piped to tail reported exit 0.
+    # Both read command TEXT, so both WARN and never deny: a false positive costs a sentence, and a
+    # denial on a guess would block a command that may be fine. A is zsh-only (SHELL names the shell
+    # the tool runs); B holds in any shell. Computed here, after every check that can deny, so a
+    # refused command is never also lectured.
+    shell_note=$(SCAN="$scan_cmd" GL_SHELL="${SHELL:-}" python3 <<'PY' 2>/dev/null
+import os, re, sys
+
+BQ = chr(96)
+DP = chr(36) + chr(40)
+HD = chr(60) + chr(60)
+
+
+def split_ops(cmd):
+    """(segment, connector) pairs, quote- and substitution-aware. connector is the operator that
+    FOLLOWS the segment: one of && || ; | & newline, or "" at the end."""
+    out, buf, i, n = [], [], 0, len(cmd)
+    q, depth = None, 0
+    while i < n:
+        c = cmd[i]
+        if q is not None:
+            if c == chr(92) and q == chr(34) and i + 1 < n:
+                buf.append(cmd[i:i + 2]); i += 2; continue
+            buf.append(c)
+            if c == q:
+                q = None
+            i += 1; continue
+        if c == chr(92) and i + 1 < n:
+            buf.append(cmd[i:i + 2]); i += 2; continue
+        if c in ("'", chr(34), BQ):
+            q = c; buf.append(c); i += 1; continue
+        if cmd.startswith(DP, i):
+            depth += 1; buf.append(DP); i += 2; continue
+        if depth and c == "(":
+            depth += 1; buf.append(c); i += 1; continue
+        if depth and c == ")":
+            depth -= 1; buf.append(c); i += 1; continue
+        if depth:
+            buf.append(c); i += 1; continue
+        if c == "#" and (not buf or buf[-1] in (" ", chr(9), chr(10))):
+            while i < n and cmd[i] != chr(10):
+                i += 1
+            continue
+        two = cmd[i:i + 2]
+        if two in ("&&", "||"):
+            out.append(("".join(buf), two)); buf = []; i += 2; continue
+        if c == "|" and not "".join(buf).rstrip().endswith(">"):
+            out.append(("".join(buf), "|")); buf = []; i += 1; continue
+        if c in (";", chr(10)) or (c == "&" and not "".join(buf).rstrip().endswith((">", "<"))):
+            out.append(("".join(buf), c)); buf = []; i += 1; continue
+        buf.append(c); i += 1
+    out.append(("".join(buf), ""))
+    return [(s.strip(), op) for s, op in out]
+
+
+def strip_heredocs(cmd):
+    opener = re.compile(re.escape(HD) + r"-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+    lines, out, i = cmd.split(chr(10)), [], 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        delims = [d for _q, d in opener.findall(line)]
+        i += 1
+        while delims and i < len(lines):
+            if lines[i].strip() == delims[0]:
+                delims.pop(0)
+            i += 1
+    return chr(10).join(out)
+
+
+ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+WRAPPERS = {"command", "time", "env", "nice", "nohup", "exec", "builtin", "noglob"}
+
+
+def words_of(seg):
+    """Whitespace words with quoted strings kept whole (their quotes intact)."""
+    return re.findall(r"(?:\"(?:[^\"\\]|\\.)*\"|'[^']*'|[^\s\"'])+", seg)
+
+
+def verb_words(seg):
+    """The command's words with leading env assignments, wrappers and runners removed."""
+    w = words_of(seg)
+    while w and (ENV_ASSIGN.match(w[0]) or w[0] in WRAPPERS or w[0] in ("(", "{", "!")):
+        w = w[1:]
+    # xargs RUNS the command after its options, and it is the fix the zsh note itself recommends,
+    # so a check behind it must still be read as a check (kass-owner, 10-08).
+    if w and os.path.basename(w[0]) == "xargs":
+        w = w[1:]
+        while w and w[0].startswith("-"):
+            opt, w = w[0], w[1:]
+            if opt in ("-n", "-I", "-L", "-P", "-d", "-s", "-E", "-a", "-J", "-R", "-S") and w:
+                w = w[1:]
+    if len(w) >= 2 and w[0] in ("uv", "poetry", "pdm", "hatch", "pipenv") and w[1] == "run":
+        w = w[2:]
+    elif w and w[0] in ("npx", "bunx", "pnpx"):
+        w = w[1:]
+    elif len(w) >= 2 and w[0] in ("pnpm", "yarn", "bun") and w[1] in ("exec", "dlx"):
+        w = w[2:]
+    if len(w) >= 3 and os.path.basename(w[0]).startswith("python") and w[1] == "-m":
+        w = w[2:]
+    return [x.strip("\"'") for x in w]
+
+
+CHECK_HEADS = {"ruff", "biome", "pytest", "tsc", "mypy", "pyright", "eslint", "flake8", "pylint",
+               "shellcheck", "jest", "vitest", "mocha", "rspec", "phpunit", "bats", "tox", "nox",
+               "verify", "pre-commit", "golangci-lint", "swiftlint", "ktlint", "rubocop",
+               "stylelint", "markdownlint"}
+CHECK_SUBS = {"dart": {"test", "analyze", "format"}, "flutter": {"test", "analyze"},
+              "cargo": {"test", "check", "clippy", "fmt"}, "go": {"test", "vet"},
+              "npm": {"test", "run", "t"}, "pnpm": {"test", "run", "t"}, "yarn": {"test", "run"},
+              "bun": {"test", "run"}, "just": None, "make": None, "deno": {"test", "lint", "check"},
+              "swift": {"test"}, "gradle": {"test", "check"}, "./gradlew": {"test", "check"},
+              "mvn": {"test", "verify"}, "prettier": None, "black": None, "isort": None,
+              "dotnet": {"test", "format"}}
+CHECK_WORD = re.compile(r"(?:^|[:_-])(test|tests|check|checks|lint|verify|analy[sz]e|typecheck|ci)(?:$|[:_-])")
+
+
+def is_check(w):
+    if not w:
+        return False
+    head = os.path.basename(w[0])
+    if head in CHECK_HEADS:
+        return True
+    if w[0].endswith(("/verify", "test/run.py", "run_tests.sh")) or (head.startswith("python") and len(w) > 1 and w[1].endswith(("test/run.py", "run_tests.py"))):
+        return True
+    if head in ("prettier", "black", "isort"):
+        return "--check" in w or "-c" in w
+    subs = CHECK_SUBS.get(head, False)
+    if subs is False:
+        return False
+    rest = [x for x in w[1:] if not x.startswith("-")]
+    if not rest:
+        return False
+    if subs is None:                          # just / make: the target name decides
+        return bool(CHECK_WORD.search(rest[0]))
+    if rest[0] in ("run",) and len(rest) > 1:  # npm run lint
+        return bool(CHECK_WORD.search(rest[1]))
+    return rest[0] in subs and rest[0] != "run"
+
+
+def is_effect(w):
+    if not w:
+        return None
+    head = os.path.basename(w[0])
+    rest = [x for x in w[1:] if not x.startswith("-")]
+    sub = rest[0] if rest else ""
+    if head == "git" and sub in ("push", "commit", "merge", "tag"):
+        return "git " + sub
+    if head == "gh" and len(rest) >= 2 and (rest[0], rest[1]) in (("pr", "create"), ("pr", "merge"), ("release", "create")):
+        return "gh " + rest[0] + " " + rest[1]
+    if head == "lamp" and sub == "publish":
+        return "lamp publish"
+    if head == "game_loop" and sub == "confidence" and "--mark" in w:
+        return "game_loop confidence --mark"
+    if head in ("npm", "pnpm", "yarn", "cargo", "twine", "gem") and sub == "publish":
+        return head + " publish"
+    if head in ("dart", "flutter") and rest[:2] == ["pub", "publish"]:
+        return head + " pub publish"
+    if head in ("deploy", "vercel", "netlify", "firebase", "fly", "flyctl", "kubectl", "helm") and (head == "deploy" or sub in ("deploy", "apply", "upgrade", "install")):
+        return head + (" " + sub if sub else "")
+    return None
+
+
+def gate_note(cmd):
+    segs = split_ops(cmd)
+    pipefail = bool(re.search(r"set\s+-o\s+pipefail|setopt\s+pipe_?fail", cmd, re.I))
+    hits = []
+    i = 0
+    while i < len(segs):
+        w = verb_words(segs[i][0])
+        if not is_check(w):
+            i += 1
+            continue
+        check_txt, piped, ungated = segs[i][0], False, None
+        j = i
+        # the pipeline the check sits in: its exit status is the LAST stage's
+        while j < len(segs) and segs[j][1] == "|":
+            piped = True
+            j += 1
+        k = j
+        ops = []
+        while k + 1 < len(segs):
+            ops.append(segs[k][1])
+            k += 1
+            eff = is_effect(verb_words(segs[k][0]))
+            if eff:
+                bad = [o for o in ops if o not in ("&&", "|")]
+                if bad:
+                    ungated = (eff, bad[0])
+                elif piped and not pipefail:
+                    ungated = (eff, "pipe")
+                break
+        if ungated:
+            hits.append((check_txt, ungated[0], ungated[1]))
+        i = j + 1
+    if not hits:
+        return ""
+    check_txt, eff, how = hits[0]
+    name = {";": "a ;", chr(10): "a newline", "||": "||", "&": "&"}.get(how, how)
+    if how == "pipe":
+        why = ("its output is piped, so the exit status the && sees is the LAST pipe stage's, not the "
+               "check's; with pipefail off a failing check pipes into a succeeding tail/grep and reads "
+               "as a pass. Run the check unpiped, or run set -o pipefail first (zsh: read "
+               "${pipestatus[1]}).")
+    elif how == "||":
+        why = "|| runs the next command only when the check FAILS."
+    else:
+        why = ("%s runs the next command whatever the check returned, and a failed check followed "
+               "by %s looks just like a pass unless someone reads the error text. Join them with &&." % (name, name))
+    return ("⚠ THE CHECK DOES NOT GATE THE %s.\n    check : %s\n    then  : %s\n%s"
+            % (eff.upper(), check_txt[:120], eff, why))
+
+
+ASSIGN = re.compile(r"(?:^|[\s;&|(])(?:local\s+|typeset\s+|declare\s+|export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(\"?" + re.escape(DP) + r"|" + re.escape(chr(36)) + r"')")
+NOSPLIT_OK = {"echo", "print", "printf", "[", "[[", "test", "export", "local", "typeset",
+              "declare", ":", "return", "exit", "cd", "pushd"}
+
+
+def split_note(cmd):
+    names = set()
+    for m in ASSIGN.finditer(cmd):
+        if m.group(2) == chr(36) + "'":
+            body = cmd[m.end():].split("'", 1)[0]
+            if "\\n" not in body and " " not in body:
+                continue
+        names.add(m.group(1))
+    if not names:
+        return ""
+    found = []
+    for seg, _op in split_ops(cmd):
+        w = words_of(seg)
+        while w and ENV_ASSIGN.match(w[0]):
+            w = w[1:]
+        if not w:
+            continue
+        verb = os.path.basename(w[0])
+        if verb in NOSPLIT_OK:
+            continue
+        if verb == "for":
+            args = w[w.index("in") + 1:] if "in" in w else []
+        else:
+            args = w[1:]
+        for a in args:
+            m = re.fullmatch(re.escape(chr(36)) + r"\{?([A-Za-z_][A-Za-z0-9_]*)\}?", a)
+            if m and m.group(1) in names:
+                found.append((m.group(1), verb))
+    if not found:
+        return ""
+    var, verb = found[0]
+    return ("⚠ IN ZSH, $%s IS ONE ARGUMENT, HOWEVER MANY LINES OR WORDS IT HOLDS.\n"
+            "    %s gets it as a single argument: zsh does not word-split an unquoted parameter "
+            "(SH_WORD_SPLIT is off), where bash would.\n"
+            "A list from git diff / ls / grep then arrives as one name with newlines in it, and the "
+            "tool fails on a file that does not exist, often in a way that reads like an ordinary error. "
+            "Use ${=%s}, split it into an array first, or pipe the list to xargs."
+            % (var, verb, var))
+
+
+def shell_hazards(cmd, shell):
+    cmd = strip_heredocs(cmd)
+    parts = []
+    if os.path.basename(shell or "") == "zsh":
+        a = split_note(cmd)
+        if a:
+            parts.append(a)
+    b = gate_note(cmd)
+    if b:
+        parts.append(b)
+    return chr(10).join(parts)
+
+
+sys.stdout.write(shell_hazards(os.environ.get("SCAN", ""), os.environ.get("GL_SHELL", "")))
+PY
+)
     commit_note="${blast_note:-}"
     if [ -n "$edit_note" ]; then
       [ -n "$commit_note" ] && commit_note="$commit_note
@@ -2849,6 +3523,16 @@ edit as its own call, then commit, and the gate sees the change it is meant to s
 "
         commit_note="$commit_note$tmp_note"
       fi
+    fi
+    if [ -n "${shell_note:-}" ]; then
+      [ -n "$commit_note" ] && commit_note="$commit_note
+"
+      commit_note="$commit_note$shell_note"
+    fi
+    if [ -n "${interp_note:-}" ]; then
+      [ -n "$commit_note" ] && commit_note="$commit_note
+"
+      commit_note="$commit_note$interp_note"
     fi
     [ -n "$commit_note" ] && note "$commit_note"
     ;;

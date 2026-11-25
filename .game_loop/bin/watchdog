@@ -39,6 +39,8 @@ WHAT IT DOES NOT DO (state the scope of a guard, including what it misses):
 import datetime
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -232,6 +234,14 @@ RESUME_BUFFER_SEC = int(os.environ.get("WATCHDOG_RESUME_BUFFER_SEC") or 30)
 # hook firing. Below this age an unseen successor is assumed to be on its way; above it, it never
 # came, and the ring is the right answer.
 SUCCESSOR_BOOT_SEC = int(os.environ.get("WATCHDOG_SUCCESSOR_BOOT_SEC") or 120)
+# The longest one watchdog holds a declared wait: the hook's own timeout in settings.hooks.json, past
+# which the harness would end this process anyway. It is here for the owner the chain below cannot
+# see, so that no case polls forever. A bound of 0 keeps the one-look behaviour.
+_HOLD_MAX = os.environ.get("WATCHDOG_HOLD_MAX_SEC")
+HOLD_MAX_SEC = int(_HOLD_MAX) if _HOLD_MAX not in (None, "") else 604800
+# While a hold keeps agreeing, one line per this many seconds: a tick every idle_sec for a two-hour
+# fan-out is 240 identical lines in a log people read.
+HOLD_LOG_EVERY_SEC = 1800
 
 
 def handoff_path():
@@ -317,6 +327,194 @@ def acted_since(path, offset):
     A tool call is the honest proxy for "the ring got the session moving": text alone is a reply,
     not work. PARSED, never grepped, because the agent's own prose can contain the words "tool_use"
     and a text search would count a paragraph about this very function as work.
+
+    GAME_LOOP'S OWN BOOKKEEPING IS NOT WORK EITHER (wcs, 2026-11-11). A session whose every open item
+    was the human's to do answered each ring the way the Stop gate demands, with `game_loop
+    checkpoint`, and that tool call re-armed the cap every time: nine paid rings in six minutes, and
+    the only exits left were busywork or a false `mandate --clear`. The gate asks for the checkpoint,
+    so counting it as work made the cap unreachable for exactly the session obeying the gate. A Bash
+    reply that records (checkpoint, status, trans, note, --help) and otherwise only LOOKS moves
+    nothing, so it does not count; see the three kinds below. Anything this cannot parse still
+    counts, which keeps the old behaviour rather than silencing a ring.
+    """
+    # EACH TOOL CALL IS ONE OF THREE THINGS. "book": game_loop's own record (checkpoint, status,
+    # trans, note, --help). "look": reading (Read/Grep/Glob, an MCP read, or a shell made only of
+    # read-only commands with no file redirect). "act": anything else. A reply that ACTED counts as
+    # work; one that only looked, recorded or spoke does not.
+    #
+    # THE WRAPPERS ARE THE MEASURED SHAPE, not tidiness. The ~220-turn loop in c9156a5d
+    # (2026-09-02) answered each ring with one call polling the running sweep and one writing the
+    # checkpoint as `cd ..; S=..; printf 'No change.' > $S/f; game_loop checkpoint --notes-file
+    # $S/f | head -1`. A rule that excused only a bare checkpoint would not have bounded it.
+    MCP_READ_VERBS = ("read", "get", "list", "search", "owed", "who", "channels", "doctor",
+                      "pending", "peek", "fingerprint", "query", "fetch", "check", "show", "view",
+                      "find", "describe", "status")
+    READERS = {"ls", "cat", "head", "tail", "wc", "grep", "egrep", "rg", "ps", "pgrep", "date",
+               "stat", "du", "test", "[", "sleep", "find", "jq", "sort", "uniq", "cut", "tr",
+               "basename", "dirname", "realpath", "pwd", "which", "file"}
+    NEUTRAL = {"cd", "export", "true", ":"}
+    BOOK_VERBS = ("checkpoint", "status", "trans", "note")
+    WRITE_FLAGS = ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls")
+
+    def segments(cmd):
+        # LINE BY LINE: shlex reads a newline as plain whitespace, so lexing the whole command would
+        # fuse "game_loop checkpoint" with whatever the next line runs into one segment.
+        toks = []
+        for line in cmd.splitlines():
+            lex = shlex.shlex(line, posix=True, punctuation_chars=True)
+            lex.whitespace_split = True
+            toks += list(lex) + [";"]
+        seg, segs = [], []
+        for t in toks:
+            if t in ("&&", "||", ";", "|", "&"):
+                if seg:
+                    segs.append(seg)
+                seg = []
+            else:
+                seg.append(t)
+        return segs
+
+    def writes_a_file(sg):
+        for i, t in enumerate(sg):
+            if t in (">", ">>", ">|", "&>", "&>>"):
+                target = sg[i + 1] if i + 1 < len(sg) else ""
+                if target != "/dev/null":
+                    return True
+        return False
+
+    def classify(block):
+        name = block.get("name")
+        if name in ("Read", "Grep", "Glob", "ToolSearch", "TaskOutput"):
+            return "look"
+        # AN MCP READ IS LOOKING TOO (wcs, 2026-11-12): a session polling its inbox with
+        # mcp__llm_chat__read after each ring was counted as acting, so the cap never fired.
+        # Judged by the tool's own verb, the name after the server: read, get, list, search...
+        if str(name).startswith("mcp__"):
+            verb = str(name).split("__")[-1].lower()
+            return "look" if verb.startswith(MCP_READ_VERBS) else "act"
+        if name != "Bash":
+            return "act"
+        cmd = str((block.get("input") or {}).get("command") or "")
+        try:
+            segs = segments(cmd)
+        except ValueError:
+            return "act"                  # cannot parse: keep the old behaviour, never excuse it
+        if not segs:
+            return "act"
+        kinds = set()
+        for sg in segs:
+            while sg and "=" in sg[0] and not sg[0].startswith(("-", ">", "<")):
+                sg = sg[1:]               # VAR=value prefixes, and bare assignments
+            if not sg:
+                continue
+            word = os.path.basename(sg[0])
+            if word == "game_loop":
+                rest = sg[1:]
+                if any(a in ("--help", "-h") for a in rest) or (rest and rest[0] in BOOK_VERBS):
+                    kinds.add("book")
+                    continue
+                return "act"              # mandate, arm, fix: a game_loop verb that changes the run
+            if word in NEUTRAL or word in ("printf", "echo"):
+                continue                  # printf/echo may write the checkpoint's notes file
+            if word in READERS and not writes_a_file(sg) and not any(
+                    f in sg for f in WRITE_FLAGS):
+                kinds.add("look")
+                continue
+            return "act"
+        return "book" if "book" in kinds else "look"
+
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, int(offset or 0)))
+            tail = f.read()
+    except (OSError, TypeError, ValueError):
+        return None
+    kinds = set()
+    for raw in tail.splitlines():
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            continue          # the offset can land mid-line; a partial first line is not a verdict
+        msg = rec.get("message") if isinstance(rec, dict) else None
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if rec.get("type") == "assistant" and isinstance(content, list):
+            for b in content:
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    k = classify(b)
+                    if k == "act":
+                        return True
+                    kinds.add(k)
+    # ONLY ACTING IS WORK. #208 counted a reply that only looked as research, and so as work. That
+    # left the cap unreachable for exactly the sessions that wait on others: wcs answered each ring
+    # by reading its inbox (2026-11-12), showrunner-code-owner by checking for new PRs (2026-11-13),
+    # and every look re-armed it. A ring answered by reading and stopping again is a session that
+    # is still idle; a session genuinely researching does not stop between reads.
+    return False              # looked, recorded, or said something: none of it moved the work
+
+
+def _is_human_record(rec):
+    """True for a transcript record the HUMAN typed; False for anything the harness injected.
+
+    TWO HOSTS, TWO SHAPES, MEASURED. Under the VS Code extension (Claude Code 2.1.318, read
+    2026-11-09) a typed message carries origin {"kind": "human"}, and task notifications, Stop-hook
+    feedback and peer messages carry their own kinds. Under SRCode (2.1.322, read 2026-11-12 by
+    showrunner-code-owner over 10 of Jonah's messages) a typed message carries NO origin, while peer
+    wakes and task notifications still do. So an origin decides when present, and a record without
+    one is human unless it is meta, a compaction summary, a tool result, a task-notification body,
+    or the "[Request interrupted by user" marker, which is a marker and not something said.
+
+    SEND-NOW IS A QUEUED_COMMAND ATTACHMENT, not a user line: a message typed while a turn runs is
+    written as {"type": "attachment", "attachment": {"type": "queued_command", "commandMode":
+    "prompt", "prompt": ..}}. It counts only on the attachment's OWN marks, because the same shape
+    carries llm_chat peer wakes too: one read on this machine (harbor-owner, 2026-10-15) has an
+    attachment origin {"kind": "peer"} and isMeta true.
+
+    TWIN: bin/watchdog carries an identical copy, because it imports nothing from this file. The
+    suite drives both over one fixture set and requires them to agree.
+    """
+    def typed(text):
+        t = str(text or "").lstrip()
+        return not (t.startswith("<task-notification>")
+                    or t.startswith("[Request interrupted by user"))
+
+    if not isinstance(rec, dict):
+        return False
+    if rec.get("type") == "attachment":
+        att = rec.get("attachment")
+        if not isinstance(att, dict) or att.get("type") != "queued_command" \
+                or att.get("commandMode") != "prompt" or att.get("isMeta"):
+            return False
+        origin = att.get("origin")
+        if isinstance(origin, dict):
+            return origin.get("kind") == "human"
+        return typed(att.get("prompt"))
+    if rec.get("type") != "user":
+        return False
+    origin = rec.get("origin")
+    if isinstance(origin, dict):
+        return origin.get("kind") == "human"
+    if rec.get("isMeta") or rec.get("isCompactSummary"):
+        return False
+    content = (rec.get("message") or {}).get("content")
+    if isinstance(content, list):
+        if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+            return False
+        content = " ".join(str(b.get("text") or "") for b in content if isinstance(b, dict))
+    return typed(content)
+
+
+def human_spoke_since(path, offset):
+    """Did the HUMAN type anything since byte `offset` of the transcript? True / False / None.
+
+    The answer to a question asked at the desk. A Slack-paged arm has its reply read back from the
+    thread; an arm with no page has only this, so it is what ends the wait (harbor-owner, 10-08).
+    None only when the tail cannot be read, and the caller treats that as answered (the ringing
+    behaviour), never as a silence that might last forever.
+
+    IT USED TO REQUIRE origin.kind == "human", and under SRCode a typed message carries no origin
+    while peer wakes do, so an answer typed there was never seen and the watchdog stayed quiet on
+    that session for good (found 2026-11-12 from showrunner-code-owner's transcript reading). The
+    test is now _is_human_record, shared with require_read through the twin above.
     """
     try:
         with open(path, "rb") as f:
@@ -329,13 +527,9 @@ def acted_since(path, offset):
             rec = json.loads(raw)
         except ValueError:
             continue          # the offset can land mid-line; a partial first line is not a verdict
-        msg = rec.get("message") if isinstance(rec, dict) else None
-        content = msg.get("content") if isinstance(msg, dict) else None
-        if rec.get("type") == "assistant" and isinstance(content, list) and any(
-                isinstance(b, dict) and b.get("type") == "tool_use" for b in content):
+        if _is_human_record(rec):
             return True
     return False
-
 
 def quiet(why):
     """Exit 0: no wake-up — and SAY WHY.
@@ -522,6 +716,30 @@ def exhausted_windows(snap, now_epoch):
     return out
 
 
+def snapshot_max_age_sec():
+    """The twin of snapshot_max_age_sec() in bin/_gl_impl.py, which says why the bound exists and
+    why it is derived from the probe's longest interval. test/run.py holds the two equal."""
+    try:
+        explicit = int(_LC.get("snapshot_max_age_sec") or 0)
+    except (TypeError, ValueError):
+        explicit = 0
+    if explicit > 0:
+        return explicit
+    pc = ((_merged_config(CONFIG_F).get("limits") or {}).get("probe") or {})
+    lo = int(pc.get("min_interval_sec", 900) or 900)
+    hi = int(pc.get("max_interval_sec", 3600) or 3600)
+    return max(lo, hi) + 600
+
+
+def fresh_snapshot(snap, now_epoch):
+    """The snapshot if it is recent enough to START a park on, else None. Twin of _gl_impl.py's."""
+    try:
+        age = max(0.0, now_epoch - float((snap or {}).get("captured_at")))
+    except (TypeError, ValueError):
+        return None
+    return snap if age <= snapshot_max_age_sec() else None
+
+
 def _fmt_reset(epoch):
     try:
         return datetime.datetime.fromtimestamp(float(epoch)).strftime("%a %H:%M")
@@ -579,8 +797,24 @@ def park_until_limit_resets(state):
     quit Claude Code entirely there is no process left to wake — this survives a rate-limited
     SESSION, not a closed laptop.
     """
-    snap = limits_snapshot()
+    # FRESH TO START, NOT TO STAY. A usage percentage can move mid-window (allowance multipliers,
+    # plan changes; see _gl_impl.py's snapshot_max_age_sec), so a stale snapshot must not START a park.
+    # Once parked, nothing refreshes the snapshot (the API is what ran dry), so the loop below keeps
+    # reading the raw one: an age cut there would end a real park into a dead wall.
+    raw = limits_snapshot()
+    snap = fresh_snapshot(raw, time.time())
     over = exhausted_windows(snap, time.time())
+    if not over and raw and (raw.get("windows") or {}) and snap is None:
+        # Present but too old is its own fact, not "no snapshot": logged once per session so a run
+        # that could not park is distinguishable afterwards from one that did not need to.
+        st = load_state()
+        if not st.get("limit_stale_logged"):
+            st["limit_stale_logged"] = True
+            save_state(st)
+            logline({"kind": "watchdog_limit_stale",
+                     "detail": "usage snapshot older than %ds; the park cannot arm on it"
+                               % snapshot_max_age_sec()})
+        return
     if not over:
         # "no window is exhausted" and "I have no idea" are the SAME empty list here, and the second
         # one means this function can never fire — no park, no ring at reset. Record it once per
@@ -666,21 +900,56 @@ def poll_slack_replies(state):
     poll = notify.reply_poll_sec()
     while True:
         rs = notify.replies(ts, oldest=armed.get("slack_seen") or ts)
-        if rs:
+        # ONLY A REPLY IN THE QUESTION'S THREAD ANSWERS IT (wcs, 2026-11-12). A top-level message
+        # was taken as the answer too: the human posted "Testing" to check the channel reached the
+        # run, and the watchdog delivered "Q: Did Tennessee approve...? A: Testing" and cleared the
+        # arm. A top-level message still wakes the session, because the human sent it to the run,
+        # but labelled as what it is, and the question stays armed for its real answer.
+        answers = [r for r in rs if r.get("where", "thread") == "thread"]
+        others = [r for r in rs if r.get("where") == "channel"]
+        if answers or others:
             st = load_state()
             now_armed = st.get("t3_armed") or {}
             if now_armed.get("slack_ts") != ts:
                 quiet("arm changed while polling slack — not forwarding a stale reply")
-            st["t3_armed"] = None      # answered — the human no longer holds the ball
+            def lines(ms):
+                return "\n".join(f"    {r['text']}    (ts {r['ts']})" for r in ms)
+            if answers:
+                st["t3_armed"] = None      # answered — the human no longer holds the ball
+                if others and st.get("slack_listen_seen"):
+                    st["slack_listen_seen"] = max([st["slack_listen_seen"]] + [r["ts"] for r in others],
+                                                  key=float)
+                save_state(st)
+                logline({"kind": "watchdog_slack_reply", "thread": ts,
+                         "replies": [r["text"] for r in answers],
+                         "channel_messages": [r["text"] for r in others]})
+                notify.send("arm", "🏃 got it — carrying your answer back into the run.",
+                            thread_ts=ts)
+                also = (f"\n\n  Also posted in the channel, outside the thread:\n{lines(others)}"
+                        if others else "")
+                print(
+                    "WATCHDOG: the human answered your T3 question in its Slack thread.\n\n"
+                    f"  Q: {armed.get('question')}\n  A:\n{lines(answers)}{also}\n\n"
+                    "The arm is cleared. Act on the answer and carry on. To reply in that thread:\n"
+                    f"  game_loop notify --thread {ts} --text \"..\"",
+                    file=sys.stderr)
+                sys.exit(2)
+            # Channel messages only: deliver them, remember them, keep the question armed. The
+            # listener's watermark moves too, or it would deliver them again once the arm ends.
+            now_armed["slack_seen"] = max((r["ts"] for r in others), key=float)
+            st["t3_armed"] = now_armed
+            if st.get("slack_listen_seen") and float(st["slack_listen_seen"]) < float(now_armed["slack_seen"]):
+                st["slack_listen_seen"] = now_armed["slack_seen"]
             save_state(st)
-            logline({"kind": "watchdog_slack_reply", "thread": ts,
-                     "replies": [r["text"] for r in rs]})
-            notify.send("arm", "🏃 got it — carrying your answer back into the run.", thread_ts=ts)
-            answers = "\n".join(f"    {r['text']}" for r in rs)
+            logline({"kind": "watchdog_slack_channel_message", "thread": ts,
+                     "messages": [r["text"] for r in others]})
             print(
-                "WATCHDOG: the human answered your T3 question — on Slack, from wherever they are.\n\n"
-                f"  Q: {armed.get('question')}\n  A:\n{answers}\n\n"
-                "The arm is cleared. Act on the answer and carry on.",
+                "WATCHDOG: the human posted in the Slack channel, NOT in your question's thread,\n"
+                "so it is not taken as the answer and the question stays armed.\n\n"
+                f"  Q (still armed): {armed.get('question')}\n  In the channel:\n{lines(others)}\n\n"
+                "If it does answer the question, treat it as the answer and say so. To reply to one\n"
+                "of those messages in its own thread, or to the question's:\n"
+                f"  game_loop notify --thread <ts> --text \"..\"     (the question is ts {ts})",
                 file=sys.stderr)
             sys.exit(2)
         slept = 0
@@ -699,6 +968,177 @@ def poll_slack_replies(state):
             quiet("arm consumed while polling slack replies")
         state = st
         armed = state.get("t3_armed") or {}
+
+
+
+
+def session_resumed_since(path, offset):
+    """Did the SESSION take a turn after byte `offset`? True / False / None (unreadable).
+
+    A turn means an assistant record, or a message the human typed. Everything else the harness
+    appends to a transcript (turn-duration and api-request records, hook attachments, queue
+    operations)
+    is bookkeeping, and it lands while the session sits idle. The stand-down listener used "the
+    transcript grew" and quit 20 seconds after it started, twice, on records the turn it stood down
+    after was still flushing (wcs, 2026-11-12, 18:50 and 19:03): idle, and nothing listening, when
+    Jonah's 19:51 message arrived.
+    """
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, int(offset or 0)))
+            tail = f.read()
+    except (OSError, TypeError, ValueError):
+        return None
+    for raw in tail.splitlines():
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and (rec.get("type") == "assistant" or _is_human_record(rec)):
+            return True
+    return False
+
+
+def wake_checks_wait(checks):
+    """(waiting, why) for the mandate's declared --wake-check paths. Never raises.
+
+    WAITING means every declared wake path is alive AND nothing is owed in chat: the session has
+    nothing to do until one of those paths fires, so a ring would only spend a turn. Jonah,
+    2026-11-14: "it's knowing that when it sets up a watchdog that it needs to do so in a way that it
+    is only getting woken up when it actually needs something." showrunner_code's owner probe is the
+    model: a dead wake path or a reply owed means NOT waiting, so a broken waker still rings.
+
+      pid:<file>  the file's first field (before any ':') is a pid, and that process is alive. Covers
+                  llm_chat's .llm_chat/wake.pid and showrunner's .showrunner/waker-owner.
+      slack       notify's opt-in listener is on ("listen": true), so a human message is read.
+
+    WHAT IT CANNOT SEE: whether a live waker will actually deliver (a pid alive is not a wake that
+    lands), and, for a pid file shared by every session in a checkout (llm_chat's is), WHOSE waker it
+    is. It turns "nothing would wake this" into a ring and nothing more.
+    """
+    alive = []
+    for c in checks or []:
+        c = str(c)
+        if c == "slack":
+            if not (notify and getattr(notify, "listens", None) and notify.listens()):
+                return False, 'declared wake path "slack" is not listening (notify "listen" is off)'
+            alive.append("slack listening")
+            continue
+        if c.startswith("pid:"):
+            f = c[4:]
+            path = f if os.path.isabs(f) else os.path.join(REPO_ROOT, f)
+            try:
+                with open(path) as fh:
+                    pid = int(fh.read().strip().split(":", 1)[0])
+                os.kill(pid, 0)
+            except (OSError, ValueError):
+                return False, f"declared wake path {c} is not alive, so nothing would wake this session"
+            alive.append(f"{f} pid {pid}")
+            continue
+        return False, f"declared wake check {c!r} is not one this watchdog knows"
+    if not alive:
+        return False, "no wake check declared"
+    chat = os.path.join(REPO_ROOT, ".lamp", "llm_chat", "bin", "llm_chat")
+    if not os.access(chat, os.X_OK):
+        chat = shutil.which("llm_chat") or ""
+    if chat:
+        try:
+            r = subprocess.run([chat, "owed", "--json"], capture_output=True, text=True, timeout=15,
+                               cwd=REPO_ROOT)
+            d = json.loads(r.stdout or "{}")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return False, "llm_chat owed could not answer, so a reply may be owed"
+        if d.get("unreachable"):
+            return False, "llm_chat could not check every room, so a reply may be owed"
+        if d.get("owed"):
+            return False, f"{len(d['owed'])} chat reply(ies) owed"
+    return True, "waiting on " + ", ".join(alive) + ("; nothing owed in chat" if chat else "")
+
+def listen_watermark():
+    """The Slack ts after which a human message is news, or None when listening is off.
+
+    STARTED THE FIRST TIME LISTENING IS SEEN, not at the stand-down, and persisted. #212 started it
+    at the stand-down, and wcs's test showed the cost the same evening: the upgrade's own commit
+    reset the ring count, Jonah posted "Testing" while rings were counting, and the listener had not
+    started, so nothing read it; when it did start, its watermark would have begun after the
+    message, and the message would never have been delivered at all.
+    """
+    if not (notify and getattr(notify, "listens", None) and notify.listens()):
+        return None
+    st = load_state()
+    seen = st.get("slack_listen_seen")
+    if not seen:
+        seen = f"{time.time():.6f}"
+        st["slack_listen_seen"] = seen
+        save_state(st)
+        logline({"kind": "watchdog_listen_start", "since": seen})
+    return seen
+
+
+def deliver_listened(msgs, why):
+    """Wake the session with the human's Slack messages: advance the watermark, reset the rings."""
+    st = load_state()
+    st["slack_listen_seen"] = max((m["ts"] for m in msgs), key=float)
+    st["watchdog_rings"] = 0
+    st["watchdog_exhausted_paged"] = False
+    save_state(st)
+    logline({"kind": "watchdog_slack_listen", "when": why, "messages": [m["text"] for m in msgs]})
+    body = "\n".join(f"    {m['text']}    (ts {m['ts']})" for m in msgs)
+    print("WATCHDOG: the human messaged the run in Slack.\n\n"
+          f"{body}\n\n"
+          "Read it and act on it. To answer in that message's thread:\n"
+          "  game_loop notify --thread <ts> --text \"..\"",
+          file=sys.stderr)
+    sys.exit(2)
+
+
+def listen_for_human(tpath):
+    """While a mandated run sits idle and stood down with nothing armed, keep reading the channel.
+
+    Returns at once unless the project opted in (notify "listen": true). Otherwise polls every
+    reply_poll_sec and, on a human message after the watermark, delivers it (exit 2). Quiet when a
+    newer watchdog supersedes this one, the session works again (its transcript grows), an arm
+    appears (poll_slack_replies covers that), or the mandate ends.
+
+    WHY THE STAND-DOWN NEEDS A LOOP: a mandated session whose open work is all the human's is rung
+    three times and stood down, and from then on no watchdog runs until the next turn-end, so a
+    message from the human's phone reached nobody (wcs, 2026-11-12). Before the stand-down, each
+    idle check reads the channel itself (see main), so no window is left unread.
+    """
+    seen = listen_watermark()
+    if seen is None:
+        return
+    if not claim_pidfile():
+        quiet("cannot write pidfile")
+    logline({"kind": "watchdog_listening", "since": seen})
+    # SETTLE FIRST, as the ring path does: the turn that just ended is still being flushed, and an
+    # offset taken now would count its own tail as the session coming back.
+    settled = 0
+    while settled < SETTLE_SEC:
+        time.sleep(min(1, SETTLE_SEC - settled))
+        settled += 1
+        if superseded():
+            quiet("superseded while settling to listen")
+    start_size = transcript_size(tpath)
+    poll = notify.reply_poll_sec()
+    while True:
+        msgs = notify.channel_messages(seen)
+        if msgs:
+            deliver_listened(msgs, "stood down")
+        slept = 0
+        while slept < poll:
+            nap = min(CHUNK_SEC, poll - slept)
+            time.sleep(nap)
+            slept += nap
+            if superseded():
+                quiet("superseded while listening for the human")
+        st = load_state()
+        if not (st.get("mandate") or {}).get("active"):
+            quiet("mandate released while listening for the human")
+        if st.get("t3_armed"):
+            quiet("T3 armed while listening; the arm's own poll takes over")
+        if session_resumed_since(tpath, start_size):
+            quiet("the session took a turn while listening — it is working again")
 
 
 def session_env():
@@ -722,7 +1162,7 @@ def session_env():
     return {"GAME_LOOP_SESSION": SESSION or "", "GAME_LOOP_SESSION_DIR": sdir}
 
 
-def waiting_verdict(tpath=None):
+def waiting_verdict(tpath=None, log_if_waiting=True):
     """Is this run WAITING on work it dispatched, rather than asleep? (bool, reason)
 
     Idleness is measured from transcript growth, and a subagent's output does not grow the parent's
@@ -748,7 +1188,9 @@ def waiting_verdict(tpath=None):
       watchdog on exactly the wedged run it was built to catch, and fails silent. A false "not
       waiting" costs one unnecessary ring.
     * EVERY VERDICT LOGGED, so "how often did this silence the watchdog, and for how long" is a fact
-      rather than a hunch the next time somebody argues the cap is too aggressive.
+      rather than a hunch the next time somebody argues the cap is too aggressive. A hold's repeat
+      "still waiting" is the one exception (log_if_waiting=False), and it is thinned rather than
+      dropped: anything but a clean "waiting" always logs, so every flip is on the record.
 
     Absent config leaves the watchdog behaving exactly as it did before.
     """
@@ -785,7 +1227,9 @@ def waiting_verdict(tpath=None):
         answered = r.returncode in (0, 1)
         reason = (r.stdout or "").strip().splitlines()
         reason = reason[0][:160] if reason else ""
-        detail = reason if waiting else (r.stderr or "").strip()[:160]
+        # A NOT-WAITING REASON MAY ARRIVE ON EITHER CHANNEL. The ring now quotes this, so a probe
+        # that says why on stdout must not read as a probe that gave no reason.
+        detail = reason if waiting else ((r.stderr or "").strip()[:160] or reason)
         if not answered:
             detail = (detail or f"exit {r.returncode} with nothing on stderr")[:160]
             # 127 IS BASH'S "command not found", and it arrives as a COMPLETED run rather than an
@@ -814,12 +1258,237 @@ def waiting_verdict(tpath=None):
     #
     # Empty string when the probe ANSWERED, so "why did it fail" is never a question about a run
     # that did not fail. The three values are timeout · unrunnable · unexpected_exit.
-    logline({"kind": "watchdog_waiting", "waiting": waiting, "answered": answered,
-             "detail": detail, "why": why})
+    if not (waiting and answered and not log_if_waiting):
+        logline({"kind": "watchdog_waiting", "waiting": waiting, "answered": answered,
+                 "detail": detail, "why": why})
     return waiting, detail
 
 
-def ring(state, rings):
+def owner_chain():
+    """The live ancestors of this process: the session that would hear a ring, and what launched it.
+
+    A LIST, BECAUSE THE PARENT ALONE CANNOT ANSWER. A hook usually runs under a shell, and a shell
+    blocked on this child outlives the harness that started it, so "my parent is alive" stays true
+    after the session is gone. Never raises: an empty chain means nothing could be looked at.
+    """
+    chain, pid = [], os.getppid()
+    while pid > 1 and len(chain) < 8:
+        chain.append(pid)
+        try:
+            r = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True,
+                               text=True, timeout=5)
+            pid = int(r.stdout.strip())
+        except (OSError, ValueError, subprocess.SubprocessError):
+            break
+    return chain
+
+
+def owner_gone(chain):
+    """Has any process in the chain exited? An EPERM answer means alive and somebody else's."""
+    for pid in chain:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def hold_while_waiting(tpath, why, base, verdict=None, ended="the probe stopped saying waiting"):
+    """Stay alive through a declared wait, and return the probe's reason the moment it ends.
+
+    `verdict(due)` -> (waiting, detail) is what is re-asked on each tick; the default is the
+    project's waiting probe. The harness-tracked wait (hold_for_harness_work) passes its own, so the
+    two waits share one set of stand-down rules rather than two copies drifting apart.
+
+    ONE LOOK WAS NOT A WAIT. This used to exit at the first "waiting" verdict, about idle_sec after
+    the turn ended, and nothing re-armed until the next turn-end, which an idle session never reaches.
+    So the watchdog had already gone when the thing it was told to wait for ended. Reported by an
+    orchestrator on 2026-11-04 and measured: with the probe flipped to "not waiting" afterwards the
+    process had exited 0 and nothing rang. A Crawler whose close message was lost, a waker that died,
+    a Crawler that blocked an hour in: each of those left the run asleep until a human looked, under
+    a tool whose whole job is that case, and it looked exactly like a healthy wait.
+
+    Ticking here costs no tokens, since a wake is what costs and this is a background hook. It costs
+    one probe per idle_sec, which is why llms.txt tells a probe its cost is part of its contract.
+
+    EVERY REASON TO STOP WATCHING IS RE-READ ON EACH TICK, against the world as it is now. A session
+    that went back to work has a transcript that grew, and its own next turn-end arms a new watchdog.
+
+    OWNER GONE IS THE CASE THAT DID NOT EXIST BEFORE. A process that lives for hours outlives the
+    session that started it unless it checks, and a machine with hundreds of closed sessions would
+    keep running each one's probe for days. A hold ended by a transient ancestor exiting is the wrong
+    direction to fail in, so the end of every hold is logged with its cause and its length.
+
+    WHAT THIS MISSES: an owner it cannot see (an empty chain) is bounded only by HOLD_MAX_SEC. A probe
+    that answers "waiting" for ever is believed for ever, which is the probe's contract rather than
+    something a watchdog can check. And a hold does not outlive the host: a closed laptop rings
+    nobody, and when it opens the hold simply carries on.
+    """
+    started = last_log = time.time()
+    chain = owner_chain()
+    probes = 0
+
+    def stand_down(reason):
+        logline({"kind": "watchdog_hold_end", "ended": reason, "held_sec": int(time.time() - started),
+                 "probes": probes})
+        quiet(reason)
+
+    while True:
+        if time.time() - started >= HOLD_MAX_SEC:
+            stand_down(f"a declared wait verifies ({why or 'probe says still waiting'}) — not "
+                       "ringing a run that has correctly run out of work; the hold reached its "
+                       "bound, so nothing is watching this wait from here")
+        slept = 0
+        while slept < IDLE_SEC:
+            nap = min(CHUNK_SEC, IDLE_SEC - slept)
+            time.sleep(nap)
+            slept += nap
+            if superseded():
+                stand_down("superseded by a newer watchdog during a hold")
+        state = load_state()
+        m = state.get("mandate") or {}
+        if not m.get("active"):
+            stand_down("mandate released during a hold")
+        if m.get("parked"):
+            stand_down("the human called a break during a hold")
+        if state.get("t3_armed"):
+            stand_down("T3 armed during a hold — the human is holding the ball")
+        if (reason := handed_off_quiet(state)):
+            stand_down(reason)
+        now_size = transcript_size(tpath)
+        if base is not None and now_size is not None and now_size > base:
+            stand_down("the session went back to work during a hold")
+        if owner_gone(chain):
+            stand_down("the session that started this hold is gone")
+        now = time.time()
+        due = now - last_log >= HOLD_LOG_EVERY_SEC
+        waiting, detail = (verdict(due) if verdict
+                           else waiting_verdict(tpath, log_if_waiting=due))
+        probes += 1
+        if due:
+            last_log = now
+        if waiting:
+            why = detail or why
+            continue
+        logline({"kind": "watchdog_hold_end", "ended": ended,
+                 "held_sec": int(now - started), "probes": probes, "detail": detail})
+        # THE WAIT MAY HAVE OUTLASTED THE WINDOW. The limit park ran before this hold, possibly hours
+        # ago, and a ring is an API call into whatever wall has arrived since.
+        refresh_limits_if_due()
+        park_until_limit_resets(load_state())
+        return detail
+
+
+# ── work the HARNESS will finish into a wake-up ─────────────────────────────────────────────────
+#
+# Reported from gravity_brew (2026-11-10 ~00:40): a mandate bound, six background subagents running,
+# the checkpoint naming them, and this watchdog rang twice anyway. Their completions were going to
+# re-invoke the session; the transcript simply does not grow while they run, so idle looked parked.
+# The project's waiting probe could not help: it is showrunner's, and it knows about Crawlers, not
+# about this session's own subagents. The Stop payload does know (Claude Code 2.1.319 lists in-flight
+# work in `background_tasks`), so the watchdog reads it.
+#
+# ONLY KINDS THAT END. A subagent or a workflow finishes and the harness turns that into a wake-up.
+# A `shell` task can be a test suite or a `flutter run` to a phone that never ends, and a monitor
+# can watch for ever; the payload types both the same way, so neither may silence a watchdog whose
+# failure mode is a wedged run nobody rings. Conservative toward NOT waiting, same as the probe.
+#
+# AND ONLY WHILE THEY ARE ALIVE. The payload is a snapshot from the turn-end. A subagent that hangs
+# or dies without its notification arriving would otherwise hold this watchdog for the full bound,
+# so each tick asks whether the subagents are still WRITING: each one's own transcript is
+# subagents/agent-ID.jsonl in the session's directory beside its transcript, and workflows keep
+# theirs under workflows/. Silence past HARNESS_WORK_QUIET_SEC ends the hold, and the ring says
+# which tasks went quiet.
+HARNESS_WAKES = frozenset({"subagent", "workflow"})
+_TASK_ENDED = frozenset({"completed", "complete", "done", "failed", "killed", "stopped",
+                         "cancelled", "canceled", "error"})
+HARNESS_WORK_QUIET_SEC = int(os.environ.get("WATCHDOG_HARNESS_QUIET_SEC") or 1800)
+
+
+def harness_tracked_work(payload):
+    """[(label, id)] for in-flight subagents and workflows on this Stop payload. Pure."""
+    out = []
+    for t in payload.get("background_tasks") or []:
+        if not isinstance(t, dict):
+            continue
+        if str(t.get("type") or "").strip().lower() not in HARNESS_WAKES:
+            continue
+        if str(t.get("status") or "").strip().lower() in _TASK_ENDED:
+            continue
+        what = " ".join(str(t.get("description") or t.get("name") or t.get("id") or "").split())
+        out.append(("%s: %s" % (t.get("type"), what[:60]), str(t.get("id") or "")))
+    return out
+
+
+def harness_work_last_write(tpath, ids):
+    """Epoch of the newest write by the listed work, or None when there is nothing to look at.
+
+    A listed subagent's own transcript is preferred. When none of the ids names a file (a later host
+    may number them differently), any file under the session's subagents/ and workflows/ counts, which
+    errs toward holding only while SOMETHING the session dispatched is still moving."""
+    if not tpath or not str(tpath).endswith(".jsonl"):
+        return None
+    base = str(tpath)[:-len(".jsonl")]
+    mtimes = []
+    for i in ids:
+        if not i:
+            continue
+        try:
+            mtimes.append(os.path.getmtime(os.path.join(base, "subagents", "agent-%s.jsonl" % i)))
+        except OSError:
+            pass
+    if mtimes:
+        return max(mtimes)
+    for sub in ("subagents", "workflows"):
+        d = os.path.join(base, sub)
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for name in names:
+            try:
+                mtimes.append(os.path.getmtime(os.path.join(d, name)))
+            except OSError:
+                pass
+    return max(mtimes) if mtimes else None
+
+
+def harness_wait_verdict(tpath, tracked):
+    """(waiting, detail): is the dispatched work the payload listed still alive?"""
+    labels = "; ".join(l for l, _ in tracked[:3]) + (" …" if len(tracked) > 3 else "")
+    last = harness_work_last_write(tpath, [i for _, i in tracked])
+    if last is None:
+        return False, ("%d background subagent(s) were listed at turn-end, and none of their "
+                       "transcripts could be found to check they are alive (%s)"
+                       % (len(tracked), labels))
+    quiet_for = time.time() - last
+    if quiet_for < HARNESS_WORK_QUIET_SEC:
+        return True, "%d background subagent(s) still working (%s)" % (len(tracked), labels)
+    return False, ("the %d background subagent(s) listed at turn-end have written nothing for "
+                   "%d min (%s); check on them" % (len(tracked), int(quiet_for // 60), labels))
+
+
+def hold_for_harness_work(payload, tpath, base):
+    """Hold while the payload's subagents and workflows are alive. Returns the note a ring carries
+    about them ("" when none were listed). Exits quietly, like every hold, when the session goes back
+    to work, which is what a completed subagent's notification makes it do."""
+    tracked = harness_tracked_work(payload)
+    if not tracked:
+        return ""
+    waiting, why = harness_wait_verdict(tpath, tracked)
+    logline({"kind": "watchdog_harness_wait", "waiting": waiting,
+             "tasks": [l for l, _ in tracked], "detail": why})
+    if not waiting:
+        return why
+    ended = hold_while_waiting(tpath, why, base,
+                               verdict=lambda _due: harness_wait_verdict(tpath, tracked),
+                               ended="the background subagents went quiet")
+    return "the wait on background subagents this watchdog was holding has ended — " + ended
+
+
+def ring(state, rings, probe_note="", harness_note="", wake_note=""):
     ph = state.get("phase") or {}
     m = state.get("mandate") or {}
     logline({"kind": "watchdog_ring", "mandate": m.get("text"),
@@ -872,7 +1541,10 @@ def ring(state, rings):
         + (f"  game_loop says: ...and that phase line is {_phase_note}\n" if _phase_note else "")
         + (f"{_head_note}\n" if _head_note else "")
         + f"  game_loop says: nobody is waiting on you (no T3 armed)\n"
-        f"  harness says  : the transcript has not grown in {IDLE_SEC}s — you are parked\n\n"
+        + (f"  waiting probe : {probe_note}\n" if probe_note else "")
+        + (f"  subagents     : {harness_note}\n" if harness_note else "")
+        + (f"  wake path     : {wake_note}\n" if wake_note else "")
+        + f"  harness says  : the transcript has not grown in {IDLE_SEC}s — you are parked\n\n"
         "Both cannot be true. You are under an autonomy mandate with work outstanding and you are\n"
         "doing nothing. The Stop gate can stop you SAYING the wrong thing, but it cannot press go for\n"
         "you. That is what this is.\n\n"
@@ -992,6 +1664,18 @@ def phase_written_note(ph, when=None):
             f'any "today" in it means THAT day')
 
 
+def probe_note(why, held=False):
+    """The line a ring or a page carries about the probe, or "" when no probe is configured.
+
+    A RING THAT DROPS THE REASON SENDS THE RUN TO THE WRONG WORK. A probe said "a Crawler is BLOCKED"
+    and the wake said only GO. That Crawler needs a message, and GO says to run the next thing.
+    """
+    if not str(_WD.get("waiting_probe") or "").strip():
+        return ""
+    text = why or "not waiting, and it gave no reason"
+    return ("the wait this watchdog was holding has ended — " + text) if held else text
+
+
 def main():
     try:
         payload = json.load(sys.stdin)
@@ -1028,6 +1712,25 @@ def main():
     # reach the run. (The classic case Slack paging exists for is precisely: mandate finished, agent
     # has a question, human away.) poll_slack_replies quiet()s when the arm is unpageable, so an
     # unmandated session without a Slack-armed question still falls straight through to the guard below.
+    # A QUESTION ASKED AT THE DESK IS STILL A QUESTION (harbor-owner, 10-08). An arm with no Slack
+    # page used to be NULLED at the turn-end that carried it, so the next watchdog read "nobody is
+    # waiting on you" while the human was holding an unanswered question, and rang every turn-end
+    # until somebody answered. Six wakes in ninety minutes, each a turn that only re-checked. The
+    # Stop gate now keeps it, spent, with the transcript offset it was asked at; the human's next
+    # typed message is the answer, and that is the only thing that ends the wait here.
+    armed = state.get("t3_armed") or {}
+    if armed.get("spent") and not armed.get("slack_ts"):
+        spoke = human_spoke_since(tpath, armed.get("asked_size"))
+        if spoke is False:
+            quiet("T3 asked at the desk — the human holds the ball until they next type")
+        st = load_state()
+        if (st.get("t3_armed") or {}).get("asked_at") == armed.get("asked_at"):
+            st["t3_armed"] = None
+            save_state(st)
+        logline({"kind": "watchdog_desk_answer", "question": armed.get("question"),
+                 "why": "the human typed since it was asked" if spoke
+                 else "could not tell whether the human answered; treated as answered"})
+        state = load_state()
     if state.get("t3_armed"):
         poll_slack_replies(state)
 
@@ -1035,6 +1738,7 @@ def main():
     # a session that is not under a mandate.
     if not m.get("active"):
         quiet("no mandate bound")
+    listen_watermark()    # starts the watermark the first time listening is on; a no-op otherwise
 
     # A human-called break (`game_loop mandate --park`) means the run is stopped deliberately, by the
     # one authority this engine defers to. Idleness is EXPECTED, and ringing would drag the session
@@ -1083,13 +1787,23 @@ def main():
             state["watchdog_rings"] = rings = 0
 
     if rings >= RING_CAP:
-        # Before spending the human: is this run waiting on work it dispatched? (#32)
+        # Before spending the human: is this run waiting on work it dispatched? (#32) Its own
+        # background subagents first, since the harness will wake it when they finish.
+        if harness_tracked_work(payload):
+            if not claim_pidfile():
+                quiet("cannot write pidfile")
+            hold_for_harness_work(payload, tpath, transcript_size(tpath))
         _w, _why = waiting_verdict(tpath)
         if _w:
             logline({"kind": "watchdog_wait_held", "rings": rings, "detail": _why,
                      "note": "cap reached but a declared wait still verifies — not paging"})
-            quiet(f"waiting on dispatched work ({_why or 'probe says still live'}) — "
-                  "cap not spent on a healthy run")
+            # THE SAME ONE-LOOK GAP, AT THE MOST EXPENSIVE PLACE TO HAVE IT. A run already at the cap
+            # that went into a wait was never paged when the wait ended. Nothing above has claimed
+            # the pidfile on this path, and a hold ends on being superseded, so claim it first.
+            if not claim_pidfile():
+                quiet("cannot write pidfile")
+            _why = hold_while_waiting(tpath, _why, transcript_size(tpath))
+            _w = False
         logline({"kind": "watchdog_exhausted", "rings": rings,
                  "note": "stood down after RING_CAP consecutive unproductive rings"})
         # This is precisely the "the run is stuck and needs a body at the desk" moment — page it.
@@ -1105,7 +1819,9 @@ def main():
                             f"🧯 the watchdog stood down after {rings} unproductive rings — the run "
                             f"is stuck and needs you at the machine.\n"
                             f"mandate: {m0.get('text')}\nphase: {ph0.get('milestone')} · "
-                            f"{ph0.get('doing')}")
+                            f"{ph0.get('doing')}"
+                            + (f"\nwaiting probe: {probe_note(_why)}" if probe_note(_why) else ""))
+        listen_for_human(tpath)    # returns at once unless the project opted in
         quiet("ring cap reached")
 
     # newest watchdog wins: supersede any previously armed one.
@@ -1168,10 +1884,21 @@ def main():
     # declaration, config-authored and never settable by the agent, and it is conservative toward
     # NOT waiting -- every failure mode returns "not waiting" and the ring happens. So the only way
     # to reach this quiet is for the project's own check to positively assert there is nothing to do.
+    #
+    # AND IT STOPS THE RING ONLY FOR AS LONG AS IT VERIFIES: see hold_while_waiting.
+    #
+    # The session's OWN dispatched work comes first: background subagents the harness will finish
+    # into a wake-up (hold_for_harness_work). When they go quiet the project's probe is still asked.
+    _harness_note = hold_for_harness_work(payload, tpath, before)
+    if _harness_note:
+        state = load_state()
+        state["_tpath"] = tpath
     _w, _why = waiting_verdict(tpath)
+    _held = _w
     if _w:
-        quiet(f"a declared wait verifies ({_why or 'probe says still waiting'}) — not ringing a run "
-              "that has correctly run out of work")
+        _why = hold_while_waiting(tpath, _why, before)
+        state = load_state()
+        state["_tpath"] = tpath
 
     after = transcript_size(tpath)
     if before is not None and after is not None and after > before:
@@ -1189,7 +1916,37 @@ def main():
                  "note": "could not size the transcript; not ringing on an unmeasured guess"})
         quiet("cannot measure transcript growth")
 
-    ring(state, state.get("watchdog_rings", 0))
+    # A DECLARED WAKE PATH THAT IS ALIVE IS A WAIT (2026-11-14). The mandate named what will wake
+    # this session (--wake-check); while all of it is alive and nothing is owed, a ring would only
+    # spend a turn. Held, not quit: re-checked every idle_sec, and the moment a waker dies or a reply
+    # comes due, this rings.
+    _wake_note = ""
+    _checks = (state.get("mandate") or {}).get("wake_checks") or []
+    if _checks:
+        _ww, _wwhy = wake_checks_wait(_checks)
+        if _ww:
+            logline({"kind": "watchdog_wake_wait", "why": _wwhy})
+            _why = hold_while_waiting(tpath, _wwhy, before,
+                                      verdict=lambda due: wake_checks_wait(_checks),
+                                      ended="a declared wake path stopped verifying")
+            _held = True
+            _wake_note = "the wait it was holding ended — " + str(_why or "a wake path stopped verifying")
+            state = load_state()
+            state["_tpath"] = tpath
+        else:
+            # SAID, so the ring that follows carries its cause: the session declared a wake path and
+            # it is not working, which is the one thing a woken session should fix first.
+            logline({"kind": "watchdog_wake_dead", "why": _wwhy})
+            _wake_note = _wwhy
+    # THE HUMAN'S MESSAGE BEFORE A NUDGE. Read the channel at every idle check, so a message that
+    # arrives while rings are counting is delivered here rather than missed until a stand-down.
+    _seen = listen_watermark()
+    if _seen is not None:
+        _msgs = notify.channel_messages(_seen)
+        if _msgs:
+            deliver_listened(_msgs, "idle check")
+    ring(state, state.get("watchdog_rings", 0), probe_note(_why, held=_held), _harness_note,
+         _wake_note)
 
 
 if __name__ == "__main__":

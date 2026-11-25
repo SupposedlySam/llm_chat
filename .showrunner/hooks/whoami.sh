@@ -74,6 +74,42 @@ with \`bin/showrunner self --pin HEAD --dest .showrunner_self\`, and \`showrunne
 how far behind it is."
 elif [ -z "$out" ]; then
   out="showrunner: whoami exited 0 and printed NOTHING, which is the one outcome it is not allowed to have. Check: showrunner doctor"
+elif ! "$SR" guide --index --role worker >/dev/null 2>&1; then
+  # THE TOOLS INDEX IS PRINTED BY whoami ITSELF, so a hook older than the index still gets it
+  # from a new binary. The other way round is this branch: a binary that predates `guide --index`
+  # printed its announcement without one, and a missing index reads the same as having nothing
+  # to use. The probe asks the flag, not the text.
+  out="$out
+
+showrunner: NO TOOLS INDEX — $SR predates \`guide --index\`, so this session was not handed the one-line-per-verb list it reads after every compaction. Re-pin it: \`bin/showrunner self --pin HEAD --dest .showrunner_self\`."
+fi
+
+# A WAKE THAT NEVER BECAME A TURN. Both wakers exit after ringing, and only a turn end starts the
+# next, so a ring the host dropped left the repo unwatched until a human noticed. This reports
+# such a ring once and looks at GitHub once (a short timeout of its own), after the announcement
+# so a slow look cannot cost it. Silent when there is nothing to say; a binary too old to know
+# the flag is named, not hidden.
+# The transcript path rides along in the environment: from it `waker --session-start` tells a
+# ring rung under a host process that had already been replaced. A binary too old to read it
+# ignores it.
+tx=""
+if [ -n "$payload" ]; then
+  tx="$(printf '%s' "$payload" | python3 -c '
+import json, sys
+try:
+    print((json.load(sys.stdin).get("transcript_path") or "").strip())
+except Exception:
+    pass
+' 2>/dev/null)" || tx=""
+fi
+if lost="$(SHOWRUNNER_TRANSCRIPT="$tx" "$SR" waker --session-start 2>&1)"; then
+  [ -n "$lost" ] && out="$out
+
+$lost"
+else
+  out="$out
+
+showrunner: the lost-wake check did not run (\`waker --session-start\` exited non-zero: ${lost%%$'\n'*}), so a wake that rang while no turn followed is not reported here."
 fi
 
 python3 - "$out" <<'PY'
