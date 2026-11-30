@@ -3165,9 +3165,6 @@ class Store:
     def channel(self, name):
         return self.channels.get(name)
 
-    def membership(self, name, identity):
-        return self.members.get(name, {}).get(identity)
-
     def in_channel(self, name):
         return self.messages.get(name, [])
 
@@ -3185,10 +3182,13 @@ def owed_in(server, name, entry, identity, store=None):
     """
     if store is not None:
         chan = store.channel(name)
-        member = store.membership(name, identity) if chan else None
+        roster = store.members.get(name, {}) if chan else {}
     else:
         chan = get_channel(server, name)
-        member = get_membership(server, name, identity) if chan else None
+        roster = ({m["identity"]: m for m in
+                   rows(server, "memberships", eq("channel", name))}
+                  if chan else {})
+    member = roster.get(identity)
     if chan is None or chan.get("closed"):
         return None
     if member is None:
@@ -3220,12 +3220,36 @@ def owed_in(server, name, entry, identity, store=None):
     # `done: ...` addressed to you, used to count as owed — and the Stop guard
     # then demanded a reply that `say` holds as loop-shaped, so the only
     # honest move (say nothing) left a debt standing.
+    #
+    # Two more, from wcs's banner (2026-11-30), where three of four "owed"
+    # rooms were false:
+    #
+    # A SENDER WHO HAS LEFT IS WAITING FOR NOTHING. `leave` is their "I have
+    # nothing left to add", and a reply would wake nobody.
+    #
+    # A ROOM MESSAGE ANOTHER MEMBER ANSWERED IS ANSWERED. With no audience it
+    # wakes every member, so one bug report to the owner of an eighteen-member
+    # room left seventeen of them owing it after the owner replied. Only an
+    # explicit reply to the sender counts: later room chatter is not an
+    # answer, and a message that NAMED you is yours whoever else replies.
+    def answered_by_room(m):
+        if m.get("audience") is not None:
+            return False
+        return any(r["seq"] > m["seq"]
+                   and r["from_identity"] not in (identity, m["from_identity"])
+                   and r.get("audience") not in (None, AUDIENCE_ALL,
+                                                 AUDIENCE_NONE)
+                   and m["from_identity"] in r["audience"].split(",")
+                   for r in messages)
+
     asks = [m for m in messages
             if m["from_identity"] != identity
             and m["seq"] > last_spoke
             and (m.get("created_at") or 0) >= joined_at
             and wakes(m, identity, chan)
-            and not closing_message(m)]
+            and not closing_message(m)
+            and not (roster.get(m["from_identity"]) or {}).get("done")
+            and not answered_by_room(m)]
     if not asks:
         return None
     first = min(asks, key=lambda m: m["seq"])
@@ -3635,9 +3659,11 @@ def ack_only(text):
 
 def closing_message(message):
     """Did this message close its topic: an FYI, an acknowledgement, a done?"""
-    text = (message.get("text") or "").strip()
+    text = (message.get("text") or "").strip().lower()
+    # `fyi:` is the sender saying "read this, no answer needed" to someone it
+    # still means to wake, which --to-none cannot say (#srcode_requests 25).
     return (message.get("audience") == AUDIENCE_NONE or ack_only(text)
-            or text.lower().startswith("done:"))
+            or text.startswith(("done:", "fyi:")))
 
 
 def loop_reasons(text, identity, woken, recent):

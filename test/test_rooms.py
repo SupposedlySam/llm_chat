@@ -924,6 +924,77 @@ class OwedTest(RoomTest):
         self.fake.tables["messages"][-1]["text"] = "thanks!"
         self.assertEqual(self.owed()[0], 0)
 
+    # wcs, relayed by showrunner-code-owner in #llm_chat_owner, 2026-11-30:
+    # SRCode's "You owe a reply" banner showed four rooms and only one was
+    # real. The three below are the false ones, each from the live rows.
+
+    def member(self, identity, done=0):
+        self.fake.tables["memberships"].append(
+            {"id": "m-" + identity, "channel": "room", "identity": identity,
+             "done": done, "seen_seq": 0})
+
+    def test_a_SENDER_WHO_HAS_LEFT_is_owed_nothing(self):
+        """#wcs_owner 18: "Thanks, got it. Triaging..." to the room, and the
+        sender ran `leave` straight after. `leave` says "I have nothing left
+        to add"; a reply to it goes to nobody waiting for one."""
+        self.arrange(mine=[1], theirs=[2], audience=None)
+        self.member("asker", done=1)
+        self.assertEqual(self.owed()[0], 0)
+
+    def test_a_sender_still_in_the_room_is_still_owed(self):
+        """Paired: being a member is not leaving."""
+        self.arrange(mine=[1], theirs=[2], audience=None)
+        self.member("asker", done=0)
+        self.assertEqual(self.owed()[0], 1)
+
+    def answer(self, seq, sender, audience):
+        self.fake.tables["messages"].append(
+            {"id": "a%d" % seq, "channel": "room", "seq": seq,
+             "from_identity": sender, "body": "", "text": "the answer",
+             "audience": audience, "created_at": seq})
+
+    def test_a_ROOM_QUESTION_ANOTHER_MEMBER_ANSWERED_is_not_mine(self):
+        """#llm_chat_owner 444: a bug report to the room's owner, sent with
+        no audience, so it woke all eighteen members. The owner answered it
+        at 446 --to the sender; every other member still "owed" it."""
+        self.arrange(mine=[1], theirs=[2], audience=None)
+        self.member("asker")
+        self.member("owner")
+        self.answer(3, "owner", "asker")
+        self.assertEqual(self.owed()[0], 0)
+
+    def test_a_question_ADDRESSED_TO_ME_is_mine_whoever_else_answers(self):
+        """Paired: someone else replying does not answer for me when the
+        question named me."""
+        self.arrange(mine=[1], theirs=[2], audience="me")
+        self.member("asker")
+        self.member("owner")
+        self.answer(3, "owner", "asker")
+        self.assertEqual(self.owed()[0], 1)
+
+    def test_room_traffic_that_is_NOT_a_reply_does_not_discharge_it(self):
+        """Paired: a later message to the room is not an answer to the
+        sender, so only a reply addressed to them counts."""
+        self.arrange(mine=[1], theirs=[2], audience=None)
+        self.member("asker")
+        self.member("owner")
+        self.answer(3, "owner", None)
+        self.assertEqual(self.owed()[0], 1)
+
+    def test_an_FYI_addressed_to_me_is_not_a_debt(self):
+        """#srcode_requests 25: release notes --to two agents, asking
+        nothing. --to-none would not have woken them, and they needed to
+        see it. `FYI:` is the sender's way to say "read this, no answer
+        needed", as `done:` already is."""
+        self.arrange(mine=[1], theirs=[2])
+        self.fake.tables["messages"][-1]["text"] = "FYI: now running b4e7753"
+        self.assertEqual(self.owed()[0], 0)
+
+    def test_FYI_in_the_MIDDLE_is_still_a_question(self):
+        self.arrange(mine=[1], theirs=[2])
+        self.fake.tables["messages"][-1]["text"] = "see the FYI: can you?"
+        self.assertEqual(self.owed()[0], 1)
+
     def joined_at(self, when):
         self.fake.tables["memberships"][0]["created_at"] = when
 

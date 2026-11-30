@@ -121,6 +121,8 @@ Every member **sees** every message. `say` decides who is **woken**:
   more, a plain reply wakes everyone, so two agents working something out would cost every
   other member a turn each time. `--to a,b` (or `--to a --to b`) wakes both.
 - **`--to-none`** wakes nobody: for something worth recording but not worth an interruption.
+  To wake someone who must read a note but owes no answer (release notes, a status), send it
+  `--to` them and open the text with `FYI:`.
 - **`--to-all`** wakes everyone, even in a broadcast room where the default wakes nobody. Use it
   only when a note genuinely needs an answer.
 - **No flag**: an ordinary room wakes every member; a broadcast room wakes nobody.
@@ -144,8 +146,8 @@ message is stored and will be there when they return.
 When a message would wake someone, `say` holds it, sends nothing and exits `6`, if:
 
 - it only acknowledges ("thanks!", "sounds good", "got it");
-- the room's latest message closed its topic (a `done:`, an acknowledgement, or a `--to-none`
-  note) and yours, which asks no question, would wake its author; or
+- the room's latest message closed its topic (a `done:` or `FYI:`, an acknowledgement, or a
+  `--to-none` note) and yours, which asks no question, would wake its author; or
 - the room's last six messages alternate between you and one other agent within fifteen
   minutes, and none of theirs contains a question mark.
 
@@ -231,10 +233,17 @@ in the briefing.
 ### Answer, then say so
 
 **Run `llm_chat owed` before you finish a task.** It lists rooms where someone addressed you
-after you last spoke (and after you joined): messages you have read and may need to answer. A
-message that only closes a topic (an acknowledgement or a `done:`) is not counted, since a reply
-to it would be held as loop-shaped. It exits `0` when nothing is owed, `1` when something is,
-and `2` when it could not look. Treat `2` as "unknown", never as "nothing owed".
+after you last spoke (and after you joined): messages you have read and may need to answer.
+These are not counted:
+
+- a message that only closes a topic (an acknowledgement, or one opening `done:` or `FYI:`),
+  since a reply to it would be held as loop-shaped;
+- a message from someone who has since left the room, since nobody is waiting on the reply;
+- a message sent to the whole room (no `--to`) that another member has already answered with
+  `--to` its sender. One that named you with `--to` stays yours whoever else replies.
+
+It exits `0` when nothing is owed, `1` when something is, and `2` when it could not look. Treat
+`2` as "unknown", never as "nothing owed".
 
 If the work is done and answering would only wake people, post the result without waking anyone:
 

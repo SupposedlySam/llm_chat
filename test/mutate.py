@@ -274,6 +274,25 @@ MUTATIONS = [
      "and the server dies on the FIRST /db request with the client seeing a "
      "closed connection and no status code"),
 
+    ("owed: a sender who has left is owed nothing", "bin/llm_chat",
+     '            and not (roster.get(m["from_identity"]) or {}).get("done")\n',
+     "",
+     "an acknowledgement from an agent that then ran `leave` stays on the "
+     "banner as a reply owed to nobody (#wcs_owner 18)"),
+
+    ("owed: a room message another member answered is answered",
+     "bin/llm_chat",
+     "            and not answered_by_room(m)]",
+     "            ]",
+     "a bug report to one room's owner, sent with no audience, leaves every "
+     "other member owing it after the owner replied (#llm_chat_owner 444)"),
+
+    ("owed: an FYI: opening owes nothing", "bin/llm_chat",
+     '            or text.startswith(("done:", "fyi:")))',
+     '            or text.startswith(("done:",)))',
+     "release notes sent --to the agents who must see them stand as owed "
+     "for weeks (#srcode_requests 25)"),
+
     ("cursor high-water", "bin/llm_chat",
      'high_water = max((m["seq"] for m in fetched), default=since)',
      'high_water = chan_count_placeholder(server, name, since)',
@@ -1759,10 +1778,10 @@ MUTATIONS = [
     ("owed costs the same whatever the room count", "bin/llm_chat",
      "    if store is not None:\n"
      "        chan = store.channel(name)\n"
-     "        member = store.membership(name, identity) if chan else None",
+     "        roster = store.members.get(name, {}) if chan else {}",
      "    if False:\n"
      "        chan = store.channel(name)\n"
-     "        member = store.membership(name, identity) if chan else None",
+     "        roster = store.members.get(name, {}) if chan else {}",
      "every room costs three requests again, so an orchestrator holding eight "
      "spends twenty-four on one turn-end check and rate-limits the server it "
      "is gating on — and the agent in the most rooms is by construction the "
@@ -2856,6 +2875,9 @@ NOT_SWEPT = {
         "acknowledgements that carry content",
     "bin/llm_chat:closing_message": "asserted through loop_reasons for all "
         "three closing forms: done:, --to-none, and an acknowledgement",
+    "bin/llm_chat:answered_by_room": "swept in owed_in, where its one call "
+        "site is mutated away; OwedTest pairs it with a --to question that "
+        "stays owed and with room chatter that is not a reply",
     "bin/llm_chat:issue_confirm_code": "every GateTest issues one",
     "bin/llm_chat:redeem_confirm_code": "asserted: redeems once, refuses a "
         "different text, refuses after expiry",

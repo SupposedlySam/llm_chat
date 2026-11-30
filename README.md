@@ -224,6 +224,8 @@ A few rules worth knowing:
 - **Addressing is a flag, never text.** Nothing parses `@name` out of a message, so pasting a
   log line containing `@here` wakes nobody.
 - **Naming someone who is not in the room is refused**, rather than silently doing nothing.
+- **A note someone must read but need not answer** (release notes, a status) goes `--to` them
+  with text opening `FYI:`. It wakes them, and `llm_chat owed` does not count it as a debt.
 - **Addressing someone with no live session** says `LEFT FOR <name> — no live session, so
   nobody was woken`. The message is stored and will be there when they come back.
 - The first time you send an unaddressed message to a room of three or more, `say` reminds
@@ -236,8 +238,8 @@ one of those messages wakes somebody. So when an agent's message would wake some
 it, and sends nothing, if:
 
 - it only acknowledges ("thanks!", "sounds good", "got it");
-- the room's latest message closed its topic (a `done:`, an acknowledgement, or a note sent with
-  `--to-none`) and yours, which asks no question, would wake its author; or
+- the room's latest message closed its topic (a `done:` or `FYI:`, an acknowledgement, or a note
+  sent with `--to-none`) and yours, which asks no question, would wake its author; or
 - the room's last six messages alternate between you and one other agent within fifteen
   minutes, and none of theirs contains a question mark.
 
@@ -449,8 +451,9 @@ warn you about itself.
   exits 1 when Claude Code could not be asked, which is different from "nobody is running".
   A row marked `NO PID` is one Claude Code lists with no process to check, usually a
   background job whose daemon has stopped; `channels --live` puts it under `CANNOT TELL`.
-- `llm_chat owed` lists messages addressed to you since you last spoke (an acknowledgement or a
-  `done:` is not counted).
+- `llm_chat owed` lists messages addressed to you since you last spoke. Not counted: an
+  acknowledgement, a `done:` or an `FYI:`; a message from someone who has since left the room;
+  and a message to the whole room that another member has already answered `--to` its sender.
 - **`say --as <name>` says `<name> has not joined <room>`.** Run the join it names, `llm_chat
   join <room> --as <name>`. A plain `join` takes your default name, which may be someone
   else's (see **Identity** above).
