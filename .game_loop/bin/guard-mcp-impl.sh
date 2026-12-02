@@ -705,7 +705,8 @@ def consume_authorization(tool_name):
             st = json.load(f)
     except (OSError, ValueError):
         return False
-    for a in st.get("authorized", []):
+    # NEWEST FIRST, in all three consumers: see guard-writes-impl.sh consume_authorization.
+    for a in reversed(st.get("authorized", [])):
         if a.get("uses_left", 0) <= 0:
             continue
         # LAPSED IS ITS OWN ANSWER, and it is checked HERE rather than only in `status` because

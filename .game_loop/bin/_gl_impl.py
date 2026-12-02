@@ -55,6 +55,7 @@ try:
     import flair  # decoration only; game_loop works identically without it
 except Exception:  # noqa: BLE001 — a missing/broken flair file must never break a real command
     flair = None
+import remind  # the reminder judgement: pure, small, and needed by a hook on every tool call
 
 
 class _LazyModule:
@@ -1380,7 +1381,7 @@ def authorizations_report(s):
          % (len(live), spent, (", %d revoked" % len(revoked)) if revoked else "",
             (", %d lapsed" % len(expired)) if expired else "")]
     for a in live[:6]:
-        # THE AGE, BESIDE THE BALANCE. wcs read past "5 live, 6 spent" on every run of a long
+        # THE AGE, BESIDE THE BALANCE. A consumer read past "5 live, 6 spent" on every run of a long
         # session and then reported that status did not surface grants at all — so the count alone
         # is demonstrably not enough to make a stale grant look stale. An age is the one number
         # that says which of these was a decision made for the work in front of you.
@@ -2448,7 +2449,7 @@ def _limitgate_verdict(s, payload, now_epoch):
 #
 # WHY IT LIVES HERE RATHER THAN IN showrunner, whose version works today: the mandate and the
 # doorbell are this tool's, so their gate re-derives a conclusion this one is better placed to
-# state; and it reaches only repos that install showrunner, while balooga, llm_chat, wcs and every
+# state; and it reaches only repos that install showrunner, while balooga, llm_chat, consumer projects and every
 # other consumer has the identical gap. Nine installs, one covered. They offered to delete theirs
 # and were asked to keep it until this one has fired somewhere real, because a notice that has never
 # fired and a notice that CANNOT fire look identical from the inside.
@@ -2522,7 +2523,7 @@ _LEADING_ENV = re.compile(r"^(?:[A-Za-z_][A-Za-z_0-9]*=\S*\s+)+")
 def _blank_quoted(cmd):
     """Quoted CONTENTS replaced by spaces, quotes and length kept.
 
-    REPORTED TWICE IN ONE DAY, in two repos, in two alphabets. wcs hit it writing a knowledge-base
+    REPORTED TWICE IN ONE DAY, in two repos, in two alphabets. A consumer hit it writing a knowledge-base
     entry whose BODY quoted `git worktree add` as the example of the thing not to do, and the advice
     fired on their prose about the advice; their own matcher had the identical bug with `Kansas`
     matching "Kansas City" and pinning a Missouri buyer to Kansas. showrunner fixed the same class
@@ -2875,7 +2876,7 @@ If the exit code genuinely does not matter here, run the identical command again
 def piped_verdict_reason(command):
     """The refusal text when a verdict command's exit status is lost into tail/head/grep, else None.
     Pure. Reported by three projects in the 2026-11-18 harvest (llm_chat's piped-verdict trigger,
-    lamp entries 8-9, wcs entry 1)."""
+    lamp entries 8-9, a consumer's entry 1)."""
     code = shell_code_only(command)
     if _KEEPS_STATUS_PAT.search(code):
         return None
@@ -2979,6 +2980,268 @@ def guard_retry(state_dir, log_f, check, command, t_now, sid=""):
     except OSError:
         pass
     return "override" if repeat else "block"
+
+
+# ── outward `gh` writes: what a command does in the world, and which repo it does it to ──────────
+#
+# ONE READER FOR THE WRITE GUARD'S `gh` DOOR (section 1b of guard-writes-impl.sh), where it used to be
+# an inline heredoc. It moved here for two reasons, both measured on 2026-12-01:
+#
+#   1. THE DOOR JUDGED ONLY THE FIRST VERB. The inline reader stopped at the first outward `gh` piece,
+#      so with a grant for `gh issue comment` in hand, `gh issue comment 1 -b x && gh repo delete o/r
+#      --yes` passed whole: the comment's grant was spent and the delete was never looked at. A grant
+#      to run 500 times (showrunner's, the same day) made that an open door for the whole session.
+#      Every outward piece is now returned, and the guard requires every one to be covered.
+#
+#   2. A STANDING ALLOWANCE NEEDS THE REPO. showrunner asked for a config key so an owner's routine
+#      writes to its OWN repo stop costing a human authorization every session (56 spends and 6
+#      re-grants in one session, all to SupposedlySam/showrunner). Jonah's words: "you should set up a
+#      standing authorization for the commands you use to do your jobb". The grant he gave covers his
+#      repo, so the allowance must be scoped to a repo, and that needs the target read from the
+#      command, which a shell heredoc was the wrong place to grow.
+#
+# `mcp_standing_writes` was the obvious alternative and was REJECTED for this: it is scoped to a
+# tool, never a repo, so moving these writes to the MCP door would have widened Jonah's grant from
+# one repository to every repository the account can reach.
+
+# noun -> verbs that are OUTWARD and irreversible: other people see them, under the account owner's
+# name. Reads (list, view, status, diff, checks) are deliberately absent.
+GH_OUTWARD = {
+    "issue":   frozenset({"comment", "create", "close", "reopen", "edit", "delete", "transfer",
+                          "pin", "lock"}),
+    "pr":      frozenset({"comment", "create", "close", "reopen", "edit", "merge", "review",
+                          "ready"}),
+    "release": frozenset({"create", "delete", "edit", "upload"}),
+    "repo":    frozenset({"create", "delete", "edit", "archive", "rename"}),
+    "gist":    frozenset({"create", "delete", "edit"}),
+}
+# What config can NEVER pre-approve, as `mcp_standing_writes` never takes an irreversible verb:
+# deleting or transferring what other people rely on, every repo- and release-level act, and a gist
+# (which belongs to no repo, so a repo scope cannot cover it). `gh api -X DELETE` is the same delete.
+GH_STANDING_NEVER_NOUNS = frozenset({"repo", "release", "gist"})
+GH_STANDING_NEVER_VERBS = frozenset({"delete", "transfer"})
+_GH_API_MUTATING = re.compile(r"(?:^|\s)(?:-X|--method)(?:\s+|=)(POST|PUT|PATCH|DELETE)\b", re.I)
+# `gh api` flags that take a value, so the value is not mistaken for the endpoint.
+_GH_API_VALUE_FLAGS = frozenset({"-X", "--method", "-F", "--field", "-f", "--raw-field", "-H",
+                                 "--header", "--input", "-q", "--jq", "-t", "--template",
+                                 "--hostname", "--cache", "-p", "--preview"})
+_GH_REPO_NAME = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
+_GH_ENV_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
+
+
+def _gh_repo_slug(text):
+    """"owner/name", lowercased, from anything gh or git accepts as a repo, or None. Only github.com
+    counts: a repo key in config names a GitHub repository, and an Enterprise host's "o/n" is a
+    different repository that happens to share the spelling."""
+    t = (text or "").strip()
+    m = re.match(r"^(?:https?://|ssh://)?(?:[^@/]+@)?github\.com[/:](.+)$", t)
+    if m:
+        t = m.group(1)
+    elif re.match(r"^[a-z]+://|^[^/]+@", t) or t.count("/") > 1:
+        return None       # another host, or a path deeper than owner/name
+    t = re.sub(r"\.git$", "", t.rstrip("/"))
+    return t.lower() if _GH_REPO_NAME.match(t) else None
+
+
+def _gh_cwd_repo(cwd):
+    """(slug, why) for the repo a bare `gh` in `cwd` acts on, by the same order gh uses: the remote
+    `gh repo set-default` marked (git config remote.<r>.gh-resolved), else the one GitHub remote.
+    Two GitHub remotes and no default is None: gh would ask, and a guess here is a guess about
+    whose repository is written to."""
+    try:
+        r = subprocess.run(["git", "-C", cwd, "config", "--get-regexp", r"^remote\..*\.(url|gh-resolved)$"],
+                           capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None, "git could not be run in " + cwd
+    urls, resolved = {}, []
+    for ln in r.stdout.splitlines():
+        key, _, val = ln.partition(" ")
+        name = key[len("remote."):].rsplit(".", 1)[0]
+        if key.endswith(".url"):
+            urls[name] = val
+        elif val.strip():       # gh writes "base"; older gh wrote the owner/name itself
+            resolved.append(name)
+    if resolved:
+        slug = _gh_repo_slug(urls.get(resolved[0], ""))
+        return (slug, "gh's set-default remote '%s'" % resolved[0]) if slug else \
+               (None, "gh's set-default remote '%s' is not a github.com repo" % resolved[0])
+    slugs = sorted({s for s in (_gh_repo_slug(u) for u in urls.values()) if s})
+    if len(slugs) == 1:
+        return slugs[0], "the only GitHub remote of " + cwd
+    if not slugs:
+        return None, "no GitHub remote in " + cwd
+    return None, "%d GitHub remotes in %s and no gh set-default" % (len(slugs), cwd)
+
+
+def _gh_api_endpoint(argv):
+    """The endpoint of a `gh api` argv: its first operand, the values of value-taking flags skipped."""
+    i = 2
+    while i < len(argv):
+        a = argv[i]
+        if a in _GH_API_VALUE_FLAGS:
+            i += 2
+        elif a.startswith("-"):
+            i += 1
+        else:
+            return a
+    return None
+
+
+def _gh_target(argv, noun, assigns, env, cwd, moved):
+    """(repo, why) for one outward gh piece, in gh's own order of precedence. `repo` is None
+    whenever the target cannot be read with certainty, and `why` then says what stood in the way."""
+    # ANOTHER HOST IS ANOTHER REPOSITORY. Config's "owner/name" means github.com, and an Enterprise
+    # host's repo of the same spelling belongs to somebody else entirely.
+    host = assigns.get("GH_HOST", env.get("GH_HOST"))
+    for i, a in enumerate(argv):
+        if a == "--hostname" and i + 1 < len(argv):
+            host = argv[i + 1]
+        elif a.startswith("--hostname="):
+            host = a.split("=", 1)[1]
+    if host and host.strip().lower() != "github.com":
+        return None, "the host %s is not github.com" % host
+    if noun == "api":
+        endpoint = _gh_api_endpoint(argv)
+        m = re.match(r"^/?repos/([^/]+)/([^/?]+)(?:[/?]|$)", endpoint or "")
+        if not m:
+            return None, "the endpoint %s is not under repos/<owner>/<name>/" % (endpoint or "(none)")
+        if "{" not in m.group(0):
+            repo = _gh_repo_slug("%s/%s" % m.groups())
+            return (repo, "the endpoint " + endpoint) if repo else \
+                   (None, "the endpoint %s names no github.com repo" % endpoint)
+        # {owner}/{repo}: gh fills the placeholders from GH_REPO, else from the cwd's repo, as below.
+    else:
+        for i, a in enumerate(argv[2:], 2):
+            if a in ("-R", "--repo"):
+                val = argv[i + 1] if i + 1 < len(argv) else ""
+            elif a.startswith("--repo="):
+                val = a.split("=", 1)[1]
+            elif a.startswith("-R") and not a.startswith("--"):
+                val = a[2:]
+            else:
+                continue
+            repo = _gh_repo_slug(val)
+            return (repo, "--repo " + val) if repo else \
+                   (None, "--repo %r is not a github.com owner/name" % val)
+    gh_repo = assigns.get("GH_REPO", env.get("GH_REPO"))
+    if gh_repo:
+        repo = _gh_repo_slug(gh_repo)
+        return (repo, "GH_REPO=" + gh_repo) if repo else \
+               (None, "GH_REPO=%s is not a github.com owner/name" % gh_repo)
+    if moved:
+        return None, "a cd earlier in the command leaves the directory gh runs in unknown"
+    return _gh_cwd_repo(cwd)
+
+
+def gh_outward_writes(command, cwd, env=None):
+    """Every outward `gh` write at command position in `command`, in order. Pure apart from asking
+    git which remote `cwd` has, and only when the command names no repo itself.
+
+    Each is {"act", "noun", "verb", "method", "repo", "repo_why"}. `act` is the name a hatch grant
+    carries ("gh issue comment", "gh api (mutating method)"); `repo` is "owner/name" or None, and
+    `repo_why` says how it was read, or why it could not be. Read in gh's own order: --repo/-R, then
+    GH_REPO (on the command, then in the environment), then the repo the cwd resolves to. A `cd`
+    anywhere before the piece leaves the cwd unknown, so that last step is not taken."""
+    env = os.environ if env is None else env
+    out = []
+    moved = False
+    for piece in re.split(r"(?:\|\||&&|[;|&\n])", command or ""):
+        try:
+            argv = shlex.split(piece)
+        except ValueError:
+            argv = piece.split()
+        assigns = {}
+        while argv and _GH_ENV_ASSIGN.match(argv[0]):
+            k, v = _GH_ENV_ASSIGN.match(argv[0]).groups()
+            assigns[k] = v
+            argv = argv[1:]
+        if argv and os.path.basename(argv[0]) in ("cd", "pushd", "popd"):
+            moved = True
+            continue
+        if len(argv) < 2 or os.path.basename(argv[0]) != "gh":
+            continue
+        noun = argv[1]
+        verb = argv[2] if len(argv) > 2 else ""
+        method = None
+        if noun == "api":
+            mm = _GH_API_MUTATING.search(piece)
+            if not mm:
+                continue
+            method = mm.group(1).upper()
+            act = "gh api (mutating method)"
+        elif verb in GH_OUTWARD.get(noun, ()):
+            act = "gh %s %s" % (noun, verb)
+        else:
+            continue
+        repo, why = _gh_target(argv, noun, assigns, env, cwd, moved)
+        out.append({"act": act, "noun": noun, "verb": verb, "method": method,
+                    "repo": repo, "repo_why": why})
+    return out
+
+
+def gh_standing_policy(cfg):
+    """(policy, errors) for config's `gh_standing_writes`: {"owner/name": {grant, ...}}, lowercased.
+
+    A grant is "<noun> <verb>" from GH_OUTWARD, or "api" for `gh api` with POST, PUT or PATCH on that
+    repo's endpoints. ANY invalid part rejects the WHOLE key, so errors is non-empty and policy is
+    {}: a policy honoured in part is worse than one refused, because the half that silently did
+    nothing is the half somebody relied on. Refused means the session hatch, as before the key
+    existed, never "allowed". Never grantable: GH_STANDING_NEVER_NOUNS, GH_STANDING_NEVER_VERBS,
+    and DELETE through `gh api`."""
+    raw = cfg.get("gh_standing_writes") if isinstance(cfg, dict) else None
+    if raw is None:
+        return {}, []
+    if not isinstance(raw, dict):
+        return {}, ["gh_standing_writes must be an object of \"owner/name\": [grants]"]
+    policy, errors = {}, []
+    for repo, grants in raw.items():
+        if not isinstance(repo, str) or not _GH_REPO_NAME.match(repo):
+            errors.append("%r is not an exact owner/name (no globs, no hosts)" % (repo,))
+            continue
+        if not isinstance(grants, list) or not grants:
+            errors.append("%s: grants must be a non-empty list" % repo)
+            continue
+        ok = set()
+        for g in grants:
+            words = str(g).split() if isinstance(g, str) else []
+            if words == ["api"]:
+                ok.add("api")
+                continue
+            if len(words) != 2 or words[1] not in GH_OUTWARD.get(words[0], ()):
+                errors.append("%s: %r is not an outward gh verb (\"issue comment\", \"pr create\", "
+                              "\"api\", ...)" % (repo, g))
+            elif words[0] in GH_STANDING_NEVER_NOUNS or words[1] in GH_STANDING_NEVER_VERBS:
+                errors.append("%s: %r is never standing: it needs a human each time" % (repo, g))
+            else:
+                ok.add(" ".join(words))
+        policy[repo.lower()] = ok
+    return ({}, errors) if errors else (policy, [])
+
+
+def gh_standing_grant(write, policy):
+    """The grant in `policy` that covers this one write from gh_outward_writes, or None."""
+    if not write.get("repo"):
+        return None
+    grants = policy.get(write["repo"], ())
+    if write["noun"] == "api":
+        return "api" if "api" in grants and write.get("method") in ("POST", "PUT", "PATCH") else None
+    key = "%s %s" % (write["noun"], write["verb"])
+    if write["noun"] in GH_STANDING_NEVER_NOUNS or write["verb"] in GH_STANDING_NEVER_VERBS:
+        return None
+    return key if key in grants else None
+
+
+def gh_door(command, cwd, cfg, env=None):
+    """The write guard's whole `gh` verdict, as JSON-able data: {"writes": [...], "standing": bool,
+    "policy_errors": [...]}. Each write carries "grant" (the standing grant covering it, or None).
+    `standing` is True only when there is at least one write and EVERY write is covered: one
+    uncovered piece sends the whole command to the hatch, where each piece must find its own grant."""
+    writes = gh_outward_writes(command, cwd, env)
+    policy, errors = gh_standing_policy(cfg)
+    for w in writes:
+        w["grant"] = gh_standing_grant(w, policy)
+    return {"writes": writes, "standing": bool(writes) and all(w["grant"] for w in writes),
+            "policy_errors": errors}
 
 
 # ── interpreter writes: the files inline code writes, read in that code's own grammar ────────────
@@ -3668,9 +3931,16 @@ wake you to do the announced work."""
 # WHAT IT CANNOT SEE: whether an item really needs nobody. "Blocked on a second source" ends the turn
 # whether or not a second search would have found one. It turns a silent leftover into a stated
 # reason, which a human can judge, and does no more than that.
+#
+# ONE VERB LIST FOR BOTH PATTERNS (a consumer project, 2026-11-30). They named only "done" and
+# "finished", so a closing "Not built yet:" over three items was allowed. Built, shipped, implemented
+# and wired say the same thing. The two patterns had already drifted apart: the heading lacked
+# "not yet finished", which the label had. One list stops that recurring with the next verb.
+_LEFTOVER_VERBS = r"(?:done|finished|built|shipped|implemented|wired)"
+_LEFTOVER_NOT = rf"not {_LEFTOVER_VERBS}(?: yet)?|not yet {_LEFTOVER_VERBS}"
 _LEFTOVER_LABEL_PAT = re.compile(
     r"^\s*(?:#{1,6}\s*)?(?:[-*•]\s*)?(\*{0,2})"
-    r"(not (?:done|finished)(?: yet)?|not yet (?:done|finished)|"
+    rf"({_LEFTOVER_NOT}|"
     r"still (?:to do|open|outstanding|undone|left)|left (?:to do|undone|open|over)|"
     r"leftovers?|remaining(?: work| items)?|outstanding(?: work| items)?|"
     r"follow[- ]?ups?|to[- ]?dos?|open items|"
@@ -3680,7 +3950,7 @@ _LEFTOVER_LABEL_PAT = re.compile(
 # A label with no colon counts only as a heading or a whole bold line: a bare "Remaining" on a line
 # of its own is as likely a table caption as a section.
 _LEFTOVER_HEADING_PAT = re.compile(
-    r"^\s*(?:#{1,6}\s*|\*\*)(?:not (?:done|finished)(?: yet)?|not yet done|still to do|"
+    rf"^\s*(?:#{{1,6}}\s*|\*\*)(?:{_LEFTOVER_NOT}|still to do|"
     r"still open|left to do|leftovers?|remaining(?: work| items)?|outstanding(?: work| items)?|"
     r"follow[- ]?ups?|to[- ]?dos?|open items)(?:\*\*)?\s*$", re.I)
 _LIST_ITEM_PAT = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+(.*)$")
@@ -4264,7 +4534,7 @@ def cmd_notify(s, a):
         return
     text = a.text or ("test page from game_loop. If you are reading this, the channel ACCEPTED and "
                       "DELIVERED it — which is the half sending cannot prove on its own.")
-    # --thread (wcs, 2026-11-12): send() always took a thread ts, but the verb never passed one,
+    # --thread (a consumer, 2026-11-12): send() always took a thread ts, but the verb never passed one,
     # so every reply landed top-level and the human could not tell which message it answered.
     res = notify.send("manual", text, thread_ts=(a.thread or None))
     if res is None:
@@ -4690,7 +4960,7 @@ def cmd_claim(s, a):
 
 # ── what a mandate SAID about its own finish line: facts, not a verdict ──────────────────────────
 #
-# THE SEQUENCING IS wcs's AND SO IS THE SHAPE, and it is the second time in one exchange their
+# THE SEQUENCING IS A CONSUMER'S AND SO IS THE SHAPE, and it is the second time in one exchange their
 # measurement killed a design of mine that I was about to build.
 #
 # WHAT I WAS GOING TO BUILD: `mandate --set` nudges when the text carries no finish line, and
@@ -4713,7 +4983,7 @@ def cmd_claim(s, a):
 #   exactly the mandates nobody re-checks.
 #
 # SO: RECORD THE FACTS, NOT THE CONCLUSION. Three things that cannot be wrong because they are not
-# judgements, plus the EVIDENCE for each — which is the half that answers wcs's false positive. A
+# judgements, plus the EVIDENCE for each — which is the half that answers a consumer's false positive. A
 # bare `true` gives a later reader nothing to judge; `until` with the words either side of it lets
 # them see it sits inside item (2) and decide in a second. Storing the conclusion destroys the
 # information that would show the conclusion was wrong.
@@ -4733,7 +5003,7 @@ _ENUM_ITEM_PAT = re.compile(r"(?:^|\s)(?:\(\d+\)|\d+[.)]|[-*•])\s+\S", re.M)
 def _typographic_at(text, i, marker):
     """Was this marker TYPED AS A CONVENTION — upper case and followed by a colon?
 
-    wcs's rule, and it is the one that separates the two populations they measured: "prefer markers
+    a consumer's rule, and it is the one that separates the two populations they measured: "prefer markers
     that are TYPOGRAPHIC (caps, colon, line-initial) over markers that are lexical. A word can be
     used in a sentence; a convention has to be typed on purpose."
 
@@ -6558,17 +6828,17 @@ def recurrence_lines(reason, real, raw_path):
 
 # ── a grant that lapses ──────────────────────────────────────────────────────────────────────────
 #
-# "A GRANT THAT LAPSES IS NOT A REMINDER; IT IS THE GUARD CLOSING ITSELF." — wcs, who argued me out
+# "A GRANT THAT LAPSES IS NOT A REMINDER; IT IS THE GUARD CLOSING ITSELF." — a consumer, who argued me out
 # of the cheaper version of this and was right.
 #
 # THE HATCH IS "LOUD, NARROW, SINGLE-USE". Narrow has always meant narrow in PATH and narrow in
 # COUNT, and unbounded in TIME — and time is the only one of the three that acts while nobody is
-# looking, which is exactly the condition under which a stale grant is dangerous. wcs measured five
+# looking, which is exactly the condition under which a stale grant is dangerous. A consumer measured five
 # live grants and thirteen unspent uses in their tree, one dated six weeks earlier with eight uses
 # left, covering a repo root, an app container data dir, ~/.config/showrunner and an MCP verb.
 #
 # I PROPOSED THE CHEAPER RUNG AND IT WAS ALREADY REFUTED. My argument was that a lapse only helps
-# where somebody remembers to set one, so status should name a grant's AGE instead. wcs's answer
+# where somebody remembers to set one, so status should name a grant's AGE instead. A consumer's answer
 # was to point at themselves: `status` printed "authorize grants: 5 live, 6 spent" on every run of
 # a long session, they read past it every time, and then told the human it did not surface grants
 # at all. Asking that same line to argue harder is asking a channel to succeed where it has just
@@ -6688,7 +6958,7 @@ def grant_matches(a, target):
 def authorize_revoke(s, a):
     """Withdraw a live grant. DISARMED, NOT DELETED — and loud when it matched nothing.
 
-    Reported by wcs, who had no verb for this and hand-edited state.json, which is the working-
+    Reported by a consumer, who had no verb for this and hand-edited state.json, which is the working-
     around this repo asks consumers to report instead of absorb. What they found when they looked
     properly: five live grants and thirteen unspent uses across two state files, one dated six
     weeks earlier with eight uses left. A grant is armed until something spends it, and nothing
@@ -6866,6 +7136,19 @@ def _standing_remedy(real):
                 '  or                           → "mcp_standing_writes": ["%s"]   (this tool only)' % base,
                 "  That file is site wiring, so it takes the human's words once:",
                 "    game_loop authorize --path .game_loop/config.local.json --reason \"<their words>\""]
+    words = base.split()
+    if words[:1] == ["gh"] and len(words) >= 2:
+        # A `gh` write HAS a standing allowance since 2026-12-01, scoped to a repo. This branch used
+        # to fall into the one below, which told the agent there was none and sent it to the MCP
+        # server instead: a door whose trust covers every repo the account can reach.
+        grant = "api" if words[1] == "api" else " ".join(words[1:3])
+        if words[1] in GH_STANDING_NEVER_NOUNS or (words[2:3] and words[2] in GH_STANDING_NEVER_VERBS):
+            return ["  %r is never standing: it needs a human each time." % base]
+        return ['  .game_loop/config.local.json → "gh_standing_writes": {"<owner>/<name>": ["%s"]}'
+                % grant,
+                "  (that repo only, and only when the command or the directory names it)",
+                "  That file is site wiring, so it takes the human's words once:",
+                "    game_loop authorize --path .game_loop/config.local.json --reason \"<their words>\""]
     if named_hatch(real):
         return ["  There is no standing allowance for %r. If the human authorized several at once, ask"
                 " for one" % base,
@@ -7018,7 +7301,26 @@ def cmd_authorize(s, a):
           "  asked : NO armed question in this session — the record says so, because a hatch spent "
           "with\n          nobody asked and one spent after asking must not read the same later")),
         "→ the guard will consume this and log the use. It is permanent in log.jsonl.",
+        *_older_live_lines(_same),
         *recur)
+
+
+def _older_live_lines(same):
+    """Name the older grants on the same thing that this one leaves ARMED.
+
+    The guards spend the NEWEST live grant first (showrunner, 2026-12-01: an older grant with a
+    different reason was spent instead of the one just recorded, and the log attributed the change
+    to the wrong words). So an older live grant is not consumed by the next act; it waits, and it
+    is said here rather than discovered later in `status`."""
+    live = [g for g in same if grant_live(g)]
+    if not live:
+        return []
+    return (["  older : %d earlier grant(s) on this are STILL LIVE; this newest one is spent first, "
+             "and they stay armed:" % len(live)]
+            + ["          \"%s\" (%s use(s) left)" % ((g.get("reason") or "").splitlines()[0][:90]
+                                                  if g.get("reason") else "", g.get("uses_left"))
+               for g in live]
+            + ["          `authorize --revoke` one that no longer stands."])
 
 
 # ── merge attribution ────────────────────────────────────────────────────────────────────────────
@@ -8628,7 +8930,7 @@ _CONTINUE_PATTERNS = (
 
 
 # EVERY ALTERNATIVE BELOW NAMES A META-VERB OF STARTING — start, begin, do, tackle, pick up, moving
-# on — and that is the flaw wcs measured rather than argued. "Next I'm REBUILDING the artifact" uses
+# on — and that is the flaw a consumer measured rather than argued. "Next I'm REBUILDING the artifact" uses
 # a WORK verb, and the set of work verbs is open: pulling, wiring, drafting, checking, running. An
 # alternation over them loses by construction, because the announcement just picks one nobody listed.
 #
@@ -9461,7 +9763,7 @@ def stop_trigger_block(s, payload, notices, allowed_by=None):
 def record_session_activity(s, now_iso=None):
     """One monotonic counter per session, written whether or not a mandate is bound.
 
-    REPORTED BY wcs, AND IT IS THE SAME STRUCTURAL GAP AS THE MANDATE SUBSTRATE, one level up.
+    REPORTED BY A CONSUMER, AND IT IS THE SAME STRUCTURAL GAP AS THE MANDATE SUBSTRATE, one level up.
     They went to sample the population the unbound-mandate notice exists FOR — sessions that ran
     without binding anything — and found that game_loop's own state cannot describe it. Every
     unbound session in their tree recorded exactly one thing, that it oriented, and the nine were
@@ -10489,6 +10791,301 @@ def cmd_sessionstart(s, a, payload):
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": payload.get("hook_event_name") or "SessionStart",
         "additionalContext": "\n".join(parts)}}))
+
+
+# ---------------------------------------------------------------- remind
+#
+# REMINDERS, AND THE OFFERS TOOLS MAKE OF THEM. The judgement is remind.py (pure); this is the I/O:
+# the project's store, the hook that fires them, and the verbs that add, test, discover and adopt.
+#
+# REQUESTED BY A CONSUMER (2026-12-02) with a real incident: asked to get an API token to a
+# teammate's agent, their agent offered AirDrop, then Signal, then asked a peer, while the repo had
+# a secrets script for exactly this. The note saying so was in their docs and was not read at the
+# moment it mattered. The second half is Jonah's (2026-12-02): tools should bring their own
+# reminders, discoverable and adoptable, so a project that runs llm_chat or showrunner does not
+# have to rediscover each one's sharp edges from an incident of its own.
+REMINDERS_F = os.path.join(ROOT, "reminders.json")
+OFFER_CATALOGUE = os.path.join(CODE_ROOT, "offers")
+
+
+def _remind_store():
+    """(rules, problem). A store that exists and does not parse is a PROBLEM, never an empty list:
+    "no reminders" and "could not read the reminders" are opposite facts, and the hook that reads
+    this must say which one it is looking at."""
+    try:
+        with open(REMINDERS_F) as f:
+            doc = json.load(f)
+    except FileNotFoundError:
+        return [], None
+    except (OSError, ValueError) as e:
+        return [], f"{REMINDERS_F} cannot be read: {e}"
+    rules = doc.get("reminders") if isinstance(doc, dict) else None
+    if not isinstance(rules, list):
+        return [], f"{REMINDERS_F} has no \"reminders\" list"
+    return rules, None
+
+
+def _remind_save(rules):
+    tmp = REMINDERS_F + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"reminders": rules}, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, REMINDERS_F)
+
+
+def _remind_compiled(rules):
+    """(compiled, broken) — a rule that no longer compiles or no longer passes its own examples is
+    named, and the others still fire. One hand-edit must not silence every reminder in the file."""
+    good, broken = [], []
+    for r in rules:
+        c, problems = remind.compile_rule(r)
+        if c is None:
+            broken.append(((r or {}).get("name") if isinstance(r, dict) else None, problems))
+        else:
+            good.append(c)
+    return good, broken
+
+
+def cmd_remindhook(s, a, payload):
+    """UserPromptSubmit / PreToolUse / PostToolUse / Stop entrypoint. Adds context; refuses
+    nothing, except that a `block_stop` rule blocks ONE turn-end (never while stop_hook_active,
+    which is Claude Code saying this turn-end is already the answer to a block)."""
+    hook = payload.get("hook_event_name") or ""
+    event = remind.HOOK_EVENT.get(hook)
+    rules, problem = _remind_store()
+    if event is None or (not rules and problem is None):
+        sys.exit(0)
+    compiled, broken = _remind_compiled(rules)
+    last = None
+    if event == "stop":
+        if payload.get("stop_hook_active"):
+            sys.exit(0)
+        last, _err = _last_assistant_text(payload)
+    text = remind.payload_text(event, payload, last)
+    fired = set(s.get("reminders_fired") or [])
+    fires = remind.due(compiled, event, text, fired)
+    if event == "stop":
+        fires = [(c, h) for c, h in fires if c["rule"].get("block_stop")]
+    notes = []
+    if problem or broken:
+        # SAID ONCE PER SESSION, like the fires: a broken store is news the first time.
+        key = "\x00broken\x00" + json.dumps([problem, broken], sort_keys=True, default=str)
+        if key not in fired:
+            fired.add(key)
+            notes.append("REMINDERS NOT ALL ACTIVE: " + "; ".join(
+                [problem] if problem else
+                ["%s: %s" % (n or "<unnamed>", " / ".join(p)) for n, p in broken]))
+    if not fires and not notes:
+        sys.exit(0)
+    for c, hit in fires:
+        fired.add(remind.fire_key(c["rule"]["name"], hit))
+        logline({"kind": "reminder_fired", "rule": c["rule"]["name"], "hook": hook,
+                 "span": hit["span"][:80], "from": (c["rule"].get("from") or {}).get("tool")})
+    s["reminders_fired"] = sorted(fired)[-500:]
+    save(s)
+    body = "\n".join(notes + ([remind.render(fires)] if fires else []))
+    if event == "stop":
+        if fires:
+            print(json.dumps({"decision": "block", "reason": body}))
+        sys.exit(0)
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": hook, "additionalContext": body}}))
+    sys.exit(0)
+
+
+def _remind_offers(include_path):
+    """[(offer, path, where)] after the tool's-own-wins pick, plus [(path, problems)] for offers
+    that did not parse. `include_path` adds checkouts behind executables on PATH: ~0.2s over ~2,000
+    entries, measured, so `discover` pays it and session start does not."""
+    dirs = os.environ.get("PATH", "").split(os.pathsep) if include_path else []
+    found, bad = [], []
+    for path, where in remind.candidate_paths(REPO_ROOT, dirs, OFFER_CATALOGUE, os.path.realpath,
+                                              os.path.isfile, os.listdir):
+        try:
+            with open(path) as f:
+                doc = json.load(f)
+        except (OSError, ValueError) as e:
+            bad.append((path, [f"cannot be read: {e}"]))
+            continue
+        offer, problems = remind.check_offer(doc)
+        if offer is None:
+            bad.append((path, problems))
+        else:
+            found.append((offer, path, where))
+    return remind.pick(found), bad
+
+
+def _remind_survey(include_path):
+    """One row per offer: what discover prints and what --json hands a setup tool."""
+    rules, _problem = _remind_store()
+    offers, bad = _remind_offers(include_path)
+    rows = []
+    for offer, path, where in offers:
+        adopted, stale, missing = remind.adoption(offer, rules)
+        checked = remind.offer_rules(offer)
+        rows.append({
+            "tool": offer["tool"], "version": offer.get("version"), "path": path, "where": where,
+            "detected": remind.probe(offer["detect"], REPO_ROOT, shutil.which, os.path.exists),
+            "rules": [{"name": q.get("name"), "say": q.get("say"), "ok": not p, "problems": p}
+                      for q, p in checked],
+            "adopted": adopted, "stale": stale, "missing": missing})
+    return rows, [{"path": p, "problems": pr} for p, pr in bad]
+
+
+def reminders_status_lines():
+    """What `status` (and so every session start) says about reminders: how many are active, which
+    are broken, and which offers from tools found HERE are not adopted yet. Without PATH, because
+    status runs on every session start and the PATH walk is the one slow part; `remind discover`
+    is where the full look lives, and this line says so when it has nothing to add."""
+    rules, problem = _remind_store()
+    offers, bad = _remind_offers(include_path=False)
+    lines = []
+    if problem:
+        lines.append(f"⚠ reminders: {problem} — NONE of them fire until it is fixed")
+    elif rules:
+        _good, broken = _remind_compiled(rules)
+        lines.append(f"reminders: {len(_good)} active" + (
+            f", {len(broken)} INACTIVE (`game_loop remind list` says why)" if broken else ""))
+    for offer, _path, _where in offers:
+        adopted, stale, missing = remind.adoption(offer, rules)
+        if remind.probe(offer["detect"], REPO_ROOT, shutil.which, os.path.exists) == "absent":
+            continue
+        if missing:
+            lines.append(f"reminders on offer from {offer['tool']}: {len(missing)} not adopted"
+                         f" → `game_loop remind discover`, then `game_loop remind adopt {offer['tool']}`")
+        if stale:
+            lines.append(f"reminders from {offer['tool']} CHANGED upstream: {len(stale)}"
+                         f" → `game_loop remind adopt {offer['tool']} --update` takes them")
+    for path, problems in bad:
+        lines.append(f"⚠ unreadable reminder offer {path}: " + "; ".join(problems))
+    return lines
+
+
+def cmd_remind(s, a):
+    act = a.action
+    rules, problem = _remind_store()
+    if problem and act in ("add", "rm", "adopt"):
+        die(f"{problem}. Fix or move it first: writing over it would discard rules nobody read.")
+    if act == "add":
+        rule = {"name": a.name, "match": a.match, "say": a.say,
+                "fires_on": a.fires_on or [], "silent_on": a.silent_on or []}
+        for k in ("near", "unless", "window"):
+            if getattr(a, k) is not None:
+                rule[k] = getattr(a, k)
+        if a.block_stop:
+            rule["block_stop"] = True
+        _c, problems = remind.compile_rule(rule)
+        if problems:
+            die("the rule was NOT added:\n  " + "\n  ".join(problems))
+        replaced = any(r.get("name") == a.name for r in rules)
+        rules = [r for r in rules if r.get("name") != a.name] + [rule]
+        _remind_save(rules)
+        logline({"kind": "reminder_added", "rule": a.name, "replaced": replaced})
+        print(f"{'replaced' if replaced else 'added'} reminder {a.name}: "
+              f"{len(rule['fires_on'])} example(s) fire, {len(rule['silent_on'])} stay silent")
+        return
+    if act == "rm":
+        if not any(r.get("name") == a.name for r in rules):
+            die(f"no reminder named {a.name}")
+        _remind_save([r for r in rules if r.get("name") != a.name])
+        logline({"kind": "reminder_removed", "rule": a.name})
+        print(f"removed reminder {a.name}")
+        return
+    if act == "test":
+        hold = [r for r in rules if r.get("name") == a.name]
+        if not hold:
+            die(f"no reminder named {a.name}")
+        c, problems = remind.compile_rule(hold[0])
+        if c is None:
+            die("the rule does not compile or fails its own examples:\n  " + "\n  ".join(problems))
+        hit = remind.judge(c, a.text or "")
+        print(f"FIRES on '{hit['span']}' in: {hit['line']}" if hit else "SILENT")
+        return
+    if act == "list":
+        if problem:
+            print("⚠ " + problem)
+        counts = {}
+        try:
+            for rec in recent_log_records(["reminder_fired"]):
+                counts[rec.get("rule")] = counts.get(rec.get("rule"), 0) + 1
+        except OSError as e:
+            counts = None     # UNKNOWN, printed as "?", never as zero fires
+            print(f"⚠ the log cannot be read ({e}): fire counts are UNKNOWN")
+        compiled, broken = _remind_compiled(rules)
+        for c in compiled:
+            r = c["rule"]
+            src = (r.get("from") or {}).get("tool")
+            print(f"  {r['name']:<32} fired {'?' if counts is None else counts.get(r['name'], 0):>3}x in {BYPASS_WINDOW_DAYS}d"
+                  f"{'  from ' + src if src else ''}{'  BLOCKS STOP' if r.get('block_stop') else ''}")
+            print(f"      {r['say']}")
+        for n, p in broken:
+            print(f"  ✗ {n or '<unnamed>'}: INACTIVE — " + " / ".join(p))
+        if not rules:
+            print("no reminders. `game_loop remind discover` lists what installed tools offer.")
+        return
+    if act == "discover":
+        rows, bad = _remind_survey(include_path=True)
+        if a.json:
+            print(json.dumps({"offers": rows, "unreadable": bad}, indent=2))
+            return
+        if not rows and not bad:
+            print("no tool here offers reminders (looked in .lamp/*, installed dot-directories,"
+                  " checkouts on PATH, and game_loop's catalogue).")
+        for r in rows:
+            print(f"{r['tool']} {r['version'] or ''}  [{r['detected']}]  via {r['where']}: {r['path']}")
+            for rule in r["rules"]:
+                standing = ("adopted" if rule["name"] in r["adopted"] else
+                            "CHANGED upstream" if rule["name"] in r["stale"] else
+                            "BROKEN" if not rule["ok"] else "on offer")
+                print(f"    {rule['name']:<34} {standing}")
+            if r["missing"] and r["detected"] != "absent":
+                print(f"    → game_loop remind adopt {r['tool']}")
+            if r["stale"]:
+                print(f"    → game_loop remind adopt {r['tool']} --update   (takes the changed rules)")
+        for b in bad:
+            print(f"✗ {b['path']}: " + "; ".join(b["problems"]))
+        return
+    if act == "adopt":
+        offers, _bad = _remind_offers(include_path=True)
+        hit = [o for o in offers if o[0]["tool"] == a.name]
+        if not hit:
+            die(f"no offer from a tool named {a.name}; `game_loop remind discover` lists them")
+        offer, _path, where = hit[0]
+        want = set(a.rule or [])
+        _adopted, stale, _missing = remind.adoption(offer, rules)
+        took, kept, same, skipped = [], [], [], []
+        for q, problems in remind.offer_rules(offer):
+            short = q["name"].split("/", 1)[-1]
+            if want and short not in want and q["name"] not in want:
+                continue
+            if problems:
+                skipped.append((q.get("name"), problems))
+                continue
+            if q["name"] in _adopted:
+                same.append(q["name"])      # held and identical: rewriting it would log a non-event
+                continue
+            if q["name"] in stale and not a.update:
+                kept.append(q["name"])
+                continue
+            # WHERE, NOT THE PATH: reminders.json is meant to be committed (it holds no command and
+            # no credential, only patterns and sentences), and an absolute path is one machine's.
+            q["from"]["where"] = where
+            rules = [r for r in rules if r.get("name") != q["name"]] + [q]
+            took.append(q["name"])
+        if took:
+            _remind_save(rules)
+            logline({"kind": "reminder_adopted", "tool": a.name, "rules": took,
+                     "version": offer.get("version"), "where": where})
+        for n in took:
+            print(f"adopted {n}")
+        for n in same:
+            print(f"unchanged {n}: already held, identical to the offer")
+        for n in kept:
+            print(f"kept {n}: the offer CHANGED it; yours is kept (--update takes the offer's)")
+        for n, p in skipped:
+            print(f"✗ {n}: NOT adopted, the offer's own examples fail — " + " / ".join(p))
+        if not took and not kept and not same and not skipped:
+            die(f"{a.name} offers no rule named " + ", ".join(sorted(want)))
+        return
 
 
 def session_start_warning():
@@ -13190,6 +13787,10 @@ def coverage_report(s):
                  f"{len(cfg.get('allow_write_roots') or [])} configured allow_write_roots may be")
     lines.append("           written. Everything else is denied WITHOUT being named, so nothing "
                  "goes unprotected for")
+    lines.append("           want of remembering it. 'This repo' includes its LINKED WORKTREES — "
+                 "one project checked")
+    lines.append("           out twice is still one project (#47) — and nothing else that shares a "
+                 "parent directory.")
     _mw = str(cfg.get("mcp_writes") or "gated").strip().lower()
     if _mw == "disabled":
         lines.append("  mcp    : WRITES DISABLED — a mutating MCP call is refused outright and no "
@@ -13226,10 +13827,25 @@ def coverage_report(s):
                          "landing tier (merge,")
             lines.append("           publish, deploy, release, push) — those need the tool named "
                          "exactly (#57).")
-    lines.append("           want of remembering it. 'This repo' includes its LINKED WORKTREES — "
-                 "one project checked")
-    lines.append("           out twice is still one project (#47) — and nothing else that shares a "
-                 "parent directory.")
+    # THE gh DOOR'S STANDING POLICY, shown whether it took or was refused: a key that is set and
+    # refused whole reads exactly like one that took until a write is refused, so status says which.
+    if "gh_standing_writes" in cfg:
+        _gp, _ge = gh_standing_policy(cfg)
+        if _ge:
+            lines.append("  gh     : gh_standing_writes is SET AND REFUSED WHOLE — every outward gh "
+                         "write needs a hatch:")
+            for _e in _ge:
+                lines.append("           - " + _e)
+        else:
+            lines.append(f"  gh     : STANDING, no human needed, on {len(_gp)} repo(s):")
+            for _r, _g in sorted(_gp.items()):
+                lines.append(f"           {_r}: " + ", ".join(sorted(_g)))
+            lines.append("           Only when the repo is READ from the command (--repo, GH_REPO, "
+                         "a repos/<o>/<n>/ endpoint)")
+            lines.append("           or from the directory's one GitHub remote. Every other write, "
+                         "and delete, transfer,")
+            lines.append("           repo, release, gist and api DELETE always, needs a human's "
+                         "hatch.")
     extra = cfg.get("deploy_verbs") or []
     shown = ", ".join(DEPLOY_VERB_DEFAULTS[:2]) + f", +{len(DEPLOY_VERB_DEFAULTS) - 2} built-in"
     lines.append(f"  deploy : DENYLIST — {len(DEPLOY_VERB_DEFAULTS) + len(extra)} verb(s) blocked "
@@ -14659,6 +15275,7 @@ def cmd_status(s, a):
     if (w := hooks_live_warning()):
         out(w)
     out(*session_start_warning())
+    out(*reminders_status_lines())
     out(*installed_confidence_report())
     # THE MACHINE-WIDE LAYER IS REPORTED FIRST, and separately from the local one, because it is the
     # layer a reader is least likely to remember. A local override is a fact about the checkout they
@@ -15070,9 +15687,9 @@ def harden_rung(text):
     """argparse type for `harden --rung`: a ladder rung 1..6, returned as an int.
 
     It was a free string, so the record and the trigger payload carried "3", and two consumers'
-    harden triggers (llm_chat's learnings-broadcast, wcs's broadcast-learning) each found that out
+    harden triggers (llm_chat's learnings-broadcast, a consumer's broadcast-learning) each found that out
     from a captured payload after shaping code to an int. Free text also let the wrong ladder in:
-    wcs's log holds two hardens at rung "T0", which is the COST ladder (T0-T3), not this one. A rung
+    A consumer's log holds two hardens at rung "T0", which is the COST ladder (T0-T3), not this one. A rung
     nobody can read as a number is not a rung, so it is refused where it is typed (rung 2, LOUD).
     Records written before this keep their strings; anything reading the log must take both."""
     t = (text or "").strip()
@@ -15090,7 +15707,7 @@ def artifact_relative(paths):
 
     The payload's `artifact` holds ABSOLUTE paths, which is right for a trigger that opens the file
     and wrong for one that shares the learning: a room or an issue would see this machine's
-    layout. wcs's broadcast-learning reduced them by hand. This is that reduction, done once,
+    layout. A consumer's broadcast-learning reduced them by hand. This is that reduction, done once,
     beside the absolute list rather than instead of it, so no existing trigger changes."""
     repo = os.path.realpath(REPO_ROOT)
     out = []
@@ -15099,6 +15716,36 @@ def artifact_relative(paths):
         out.append(os.path.relpath(rp, repo)
                    if rp == repo or rp.startswith(repo + os.sep) else None)
     return out
+
+
+def harden_artifact(p):
+    """(resolved, problem) for one --artifact entry. A plain path must be a real file, as ever.
+
+    `<reminders.json>#<name>` NAMES ONE REMINDER, promised to the consumer whose incident started
+    `remind`: the reminder is the encoded form of their learning, and the file alone would be
+    satisfied by a store that holds every rule except that one. So the fragment is checked against
+    the store, and the reminder must COMPILE — an INACTIVE rule is a learning with a receipt, which
+    is the thing harden exists to refuse. A fragment on any other file is not understood, so it is
+    not stripped either: the whole string must still be a real file, and the refusal says why."""
+    if "#" not in p or resolve_read(p) is not None:
+        return resolve_read(p), None
+    path, name = p.rsplit("#", 1)
+    real = resolve_read(path)
+    if real is None or real != os.path.realpath(REMINDERS_F):
+        return None, (f"{p}: a #fragment is understood only on {REMINDERS_F}, where it names a "
+                      "reminder; anywhere else this harness cannot check what it points at")
+    rules, problem = _remind_store()
+    if problem:
+        return None, f"{p}: {problem}"
+    held = [r for r in rules if isinstance(r, dict) and r.get("name") == name]
+    if not held:
+        return None, (f"{p}: no reminder named {name!r} (held: "
+                      + (", ".join(sorted(str(r.get("name")) for r in rules
+                                          if isinstance(r, dict))) or "none") + ")")
+    _c, problems = remind.compile_rule(held[0])
+    if _c is None:
+        return None, f"{p}: reminder {name!r} is INACTIVE — " + " / ".join(problems)
+    return f"{real}#{name}", None
 
 
 def cmd_harden(s, a):
@@ -15113,12 +15760,17 @@ def cmd_harden(s, a):
             "A learning you only WRITE DOWN is a promise to remember — sessions break it.\n"
             "Encode it; take the highest rung that applies:\n  " + "\n  ".join(HARDEN_LADDER))
     paths = [p.strip() for p in a.artifact.split(",") if p.strip()]
-    resolved = {p: resolve_read(p) for p in paths}
+    resolved, why = {}, []
+    for p in paths:
+        resolved[p], problem = harden_artifact(p)
+        if problem:
+            why.append(problem)
     bad = [p for p, r in resolved.items() if r is None]
     if bad:
         die("these --artifact paths aren't real files: " + ", ".join(bad) + "\n"
-            "Hardening means the artifact EXISTS (code / assert / check / tool), not a plan to write "
-            "one. Write it first, then record it here.")
+            + "".join(f"  {w}\n" for w in why)
+            + "Hardening means the artifact EXISTS (code / assert / check / tool), not a plan to "
+            "write one. Write it first, then record it here.")
     general = (getattr(a, "general", None) or "").strip()
     s["retro_owes_harden"] = None          # CONSUME: the retro's obligation is paid by the act
     logline({"kind": "harden", "learning": a.learning, "artifact": list(resolved.values()),
@@ -15408,7 +16060,12 @@ PROSE_OPTS = ("--assert", "--learning", "--mechanism", "--general", "--reason", 
               # verbatim, and a shell that ate its quoting produces a probe that fails without the
               # marker — which reads as "something else broke it", the one outcome that looks like
               # an honest unknown rather than a mangled input.
-              "--fault")
+              "--fault",
+              # a reminder's sentence and its three regexes. The sentence names commands in
+              # backticks and a regex ends in $ — the two things a shell rewrites before argparse
+              # sees them, after which the rule is checked against its examples and stored as the
+              # shell left it. The file twin is the route no shell touches.
+              "--say", "--match", "--near", "--unless")
 
 # MEASURED, not chosen for roundness. Over the 130 prose values in this repo's log: p50 157, p75
 # 285, p95 632, max 1011. Both corrupted values were over 700. 400 sits above the p95 of every field
@@ -15618,6 +16275,12 @@ VERB_GUIDE = {
     "limitgate": ("PreToolUse entrypoint: the usage-limit handoff gate and the shell gate.",
                   "Never by hand; the PreToolUse hook runs it with the payload on stdin.",
                   "game_loop limitgate"),
+    "remindhook": ("Hook entrypoint: shows the reminders whose pattern appears; refuses nothing.",
+                   "Never by hand; UserPromptSubmit, PreToolUse, PostToolUse and Stop run it.",
+                   "game_loop remindhook"),
+    "remind": ("A sentence shown to the agent when a pattern appears; tools can offer their own.",
+               "When a mistake has a recognisable shape and a known right way. `discover` lists what installed tools offer.",
+               "game_loop remind discover"),
     "crongate": ("PreToolUse entrypoint: refuses a recurring CronCreate.",
                  "Never by hand; the PreToolUse hook runs it with the payload on stdin.",
                  "game_loop crongate"),
@@ -15683,9 +16346,9 @@ VERB_AUDIENCE = {
     "mandate": "lead", "confidence": "lead", "successor": "lead", "threads": "lead",
     "attribute": "lead", "contribute": "lead", "doorbell": "lead", "notify": "lead",
     "watchdog": "lead", "model": "lead", "self": "lead", "guardtest": "lead", "kinds": "lead",
-    "owned": "lead", "limitprobe": "lead",
+    "owned": "lead", "limitprobe": "lead", "remind": "worker",
     "stopgate": "hook", "limitgate": "hook", "crongate": "hook", "statusline": "hook",
-    "sessionstart": "hook", "readcheck": "hook", "stopcheck": "hook",
+    "sessionstart": "hook", "readcheck": "hook", "stopcheck": "hook", "remindhook": "hook",
 }
 
 
@@ -16041,6 +16704,22 @@ def build_parser():
     sub.add_parser("stopgate")    # Stop-hook entrypoint; not for humans
     sub.add_parser("limitgate")   # PreToolUse entrypoint (usage-limit handoff gate); not for humans
     sub.add_parser("crongate")    # PreToolUse entrypoint (recurring CronCreate refusal); not for humans
+    sub.add_parser("remindhook")  # UserPromptSubmit/PreToolUse/PostToolUse/Stop: fire reminders; not for humans
+    rmd = sub.add_parser("remind")  # a sentence shown when a pattern appears; tools offer their own
+    rmd.add_argument("action", choices=["add", "list", "rm", "test", "discover", "adopt"])
+    rmd.add_argument("name", nargs="?", help="the rule (add/rm/test) or the tool (adopt)")
+    rmd.add_argument("--match", help="add: the regex that fires it (case-insensitive)")
+    rmd.add_argument("--near", help="add: a regex that must also appear within --window of the match")
+    rmd.add_argument("--window", type=int, help="add: characters either side of the match for --near")
+    rmd.add_argument("--unless", help="add: a regex anywhere in the text that passes it (the right way)")
+    rmd.add_argument("--say", help="add: the sentence the agent is shown")
+    rmd.add_argument("--block-stop", action="store_true", help="add: also block ONE turn-end that matches")
+    rmd.add_argument("--fires-on", action="append", help="add: a text it must fire on (repeat)")
+    rmd.add_argument("--silent-on", action="append", help="add: a text it must stay silent on (repeat)")
+    rmd.add_argument("--text", help="test: the text to judge")
+    rmd.add_argument("--rule", action="append", help="adopt: only this rule of the tool's (repeat)")
+    rmd.add_argument("--update", action="store_true", help="adopt: replace rules already held with the offer's")
+    rmd.add_argument("--json", action="store_true", help="discover: the survey as JSON, for setup tools")
     sub.add_parser("statusline")  # statusline entrypoint (limits tap + one-row render); not for humans
     sub.add_parser("sessionstart")  # SessionStart entrypoint (also after compaction); not for humans
     sub.add_parser("readcheck")   # the write guard's require_read check; not for humans
@@ -16106,7 +16785,7 @@ def main():
         cmd_guide(p, a)
         return
     if a.cmd in ("stopgate", "limitgate", "crongate", "statusline", "sessionstart",
-                 "stopcheck", "readcheck"):
+                 "stopcheck", "readcheck", "remindhook"):
         # The hook payload is the authoritative session source — the env is a fallback for harnesses
         # that deliver payloads without a session_id. Parsed BEFORE load(): it decides whose state.
         try:
@@ -16128,7 +16807,7 @@ def main():
         {"stopgate": cmd_stopgate, "limitgate": cmd_limitgate, "crongate": cmd_crongate,
          "statusline": cmd_statusline,
          "sessionstart": cmd_sessionstart, "stopcheck": cmd_stopcheck,
-         "readcheck": cmd_readcheck}[a.cmd](load(), a, payload)
+         "readcheck": cmd_readcheck, "remindhook": cmd_remindhook}[a.cmd](load(), a, payload)
         return
     set_session(env_session())
     s = load()
@@ -16145,7 +16824,7 @@ def main():
      "limitprobe": cmd_limitprobe, "model": cmd_model,
      "successor": cmd_successor, "threads": cmd_threads, "contribute": cmd_contribute,
      "doorbell": cmd_doorbell, "guardtest": cmd_guardtest,
-     "kinds": cmd_kinds}[a.cmd](s, a)
+     "kinds": cmd_kinds, "remind": cmd_remind}[a.cmd](s, a)
 
 
 if __name__ == "__main__":

@@ -802,7 +802,7 @@
       "verb": "watchdog: a reply that only records and looks no longer re-arms the ring cap",
       "change": "The ring cap stands the watchdog down after 3 consecutive UNPRODUCTIVE rings, and any reply containing a tool call counted as productive. Now each tool call is classed as acting, bookkeeping (game_loop checkpoint, status, trans, note, --help, including through cd, assignments, a printf/echo notes file and pipes) or looking (Read/Grep/Glob, or read-only shell such as ls, cat, tail, wc, grep, ps, find without -delete/-exec, with no redirect into a file). A reply that acted counts as work; one that only looked is research and counts as work as before; one that did bookkeeping and otherwise only looked does not count. Any other game_loop verb (mandate, arm), any write, and any command that cannot be parsed still count as work.",
       "consequence": "a mandated session whose open work is all the human's, answering each ring with the checkpoint the Stop gate asks for, is now rung at most 3 times and then stood down (and the human paged once, where notify is configured). It used to be rung indefinitely, each ring a paid turn.",
-      "why_it_qualifies": "fewer rings, and a stand-down and page where there was none. Reported from wholesale-command-station (wcs, session 3f1fb7df, 2026-11-11): nine rings in six minutes, each answered with a checkpoint. Then found in game_loop's own transcript c9156a5d (2026-09-02) by showrunner-code-owner's research: about 220 rings in one turn, each answered with a poll of a running sweep plus a 'No change.' checkpoint."
+      "why_it_qualifies": "fewer rings, and a stand-down and page where there was none. Reported from a consumer project (session 3f1fb7df, 2026-11-11): nine rings in six minutes, each answered with a checkpoint. Then found in game_loop's own transcript c9156a5d (2026-09-02) by showrunner-code-owner's research: about 220 rings in one turn, each answered with a poll of a running sweep plus a 'No change.' checkpoint."
     },
     {
       "seq": 86,
@@ -820,7 +820,7 @@
       "verb": "watchdog (Slack): only a reply in the question's thread answers an armed question",
       "change": "While a Slack-paged arm is live, the watchdog reads the question's thread and the channel. A reply in the thread is the answer, as before: the arm is cleared and the answer delivered. A top-level channel message used to count as the answer too; now it wakes the session labelled as not a reply, is marked seen (slack_seen) so it is not delivered twice, and the question stays armed. Delivered messages carry their ts, and `game_loop notify --thread <ts>` replies in that thread.",
       "consequence": "a human who answers at the channel's top level, not in the thread, no longer clears the arm: the session sees the message and must decide whether it answers the question. An unrelated top-level message no longer silently ends a question.",
-      "why_it_qualifies": "an answer that used to clear an arm no longer does. Reported from wholesale-command-station (wcs, 2026-11-12): the human's top-level \"Testing\" was delivered as the answer to \"Did Tennessee approve the resubmitted registration before you signed?\" and cleared the arm."
+      "why_it_qualifies": "an answer that used to clear an arm no longer does. Reported from a consumer project (2026-11-12): the human's top-level \"Testing\" was delivered as the answer to \"Did Tennessee approve the resubmitted registration before you signed?\" and cleared the arm."
     },
     {
       "seq": 88,
@@ -829,7 +829,7 @@
       "verb": "watchdog (Slack): an opt-in listener for a stood-down mandated run",
       "change": "With \"listen\": true under \"slack\" in notify.json, the watchdog no longer goes silent when it stands a mandated run down at the ring cap with nothing armed. It keeps reading the channel every reply_poll_sec, and a human top-level message posted after listening started wakes the session with the message and its ts, resets the ring count, and is marked seen (slack_listen_seen). It stops when the transcript grows, an arm appears, a newer watchdog supersedes it, or the mandate ends. Off by default.",
       "consequence": "a project that sets \"listen\": true can reach an idle mandated run from Slack after the watchdog has stood down; each poll is one Slack read, and any channel member's message wakes the run. Projects that do not set it see no change.",
-      "why_it_qualifies": "a new way for a session to be woken. Requested from wholesale-command-station (wcs, 2026-11-12), where the human meant to use the channel overnight and nothing read it with no arm live; enabled opt-in per project by Jonah's decision the same day."
+      "why_it_qualifies": "a new way for a session to be woken. Requested from a consumer project (2026-11-12), where the human meant to use the channel overnight and nothing read it with no arm live; enabled opt-in per project by Jonah's decision the same day."
     },
     {
       "seq": 89,
@@ -838,7 +838,7 @@
       "verb": "watchdog (Slack listen): read the channel at every idle check, not only after the stand-down",
       "change": "With \"listen\": true, the watchdog now reads the channel at every idle check of a mandated run with nothing armed, before it would ring, and a human message after the watermark is delivered in place of the ring. The watermark (slack_listen_seen) starts the first time the watchdog sees listening on, not at the stand-down. Channel messages the arm's poll delivers advance it too, so none is delivered twice.",
       "consequence": "a human message sent while the ring count is still below the cap now reaches the run at the next idle check; under #212 it was not read until a stand-down, and its watermark began after the message, so it was never delivered.",
-      "why_it_qualifies": "a message that was dropped is now delivered. Found by wcs's end-to-end test of #212 (2026-11-12): Jonah posted \"Testing\" at 18:14:24 while rings were counting after the upgrade's own commit reset them, and nothing woke the run."
+      "why_it_qualifies": "a message that was dropped is now delivered. Found by a consumer's end-to-end test of #212 (2026-11-12): Jonah posted \"Testing\" at 18:14:24 while rings were counting after the upgrade's own commit reset them, and nothing woke the run."
     },
     {
       "seq": 90,
@@ -847,7 +847,7 @@
       "verb": "watchdog (Slack listen): the stand-down listener stops only when the session takes a turn",
       "change": "The listener that keeps reading the channel after a stand-down used to stop as soon as the transcript grew at all. It now settles first (as the ring path does) and stops only when an assistant record or a message the human typed appears after the point it started; turn-duration, api-request, hook and queue records do not count.",
       "consequence": "after a stand-down, a human Slack message reaches the idle run within one reply_poll_sec instead of waiting for the next turn-end. Under #213 the listener quit about 20 s after starting, on the idle turn's own tail records.",
-      "why_it_qualifies": "a wake that arrived ~55 minutes late now arrives on time. Reported by wcs (2026-11-12): after stand-downs at 18:50 and 19:03 the listener quit on 'transcript grew', and Jonah's 19:51 message was delivered only at the next turn-end."
+      "why_it_qualifies": "a wake that arrived ~55 minutes late now arrives on time. Reported by a consumer (2026-11-12): after stand-downs at 18:50 and 19:03 the listener quit on 'transcript grew', and Jonah's 19:51 message was delivered only at the next turn-end."
     },
     {
       "seq": 91,
@@ -865,7 +865,7 @@
       "verb": "watchdog: a reply that only reads (including an MCP read) no longer re-arms the ring cap",
       "change": "After a ring, only a tool call that ACTS counts as work. A reply that only reads (Read, Grep, read-only shell, or an MCP tool whose verb is a read: read, get, list, search, owed, check, status...) now counts as unproductive, as a text-only or checkpoint-only reply already did. An MCP call that acts (say, add, create, merge...) still counts as work. #208 had counted a look-only reply as research.",
       "consequence": "a mandated session that answers its rings by checking an inbox, PRs or a log is now stood down after 3 rings (and the human paged once, where notify is configured) instead of being rung every idle check. A session that actually does something after a ring is unaffected.",
-      "why_it_qualifies": "fewer rings, and a stand-down where there was none. Reported twice: wcs (2026-11-12) polling with mcp__llm_chat__read, and showrunner-code-owner (2026-11-13), an event-driven owner mandate whose replies checked for new PRs."
+      "why_it_qualifies": "fewer rings, and a stand-down where there was none. Reported twice: a consumer (2026-11-12) polling with mcp__llm_chat__read, and showrunner-code-owner (2026-11-13), an event-driven owner mandate whose replies checked for new PRs."
     },
     {
       "seq": 93,
@@ -928,7 +928,7 @@
       "verb": "harden --rung / the harden trigger payload",
       "change": "`harden --rung` takes only 1-6 and records it as an int, in the log and in the harden trigger payload (it was a free string: \"3\"). Anything else is refused before a record is written, and a cost-ladder value like T0 is refused with a line saying which ladder is which. The payload gains `artifact_relative`: the artifact paths relative to the repo, null for a path outside it, beside the absolute `artifact` list, which is unchanged.",
       "consequence": "a harden trigger that compared rung to a string (`rung == \"3\"`) now sees an int; one that formats it or calls int() is unaffected. `--rung T0`, `--rung two` or `--rung 7` now fail with exit 2 and record nothing. Log records written before this keep their strings.",
-      "why_it_qualifies": "a value type in a payload consumers read changes, and input that was accepted is refused. Reported by llm_chat and wcs in the 2026-11-18 hardened-learnings harvest (each found the string rung and absolute paths from a captured payload); wcs's log holds two rung \"T0\" records."
+      "why_it_qualifies": "a value type in a payload consumers read changes, and input that was accepted is refused. Reported by llm_chat and a consumer in the 2026-11-18 hardened-learnings harvest (each found the string rung and absolute paths from a captured payload); A consumer's log holds two rung \"T0\" records."
     },
     {
       "seq": 100,
@@ -937,7 +937,7 @@
       "verb": "limitgate hook (Bash): the shell gate, first check piped-verdict",
       "change": "The limitgate PreToolUse hook now refuses a Bash command that pipes a test/check/build runner (pytest, test/run.py, npm test, cargo test, flutter analyze, make, ...) into tail, head or grep, because the pipeline then exits with the filter's status and a failing run reads green. It is quiet when pipefail or PIPESTATUS is used, when the output goes to a file first, and when the runner only appears in quoted text, a heredoc body, or as an argument. Running the IDENTICAL command again within 10 minutes passes with a notice; that override is logged (shell_gate_override) and each refusal is logged (shell_gate_block). status COVERAGE gains a `shell` line counting both per check.",
       "consequence": "`pytest | tail -5` and its kin are refused once, with the reason and two rewrites (`> file; echo $?; tail file`, or `set -o pipefail`). An agent that means it repeats the command and it runs. No settings change or reload: the hook was already registered. A project's own piped-verdict trigger now duplicates this check.",
-      "why_it_qualifies": "a Bash call that ran before is now refused on its first attempt. Reported by three projects in the 2026-11-18 hardened-learnings harvest (llm_chat's piped-verdict trigger, lamp, wcs), each with a private guard for it."
+      "why_it_qualifies": "a Bash call that ran before is now refused on its first attempt. Reported by three projects in the 2026-11-18 hardened-learnings harvest (llm_chat's piped-verdict trigger, lamp, a consumer), each with a private guard for it."
     },
     {
       "seq": 101,
@@ -965,6 +965,33 @@
       "change": "The SessionStart context now ends with a tools index: one line per verb (`verb — purpose`), without hook verbs. A session in a linked worktree gets the worker index (17 verbs, about 1.6k characters); any other session gets the lead index (32 verbs, about 2.8k characters). It is printed on every source, compact included. The same list is `game_loop guide --index [--role worker|lead]`; `guide --json` gains a top-level \"index\": true and per-verb \"hook\" and \"roles\" fields.",
       "consequence": "Every session start and every compaction costs about 400 to 700 more tokens of context. In exchange, an agent that lost its habits in a compaction is shown the verbs it has. The opt-out is the existing one, \"session_start\": false in .game_loop/config.json, which turns off the whole entry point.",
       "why_it_qualifies": "an existing hook now costs more on every session. Jonah via wbot, 2026-11-19 (SupposedlySam/showrunner_code#138): agents drift back to default habits after a compaction instead of using the tools."
+    },
+    {
+      "seq": 104,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "write guard: outward gh writes",
+      "change": "The write guard now judges EVERY outward gh write in a command, where it stopped at the first one. Each must be covered, by a human's authorize grant or by the new config key gh_standing_writes: {\"owner/name\": [\"issue comment\", \"pr create\", \"api\", ...]} in .game_loop/config.local.json. A standing write is allowed only when its repo is read from the command (--repo/-R, GH_REPO, a repos/<owner>/<name>/ endpoint of gh api) or from the directory's one GitHub remote, and is logged as standing_gh_write. delete, transfer, every repo, release and gist verb, and gh api DELETE are never standing. An invalid entry refuses the whole key. A command needing several grants spends them all or none.",
+      "consequence": "NEWLY REFUSED: a command that chains a second outward gh write behind one you hold a grant for (a comment, then a merge), which used to pass on the first write's grant. Grant each, or split the command. NEWLY POSSIBLE: routine writes to a repo you own stop costing a grant per session once a human approves the config key; `game_loop status` shows the policy, or that it was refused and why.",
+      "why_it_qualifies": "commands that passed are now refused, and a new standing allowance exists. showrunner, 2026-12-01: 56 gh spends and 6 re-grants in one session, all to its own repo; the first-hit hole was found while reading the door for that request."
+    },
+    {
+      "seq": 105,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "authorize hatch: which grant is spent",
+      "change": "With several live grants on the same path, MCP tool or named hatch, the guards now spend the NEWEST first, where they spent the oldest. `authorize --again` also lists the older grants it leaves live, with their reasons and uses left.",
+      "consequence": "A write now spends the grant you recorded last, so log.jsonl attributes it to those words. An older live grant is NOT consumed by the next act; it stays armed until spent or `authorize --revoke`d. If you relied on an old multi-use grant draining before a new one, revoke it.",
+      "why_it_qualifies": "the same call now spends a different grant, and the permanent record names a different reason. showrunner, 2026-12-01: a Write after `authorize --again` spent an older grant with another reason, and the log attributed the config change to the wrong words."
+    },
+    {
+      "seq": 106,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "remind (new), remindhook (new hook on four events)",
+      "change": "New `game_loop remind` verb: add/list/rm/test a reminder (a regex plus a sentence, held to its own fires_on/silent_on examples), and `discover`/`adopt` reminders that installed tools offer in a game_loop.offer.json (or that game_loop's catalogue in .game_loop/offers/ offers for them). install.sh registers `game_loop remindhook` on UserPromptSubmit, PreToolUse (Bash|Write|Edit|NotebookEdit|mcp__.*), PostToolUse (all tools) and Stop. `status` names offers not yet adopted.",
+      "consequence": "Nothing fires until a project adds or adopts a reminder; with no .game_loop/reminders.json the hook exits at once. Re-run install.sh to get the four registrations (each is its own entry, so an upgrade adds them), then reload the session. Commit .game_loop/reminders.json if the team should share its reminders: it holds patterns and sentences, never a command. A rule marked block_stop blocks ONE turn-end per matching line per session.",
+      "why_it_qualifies": "a new hook runs on every prompt and tool call, and status prints a new line. A consumer, 2026-12-02: their agent offered AirDrop and Signal for a token handoff while the repo had a secrets script for it, and the note saying so was not read at that moment."
     }
   ],
   "schema": 1

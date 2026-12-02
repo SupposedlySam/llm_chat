@@ -269,7 +269,7 @@ def replies(thread_ts, oldest=None):
     (conversations.history) posted after `oldest`. `where` is "thread" or "channel", because the two
     mean different things: a reply in the question's thread answers it, while a top-level message
     may be about anything. They were unioned into one list, and the watchdog took a top-level
-    "Testing" as the answer to an armed question and cleared it (wcs, 2026-11-12). Both reads use
+    "Testing" as the answer to an armed question and cleared it (a consumer, 2026-11-12). Both reads use
     the same `channels:history` scope (groups:history for a private channel).
 
     Trust scope, as elsewhere: any human message in the channel after the page is taken as the
@@ -303,7 +303,7 @@ def listens():
     """True when the project opted in to the channel being read while a mandate is live and nothing
     is armed ("listen": true under "slack"), and the bot token can read it.
 
-    OPT-IN, by Jonah's decision (2026-11-12), after wcs reported that with no arm live a human's
+    OPT-IN, by Jonah's decision (2026-11-12), after a consumer reported that with no arm live a human's
     message to the run was read by nothing. It costs a Slack read per poll while a mandated session
     sits idle, and any channel member's message wakes the run, so it is switched on in notify.json,
     the human's own (gitignored) channel config. NOT ENFORCED: the write guard does not protect that

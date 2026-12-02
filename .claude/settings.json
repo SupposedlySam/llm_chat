@@ -88,6 +88,17 @@
           }
         ],
         "matcher": "CronCreate"
+      },
+      {
+        "matcher": "Bash|Write|Edit|NotebookEdit|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.game_loop/bin/game_loop remindhook",
+            "timeout": 10,
+            "statusMessage": "game_loop: any reminder due?"
+          }
+        ]
       }
     ],
     "SessionStart": [
@@ -171,6 +182,41 @@
             "statusMessage": "showrunner: watching for a Crawler that needs you",
             "timeout": 604800,
             "type": "command"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.game_loop/bin/game_loop remindhook",
+            "timeout": 10,
+            "statusMessage": "game_loop: any reminder due?"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.game_loop/bin/game_loop remindhook",
+            "timeout": 10,
+            "statusMessage": "game_loop: any reminder due?"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.game_loop/bin/game_loop remindhook",
+            "timeout": 10,
+            "statusMessage": "game_loop: any reminder due?"
           }
         ]
       }

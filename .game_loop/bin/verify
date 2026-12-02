@@ -168,12 +168,12 @@ def load_map():
                     DUPLICATE_KEYS[key] = DUPLICATE_KEYS.get(key, 1) + 1
                 out.setdefault(key, [])
             elif key and s.lstrip().startswith("- "):
-                # REFUSED, NOT DECODED — reported by wcs, who ran it rather than reading it.
+                # REFUSED, NOT DECODED — reported by a consumer, who ran it rather than reading it.
                 # This parser strips surrounding quotes and decodes NOTHING, so a YAML escape
                 # survives as literal bytes: `bash -n \\"$f\\"` reaches the shell with the
                 # backslashes still on, and it looks for a file called "$f" quotes included.
                 #
-                # THE VISIBLE FAILURE IS THE LUCKY MEMBER OF ITS FAMILY, which is wcs's point and
+                # THE VISIBLE FAILURE IS THE LUCKY MEMBER OF ITS FAMILY, which is the consumer's point and
                 # the reason this refuses instead of warning. Their instance failed CLOSED: the
                 # mangled filename errored, `|| exit 1` fired, verify went red and somebody
                 # eventually looked. A backslash in a rule shaped to fail OPEN — anything ending
@@ -183,7 +183,7 @@ def load_map():
                 #
                 # Decoding was the other option and it is worse here. There is no yaml module to
                 # lean on (this payload carries no dependencies), and a hand-rolled decoder that
-                # handles most escapes and mis-executes the rest is exactly the 95/5 split wcs
+                # handles most escapes and mis-executes the rest is exactly the 95/5 split a consumer
                 # named. Refusing is the only answer that cannot be subtly wrong.
                 if "\\" in s:
                     ESCAPED_LINES.append((lineno, s.strip()))

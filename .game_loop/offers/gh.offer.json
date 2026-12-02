@@ -1,0 +1,24 @@
+{
+  "_about": "game_loop's catalogue entry for the GitHub CLI, for projects where gh ships no offer of its own. The rule is from this repo's own history: a comment body passed as a double-quoted --body argument, with `code` in it, had every backtick span run by the shell as a command substitution, and the comment posted with the code silently missing.",
+  "offer": 1,
+  "tool": "gh",
+  "version": "catalogue-1",
+  "detect": [{"on_path": "gh"}],
+  "reminders": [
+    {
+      "name": "body-file-not-backticks",
+      "match": "\\bgh\\s+(issue|pr|release)\\s+(comment|create|edit|review)\\b[^\\n]*--(body|notes)\\s+\"[^\"\\n]*`",
+      "events": ["pre"],
+      "say": "Backticks inside a double-quoted --body run as shell commands and vanish from the post. Write the text to a file and pass --body-file <file> (--notes-file for a release).",
+      "fires_on": [
+        "gh issue comment 12 --body \"fixed in `abc123`, see `game_loop status`\"",
+        "gh pr create --title t --body \"Adds `remind` verb\""
+      ],
+      "silent_on": [
+        "gh issue comment 12 --body-file /tmp/reply.md",
+        "gh pr create --title t --body 'Adds `remind` verb'",
+        "gh issue view 12 --json body"
+      ]
+    }
+  ]
+}

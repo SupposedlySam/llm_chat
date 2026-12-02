@@ -328,7 +328,7 @@ def acted_since(path, offset):
     not work. PARSED, never grepped, because the agent's own prose can contain the words "tool_use"
     and a text search would count a paragraph about this very function as work.
 
-    GAME_LOOP'S OWN BOOKKEEPING IS NOT WORK EITHER (wcs, 2026-11-11). A session whose every open item
+    GAME_LOOP'S OWN BOOKKEEPING IS NOT WORK EITHER (a consumer, 2026-11-11). A session whose every open item
     was the human's to do answered each ring the way the Stop gate demands, with `game_loop
     checkpoint`, and that tool call re-armed the cap every time: nine paid rings in six minutes, and
     the only exits left were busywork or a false `mandate --clear`. The gate asks for the checkpoint,
@@ -386,7 +386,7 @@ def acted_since(path, offset):
         name = block.get("name")
         if name in ("Read", "Grep", "Glob", "ToolSearch", "TaskOutput"):
             return "look"
-        # AN MCP READ IS LOOKING TOO (wcs, 2026-11-12): a session polling its inbox with
+        # AN MCP READ IS LOOKING TOO (a consumer, 2026-11-12): a session polling its inbox with
         # mcp__llm_chat__read after each ring was counted as acting, so the cap never fired.
         # Judged by the tool's own verb, the name after the server: read, get, list, search...
         if str(name).startswith("mcp__"):
@@ -445,7 +445,7 @@ def acted_since(path, offset):
                         return True
                     kinds.add(k)
     # ONLY ACTING IS WORK. #208 counted a reply that only looked as research, and so as work. That
-    # left the cap unreachable for exactly the sessions that wait on others: wcs answered each ring
+    # left the cap unreachable for exactly the sessions that wait on others: a consumer answered each ring
     # by reading its inbox (2026-11-12), showrunner-code-owner by checking for new PRs (2026-11-13),
     # and every look re-armed it. A ring answered by reading and stopping again is a session that
     # is still idle; a session genuinely researching does not stop between reads.
@@ -900,7 +900,7 @@ def poll_slack_replies(state):
     poll = notify.reply_poll_sec()
     while True:
         rs = notify.replies(ts, oldest=armed.get("slack_seen") or ts)
-        # ONLY A REPLY IN THE QUESTION'S THREAD ANSWERS IT (wcs, 2026-11-12). A top-level message
+        # ONLY A REPLY IN THE QUESTION'S THREAD ANSWERS IT (a consumer, 2026-11-12). A top-level message
         # was taken as the answer too: the human posted "Testing" to check the channel reached the
         # run, and the watchdog delivered "Q: Did Tennessee approve...? A: Testing" and cleared the
         # arm. A top-level message still wakes the session, because the human sent it to the run,
@@ -980,7 +980,7 @@ def session_resumed_since(path, offset):
     operations)
     is bookkeeping, and it lands while the session sits idle. The stand-down listener used "the
     transcript grew" and quit 20 seconds after it started, twice, on records the turn it stood down
-    after was still flushing (wcs, 2026-11-12, 18:50 and 19:03): idle, and nothing listening, when
+    after was still flushing (a consumer, 2026-11-12, 18:50 and 19:03): idle, and nothing listening, when
     Jonah's 19:51 message arrived.
     """
     try:
@@ -1058,7 +1058,7 @@ def listen_watermark():
     """The Slack ts after which a human message is news, or None when listening is off.
 
     STARTED THE FIRST TIME LISTENING IS SEEN, not at the stand-down, and persisted. #212 started it
-    at the stand-down, and wcs's test showed the cost the same evening: the upgrade's own commit
+    at the stand-down, and a consumer's test showed the cost the same evening: the upgrade's own commit
     reset the ring count, Jonah posted "Testing" while rings were counting, and the listener had not
     started, so nothing read it; when it did start, its watermark would have begun after the
     message, and the message would never have been delivered at all.
@@ -1102,7 +1102,7 @@ def listen_for_human(tpath):
 
     WHY THE STAND-DOWN NEEDS A LOOP: a mandated session whose open work is all the human's is rung
     three times and stood down, and from then on no watchdog runs until the next turn-end, so a
-    message from the human's phone reached nobody (wcs, 2026-11-12). Before the stand-down, each
+    message from the human's phone reached nobody (a consumer, 2026-11-12). Before the stand-down, each
     idle check reads the channel itself (see main), so no window is left unread.
     """
     seen = listen_watermark()

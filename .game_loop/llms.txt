@@ -101,6 +101,8 @@ wrong, it is a line in `.game_loop/triggers.json` (this machine's) or
 rule is the team's: change it in a commit, or override it here with a same-named entry in
 `triggers.json`, which `status` reports.
 
+A line starting `REMINDER <name>` in your context is a **reminder** this project adopted: a pattern it matched in your prompt, a tool call or a tool's output, and the sentence the project wants you to read at that moment. Act on the sentence. A reminder marked block_stop refuses one turn-end; do what it says and end the turn again. `game_loop remind list` shows them, `remind test <name> --text ".."` tries a line, and `remind discover` / `remind adopt <tool>` pull in the reminders an installed tool offers (in its `game_loop.offer.json`). When `status` says reminders are on offer from a tool that is here, adopt them unless one is plainly wrong for this project. Write your own with `remind add <name> --match <regex> --say ".." --fires-on ".." --silent-on ".."`: both examples are required, and a rule that fails them is refused.
+
 The one game_loop ships is `stopcheck announced-work`. If it refuses you, your closing lines
 announced work and nothing after them handed the turn back. Do the work, or say what it is blocked
 on. A background task in flight counts as an honest wait only when your closing lines say the work
@@ -272,6 +274,8 @@ reduces the damage, it does not remove the class.
   of them — and that is now a REFUSAL at the write, not a sentence you are asked to honour. They
   are the project's policy, not yours. If a call you need is refused and the server is the project's
   own code, that is a config question for the human, not a reason to retry.
+  Outward `gh` writes from the shell take the same hatch (`authorize --path "gh issue comment"`),
+  every one in a command, not the first; a repo you own can stand them in `gh_standing_writes`.
 - **Writes outside this repo are denied — by a guard that reads your COMMAND TEXT, not your intent.**
   It sees the Write/Edit/NotebookEdit tools by name, every redirect form in the shell grammar that
   creates or truncates a file, and a NAMED set of write-capable verbs (`rm`, `mv`, `cp`, `tee`, `dd`,
