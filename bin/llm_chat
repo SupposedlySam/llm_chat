@@ -7209,6 +7209,136 @@ def machine_store(port):
     return os.path.join(base, "port-%d" % port)
 
 
+# ROOM RESTRICTIONS (showrunner#123). An orchestrator confines a Crawler's
+# worktree to the rooms it was spawned for, so a Crawler doing the ordinary
+# thing in the wrong room is refused rather than heard. Keyed by PROJECT, not
+# by name: `identify other-name` must not get round it.
+#
+# MACHINE-WIDE, beside the per-port stores rather than inside one, so passing
+# `--server` somewhere else does not step outside it either. And outside every
+# project tree, so a Crawler whose writes are confined to its own worktree
+# cannot edit its own allowance.
+#
+# WHAT THIS DOES NOT STOP, stated rather than implied: the server has no
+# authentication, so a raw HTTP request posts as anyone; a
+# `CLAUDE_PROJECT_DIR=` override on the command line together with a cwd
+# outside the tree names some other project; and a write to this file by any
+# route the caller's own write guard misses.
+RESTRICTED_VERBS = ("say", "open", "join", "setup", "topic", "briefing",
+                    "close", "reopen", "mode", "delete")
+
+
+def restrictions_path():
+    return os.path.join(os.path.dirname(machine_store(0)), "restrictions.json")
+
+
+def read_restrictions():
+    """{realpath of a project: [rooms]}, minus entries whose tree is gone.
+
+    A stale entry is IGNORED, not an error: `gc` removes a worktree and may
+    lift afterwards or never, and nothing should break in between.
+    """
+    try:
+        with open(restrictions_path()) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {root: list(rooms) for root, rooms in data.items()
+            if isinstance(rooms, list) and os.path.isdir(root)}
+
+
+def restriction_for(paths):
+    """(root, rooms) of the restriction covering any of `paths`, or None.
+
+    BOTH the resolved project and the cwd are asked, so standing inside a
+    restricted tree is enough to be held by it even when the project resolves
+    elsewhere.
+    """
+    restrictions = read_restrictions()
+    for path in paths:
+        real = os.path.realpath(path)
+        for root, rooms in restrictions.items():
+            if within(real, root):
+                return root, rooms
+    return None
+
+
+def caller_paths():
+    return (project_dir(), os.getcwd())
+
+
+def check_scope(verb, channel):
+    """Refuse a room write from a restricted project outside its rooms."""
+    if verb not in RESTRICTED_VERBS:
+        return
+    held = restriction_for(caller_paths())
+    if held is None or channel in held[1]:
+        return
+    root, rooms = held
+    raise SystemExit(
+        "refused: %s is restricted to %s, and `%s` names %s\n"
+        "  Whoever started this session set that limit (`llm_chat restrict`);"
+        " it cannot be\n  lifted from inside the tree."
+        % (root, ", ".join(rooms) or "no rooms", verb, channel))
+
+
+def project_rooms(project):
+    """Every room any session in `project` is recorded as in."""
+    base = project_state_dir(project)
+    files = [os.path.join(base, "joined.json")]
+    sessions = os.path.join(base, "sessions")
+    if os.path.isdir(sessions):
+        files += [os.path.join(sessions, sid, "joined.json")
+                  for sid in sorted(os.listdir(sessions))]
+    rooms = set()
+    for path in files:
+        try:
+            with open(path) as f:
+                rooms.update(json.load(f))
+        except (OSError, ValueError, TypeError):
+            continue
+    return sorted(rooms)
+
+
+def do_restrict(project, rooms=None, lift=False):
+    """Set, replace or lift the restriction on `project`.
+
+    Refused from a restricted project, whatever `--as` or `--project` it
+    passes: the rule is about who is asking, not whom it names. Setting it
+    again REPLACES the list, so a re-spawn is the same call as a spawn.
+    """
+    if restriction_for(caller_paths()) is not None:
+        raise SystemExit("refused: this project is itself restricted, so it "
+                         "cannot set or lift restrictions")
+    root = os.path.realpath(project)
+    path = restrictions_path()
+    with joined_lock(path):
+        current = read_restrictions()     # INSIDE the lock; also sweeps stale
+        if lift:
+            had = current.pop(root, None)
+            write_joined(path, current)
+            print("lifted: %s" % root if had is not None
+                  else "nothing to lift: %s was not restricted" % root)
+            return
+        if not os.path.isdir(root):
+            raise SystemExit("no such directory: %s" % project)
+        if rooms is None:
+            rooms = project_rooms(root)
+            if not rooms:
+                raise SystemExit(
+                    "%s is in no rooms, so restricting it to them would "
+                    "allow nothing.\n  Name them: llm_chat restrict --project "
+                    "%s --rooms <a,b>" % (root, project))
+        bad = [r for r in rooms if not valid(r)]
+        if bad:
+            raise SystemExit("not a room name: %s" % ", ".join(bad))
+        current[root] = rooms
+        write_joined(path, current)
+    print("restricted: %s may write only in %s" % (root, ", ".join(rooms)))
+
+
 def serve_lock_holder(data):
     """The pid of a LIVE server holding `data`, or None."""
     try:
@@ -8082,6 +8212,23 @@ def build_parser():
                         "itself then answers to it — which is what you want "
                         "in your own repo and not in a monorepo")
 
+    p = sub.add_parser("restrict",
+                       help="confine another project (a Crawler's worktree) "
+                            "to the rooms it may write in")
+    p.add_argument("--project", required=True,
+                   help="the project to confine: it, and any directory "
+                        "inside it, may then say, join, open, topic, "
+                        "briefing, close, reopen, mode and delete only in "
+                        "the allowed rooms. Reading and leaving stay open")
+    p.add_argument("--rooms", type=lambda s: [r.strip() for r in s.split(",")
+                                              if r.strip()],
+                   help="comma-separated rooms it may write in. Without "
+                        "this, the rooms it is a member of right now. "
+                        "Setting it again REPLACES the list")
+    p.add_argument("--lift", action="store_true",
+                   help="remove the restriction. A path that no longer "
+                        "exists lifts quietly")
+
     sub.add_parser("doctor", help="why is nothing arriving?")
     p = sub.add_parser("who", help="which identities have a LIVE session "
                                    "right now, machine-wide")
@@ -8120,6 +8267,13 @@ def build_parser():
 def main() -> int:
     args = build_parser().parse_args()
     server = args.server
+    # BEFORE ANY VERB RUNS, so no branch below can be reached around it.
+    check_scope(args.cmd, getattr(args, "channel", None))
+    if args.cmd == "restrict":
+        if args.lift and args.rooms is not None:
+            raise SystemExit("--lift and --rooms together: pick one")
+        do_restrict(args.project, args.rooms, args.lift)
+        return 0
 
     if args.cmd == "identify":
         # NO NAME IS A QUESTION, not a usage error. Reading must never write,

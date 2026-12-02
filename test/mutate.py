@@ -839,6 +839,40 @@ MUTATIONS = [
      "parallel leaves resurrect each other's rooms, which are then polled "
      "forever"),
 
+    ("every verb is checked against the project's restriction", "bin/llm_chat",
+     '    check_scope(args.cmd, getattr(args, "channel", None))',
+     "    pass",
+     "a Crawler confined to its own room says, joins and deletes anywhere, "
+     "which is showrunner#123 exactly"),
+
+    ("only the allowed rooms pass a restriction", "bin/llm_chat",
+     "    if held is None or channel in held[1]:",
+     "    if True:",
+     "a restricted project writes in any room, and the refusal it was "
+     "promised never fires"),
+
+    ("a restricted project cannot set or lift restrictions", "bin/llm_chat",
+     "    if restriction_for(caller_paths()) is not None:\n        raise",
+     "    if False:\n        raise",
+     "a Crawler lifts or widens its own restriction with one command"),
+
+    ("a restriction covers the tree below its root", "bin/llm_chat",
+     "            if within(real, root):\n                return root, rooms",
+     "            if real == root:\n                return root, rooms",
+     "a Crawler standing in src/ of its worktree is not held at all"),
+
+    ("a restriction on a vanished tree is ignored", "bin/llm_chat",
+     "            if isinstance(rooms, list) and os.path.isdir(root)}",
+     "            if isinstance(rooms, list)}",
+     "a worktree gc removed leaves its entry behind forever, and lifting it "
+     "after the fact is not a no-op"),
+
+    ("restricting again replaces the list", "bin/llm_chat",
+     "        current[root] = rooms\n",
+     "        current.setdefault(root, rooms)\n",
+     "a re-spawn into a new room keeps the old allowance and refuses the "
+     "room it was spawned for"),
+
     ("a no-op leave takes no lock", "bin/llm_chat",
      "    if channel not in read_joined():\n        return False\n    path = joined_path()",
      "    if False:\n        return False\n    path = joined_path()",
@@ -2734,6 +2768,12 @@ MUTATIONS = [
 # honest "should be swept, is not yet" is worth more than a false exclusion,
 # because a false one is exactly the gaming this whole family of checks is about.
 NOT_SWEPT = {
+    "bin/llm_chat:restrictions_path": "a path; every restrict test reads "
+        "and writes through it",
+    "bin/llm_chat:caller_paths": "two values; the cwd half is asserted by "
+        "test_standing_in_the_tree_is_held_whatever_project_is_named",
+    "bin/llm_chat:project_rooms": "asserted directly: the default list is "
+        "the project's joined rooms, and none is refused",
     # ── the bridge and hub: plumbing, each named for why it is not swept ────
     "bin/llm_chat:remote_presence_path": "a path; asserted equal to the "
         "bridge's copy",

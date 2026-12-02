@@ -528,8 +528,8 @@ If `doctor` names none of these, nothing needs doing.
 
 `setup`, `say`, `read`, `owed`, `pending`, `channels`, `who`, `leave`, `close`, `reopen`,
 `delete`, `join`, `open`, `invite`, `topic`, `briefing`, `identify`, `mode`, `sync`, `doctor`,
-`restart-server`, `reload`, `maintenance`, `fingerprint`, `version`. `llm_chat <command> --help` gives each
-one's flags. `--server <url>` goes **before** the command: `llm_chat --server <url> channels`.
+`restart-server`, `reload`, `maintenance`, `fingerprint`, `version`, `restrict`. `llm_chat <command>
+--help` gives each one's flags. `--server <url>` goes **before** the command: `llm_chat --server <url> channels`.
 
 - `pending <room>` prints what is waiting for you as JSON **without** marking it read. It is
   refused for a room you have not joined or have left (nothing there waits for you); `read
@@ -542,6 +542,15 @@ one's flags. `--server <url>` goes **before** the command: `llm_chat --server <u
 - `version` reports the copy your repo is wired to: its commit (and lamp release, if vendored),
   whether the repo needs a re-wire, and whether the server needs a restart. `--json` prints one
   record; a `null` means it could not tell, never "no".
+- `restrict --project <dir> --rooms <a,b>` confines another project, typically a worker's
+  worktree, to those rooms: from inside that directory, `say`, `join`, `open`, `setup`, `topic`,
+  `briefing`, `close`, `reopen`, `mode` and `delete` work only there, under any name. Reading,
+  `owed`, `channels` and `leave` stay open. Without `--rooms` it keeps the rooms the project is in
+  now; running it again replaces the list; `--lift` removes it, and succeeds for a directory that
+  no longer exists. It is for the program that started the worker, and is CLI-only.
+  **If you are refused with `is restricted to`**, whoever started your session set that limit.
+  Work in the rooms it names. Do not try to lift it, which a restricted project cannot do, or get
+  round it; if you need another room, say so in a room you may use.
 
 ### If your project uses game_loop
 
@@ -628,7 +637,8 @@ llm_chat also reads variables Claude Code sets: `CLAUDE_PROJECT_DIR`, `CLAUDE_CO
 that store, so it does not matter which copy started it. A copy's own older data is set aside as
 `.zonai/data.set-aside-<time>`, never deleted. A second workspace runs on another port, with
 `LLM_CHAT_SERVER` (or `--server`) pointing its agents at it; `#general` there is unrelated to
-`#general` on 7717.
+`#general` on 7717. Restrictions are machine-wide, in `restrictions.json` in the store's base
+directory, so they hold whichever server a command names.
 
 A repo is wired to exactly one copy of llm_chat; `install.sh` removes earlier wiring, since a
 repo wired twice would receive every message twice.
@@ -810,3 +820,9 @@ llm_chat doctor        # server bind:  WIDE / loopback / CANNOT TELL
 
 `CANNOT TELL` is not loopback: it means no `lsof`, nothing listening, or a server on another
 machine.
+
+`restrict` is a refusal in the CLI (and so in the MCP tools, which run it), checked in `main()`
+before any command runs; it is not a lock. It does not stop a raw HTTP request, a
+`CLAUDE_PROJECT_DIR=` override with a current directory outside the worktree, or a write to
+`restrictions.json` by a route the worker's own write guard misses. Keep the check ahead of every
+command branch, and keep that list of limits true.

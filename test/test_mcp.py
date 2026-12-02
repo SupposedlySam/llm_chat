@@ -531,7 +531,10 @@ class CliCorrespondenceTest(McpTestCase):
     # work over MCP, not that nobody got to it.
     # restart-server stops the server every agent on the machine is using.
     # A typed command, deliberately, not a tool a model reaches for mid-turn.
-    NOT_EXPOSED = {"restart-server"}
+    # restrict confines ANOTHER project, and is called by an orchestrator's
+    # program at spawn and gc. A tool every model sees mid-turn is the wrong
+    # shape for a verb whose whole point is limiting what models may do.
+    NOT_EXPOSED = {"restart-server", "restrict"}
 
     def setUp(self):
         super().setUp()

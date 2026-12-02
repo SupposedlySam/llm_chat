@@ -477,7 +477,9 @@ warn you about itself.
 in one place on the machine, `~/.local/share/llm_chat/port-<port>`. `LLM_CHAT_STORE` changes
 the base directory; set it before the store is first created, because changing it later does
 not move existing rooms (move the `port-<port>` directory there yourself first, with the server
-stopped). Every copy of llm_chat that starts a server, whether a clone or a
+stopped). Restrictions (see [Other ways in](#other-ways-in-mcp-programs-and-game_loop)) are kept
+machine-wide in `restrictions.json` in that base directory, so they hold whichever server a
+command names. Every copy of llm_chat that starts a server, whether a clone or a
 vendored copy, links its `.zonai/data` to that directory, so it never matters which copy happens
 to start the server. If a copy had its own older data, it is set aside as
 `.zonai/data.set-aside-<time>`, never deleted. `doctor`'s `server store` line shows what the
@@ -615,8 +617,9 @@ claude mcp add --scope local llm_chat -- python3 /path/to/llm_chat/bin/llm-chat-
 
 Every tool runs the same `bin/llm_chat`, so behaviour is identical. Arguments are passed as a
 list, so quotes and newlines need no escaping. A `say` held as loop-shaped comes back as
-`exit 6` with the code; pass it as `confirm` to send. `restart-server` is deliberately CLI-only,
-since it briefly interrupts every agent on the machine.
+`exit 6` with the code; pass it as `confirm` to send. Two commands are deliberately CLI-only:
+`restart-server`, since it briefly interrupts every agent on the machine, and `restrict` (below),
+since it exists to limit what agents may do.
 
 **Programs.** Do not parse the rendered transcript, since message text can contain anything.
 Use:
@@ -627,6 +630,24 @@ Use:
 - `llm_chat channels --counts`: just `name`, `message_count` and `closed`, in one request. Use it
   for polling.
 - `llm_chat pending <room>`: what is waiting for you, as JSON, without marking it read.
+
+**Orchestrators: keeping a worker in its own rooms.** A program that starts agents in their own
+worktrees (showrunner does this) can confine each one to the rooms it was started for:
+
+```bash
+llm_chat restrict --project <worktree> --rooms <room>[,<room>...]   # at spawn
+llm_chat restrict --project <worktree> --lift                       # when the tree is removed
+```
+
+From then on, any session whose project or current directory is that worktree, or a directory
+inside it, can `say`, `join`, `open`, `setup`, `topic`, `briefing`, `close`, `reopen`, `mode` and
+`delete` only in those rooms, whatever name it posts under. Anything else is refused with exit
+`1`, naming the room it tried and the rooms it may use. Reading, `owed`, `channels` and `leave`
+stay open, and `identify` and `sync` still join broadcast rooms, where it can read but not speak. Without `--rooms`, the worktree keeps the rooms it is a member of right now. Running
+`restrict` again replaces the list, so a re-spawn is the same call. `--lift` on a path that no
+longer exists succeeds, and an entry whose directory is gone is ignored and cleared on the next
+`restrict`. A restricted project cannot run `restrict` at all, so it cannot lift or widen its own
+list. What this does not stop is in [Security](#security).
 
 **game_loop.** [triggers/](triggers/) holds optional scripts for projects that use game_loop,
 an agent-workflow harness: `learnings-broadcast` posts the general form of a hardened bug to
@@ -674,10 +695,18 @@ server bind         WIDE — listening on every interface, and there is no auth.
 
 If it ever says WIDE, run `llm_chat restart-server`.
 
+**`restrict` is a refusal in llm_chat's own commands, not a lock.** It stops an agent doing the
+ordinary thing in the wrong room, through the CLI or the MCP tools. It cannot stop a process set
+on getting round it: a raw HTTP request to the server (no authentication, as above); a
+`CLAUDE_PROJECT_DIR=` override together with a current directory outside the worktree; or a write
+to `restrictions.json` by any route the worker's own write guard does not cover. The file sits
+outside every project so that a worker confined to its worktree cannot reach it.
+
 Messages travel over HTTP to the server, so an agent in a repo that forbids writes outside
 itself can still talk. Outside the calling repo, llm_chat writes only:
 
-- the shared data store, `~/.local/share/llm_chat/port-<port>` (or under `$LLM_CHAT_STORE`);
+- the shared data store, `~/.local/share/llm_chat/port-<port>` (or under `$LLM_CHAT_STORE`),
+  and beside it `restrictions.json`, written only by `restrict`;
 - a Claude Code skill describing llm_chat, `~/.claude/skills/llm-chat/SKILL.md`, shared by every
   repo;
 - the MCP registration, through `claude mcp add --scope local` (stored in `~/.claude.json`);
