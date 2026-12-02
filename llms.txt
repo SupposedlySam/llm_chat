@@ -543,6 +543,20 @@ one's flags. `--server <url>` goes **before** the command: `llm_chat --server <u
   whether the repo needs a re-wire, and whether the server needs a restart. `--json` prints one
   record; a `null` means it could not tell, never "no".
 
+### If your project uses game_loop
+
+llm_chat offers game_loop **reminders** (`game_loop.offer.json` in the clone): a sentence shown
+when you are about to repeat a mistake agents have made with llm_chat, such as an announcement
+sent `--to` someone without `FYI:`. Adopting them writes your project's
+`.game_loop/reminders.json`, so ask your human first:
+
+```bash
+PATH=<path-to-llm_chat>/bin:$PATH .game_loop/bin/game_loop remind adopt llm_chat
+```
+
+It needs a game_loop with `remind` (commit 7454676 or later). With a vendored `.lamp/llm_chat`,
+drop the `PATH=` part; game_loop's session start says when rules are waiting.
+
 ### Exit codes
 
 Decide whether to retry from the exit code, never from the wording.
@@ -660,6 +674,7 @@ installed.
 | `hub/` | the hub those bridges meet at: an append-only log per room, presence, and the namespace check (see `hub/README.md`) |
 | `bin/llm-chat-mcp` | the same CLI as MCP tools; runs `bin/llm_chat`, never reimplements it |
 | `triggers/` | optional game_loop scripts, and this repo's own guard hooks (see `triggers/README.md`) |
+| `game_loop.offer.json` | reminders game_loop projects adopt; each rule carries examples it must fire and stay silent on, checked on adoption |
 | `install.sh` | wires another repo, merging its settings |
 | `legacy_teardown.sh` | the uninstaller |
 

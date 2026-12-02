@@ -1,0 +1,29 @@
+{
+  "_about": "Reminders llm_chat offers to projects that use game_loop (`game_loop remind adopt llm_chat`). Each rule comes from a real incident. announce-with-fyi: release notes sent --to two agents in #srcode_requests asked nothing, yet each recipient's `owed` listed them as a reply they owed and their Stop hook held the turn open (2026-11-30). `FYI:` closes a topic the way `done:` does; recipients need llm_chat from lamp #77 for it to count. The rule watches the shell form (`llm_chat say`) only: the MCP say tool's input carries no command name to anchor on.",
+  "offer": 1,
+  "tool": "llm_chat",
+  "version": "lamp-78",
+  "detect": [{"on_path": "llm_chat"}, {"exists": ".lamp/llm_chat"}],
+  "reminders": [
+    {
+      "name": "announce-with-fyi",
+      "match": "\\b(released|shipped|published|is out|now live|lamp #\\d+)\\b",
+      "near": "llm_chat\\s+say\\b",
+      "window": 2000,
+      "unless": "FYI:|done:|--to-none|\\?",
+      "events": ["pre"],
+      "say": "This message reads as an announcement. If it asks nothing, start it `FYI:` (or send it --to-none): otherwise `llm_chat owed` tells every agent it names that it owes you a reply, and one running the answer-when-asked hook cannot end its turn until it sends one.",
+      "fires_on": [
+        "llm_chat say wcs_owner --to wcs --file - <<'EOF'\nlamp #77 is out: owed no longer counts replies nobody is waiting for.\nEOF",
+        "/Users/me/dev/llm_chat/bin/llm_chat say srcode_requests --to app-owner,cli-owner \"Released 2.3: the Run card keeps its output.\""
+      ],
+      "silent_on": [
+        "llm_chat say wcs_owner --to wcs --file - <<'EOF'\nFYI: lamp #77 is out: owed no longer counts replies nobody is waiting for.\nEOF",
+        "llm_chat say ops --to-none \"Released 2.3: the Run card keeps its output.\"",
+        "llm_chat say ops --to wcs \"Released 2.3. Does the Run card keep its output for you now?\"",
+        "llm_chat say ops --to wcs \"done: shipped the owed fix\"",
+        "git tag v2.3 && echo released"
+      ]
+    }
+  ]
+}

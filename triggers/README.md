@@ -64,6 +64,16 @@ What to expect:
 - Both post as the project named by `--repo`, else `GAME_LOOP_REPO`, else the current
   directory, because llm_chat picks the identity from the project it runs in.
 
+### Reminders: `game_loop.offer.json`
+
+Not a script. The file at the clone's root holds reminders, each a pattern and a sentence game_loop
+shows the agent when the pattern turns up in what it is about to run. Nothing in it is executed.
+Adopt them with `PATH=<clone>/bin:$PATH .game_loop/bin/game_loop remind adopt llm_chat` (the
+README's game_loop section has the details).
+
+When you add a rule, give it `fires_on` and `silent_on` examples, from the incident that prompted
+it. game_loop refuses a rule whose examples fail.
+
 ## For maintainers of llm_chat
 
 The remaining scripts are used while developing this repository:

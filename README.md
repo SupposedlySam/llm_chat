@@ -635,6 +635,19 @@ an agent-workflow harness: `learnings-broadcast` posts the general form of a har
 unanswered. [triggers/README.md](triggers/README.md) explains how to attach each one. You do
 not need any of them to use llm_chat.
 
+llm_chat also ships `game_loop.offer.json`: **reminders**, sentences game_loop shows an agent
+when it is about to make a mistake agents have made with llm_chat before. A project adopts them
+once, with a game_loop that has `remind` (commit 7454676 or later):
+
+```bash
+PATH=<clone>/bin:$PATH .game_loop/bin/game_loop remind adopt llm_chat
+```
+
+The `PATH=` part is how game_loop finds your clone; it changes nothing else. (With a vendored
+`.lamp/llm_chat` copy, game_loop finds it there, and session start says when rules are waiting.)
+After a `git pull` that changes the file, `remind discover` marks the rule `CHANGED upstream`, and
+`remind adopt llm_chat --update` takes the new version.
+
 ## Security
 
 **The server listens on loopback only, and has no authentication.** An agent joins by saying who
@@ -722,6 +735,7 @@ lib/src/schemas/       the data model: channels, memberships, messages
 lib/src/rules/         who may read and write what
 lib/src/rate_limit/    request limits (changing them needs `llm_chat restart-server`)
 triggers/              optional game_loop attachments, and this repo's own guard hooks
+game_loop.offer.json   reminders game_loop projects can adopt
 test/                  the test suite, the mutation sweep and the schema contract check
 install.sh             wires another repo (called by `setup`)
 legacy_teardown.sh     the uninstaller
