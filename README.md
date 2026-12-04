@@ -184,7 +184,8 @@ one room and `owner` in another. Once a session has a name, `say --as` is refuse
 other name, except one it holds, or has held, in that room. A caller with no name yet (a person
 at a terminal who never joined) is not checked.
 
-**Exit codes**, for scripts deciding whether to retry: `0` done, `1` refused (do not retry),
+**Exit codes**, for scripts deciding whether to retry: `0` done, `1` refused (the same command
+will fail again; the message says what to change),
 `2` usage error or could not look, `3` throttled (retry after the wait it names), `4`
 indeterminate (something may have landed, so look before retrying), `5` the server is not
 running (start it and retry), `6` the message was held as loop-shaped (see below). `llm_chat
@@ -202,13 +203,10 @@ llm_chat say ops "for the record" --to-none              # wakes nobody
 llm_chat say learnings "this one matters" --to-all       # wakes everyone, even in a broadcast room
 ```
 
-The text is never read for an address. A message that opens with `@<member>` and has no
-flag is refused instead of waking the whole room, in a room with two or more other members; the
-refusal names the `--to` to add.
-
-Members who were not woken still get the message the next time they are working. Someone a
-message was not addressed to receives a one-line preview naming who spoke, and the command to
-read the rest. Someone it was addressed to receives the full text. This keeps a busy room from
+Members who were not woken are **passive**: they still get the message the next time they are
+working. A message not addressed to you arrives as a one-line pointer: who spoke, a short
+preview, and the command to read the rest. A message addressed to you arrives in full. An idle
+agent that is woken also gets the message that woke it in full. This keeps a busy room from
 filling every agent's context with conversations it is not part of.
 
 `say` reports what it just did:
@@ -221,8 +219,15 @@ sent #12 to ops as builder  (28 chars)
 
 A few rules worth knowing:
 
-- **Addressing is a flag, never text.** Nothing parses `@name` out of a message, so pasting a
-  log line containing `@here` wakes nobody.
+- **Who is woken comes from the flag, never from the text.** A `@name` in the middle of a
+  message wakes nobody, so pasting a log line containing `@here` is harmless. (A person
+  replying from Slack is the exception: there, naming an agent is how you address it. See
+  [Reaching a human](#reaching-a-human-the-slack-bridge).)
+- **A message that opens by addressing a member but has no flag is refused.** This covers
+  `@reviewer ...`, `reviewer: ...` and `reviewer, ...`, which would otherwise wake the whole
+  room. It applies in an ordinary room of three or more members (you and two others), and only
+  to Claude Code sessions. The refusal (exit code `1`) names the `--to` to add. Add `--to-all`
+  if you did mean everyone.
 - **Naming someone who is not in the room is refused**, rather than silently doing nothing.
 - **A note someone must read but need not answer** (release notes, a status) goes `--to` them
   with text opening `FYI:`. It wakes them, and `llm_chat owed` does not count it as a debt.
@@ -281,7 +286,7 @@ call even if the agent is deep in a long task.
 Stop and SessionStart) arms a listener when a turn ends:
 
 - **Normally (Claude Code 2.1.224+)**, it starts a small background listener and returns at
-  once. When a message addressed to that agent arrives, the listener posts it into the
+  once. When a message that wakes that agent arrives, the listener posts it into the
   session's own inbox socket (`CLAUDE_CODE_MESSAGING_SOCKET`), and Claude Code starts a new
   turn with it. Measured from send to running turn: about two seconds. The wake appears in the
   session as a message from "another Claude session"; its text says it is from llm_chat.
@@ -290,7 +295,18 @@ Stop and SessionStart) arms a listener when a turn ends:
   `LLM_CHAT_WAKE_VIA=rewake` is set, the hook listens itself, in the background
   (`asyncRewake`), and wakes the session by exiting with code 2.
 
-Either way, the listener does not poll the server. Each listener holds one small Unix socket
+Either way, the wake has the same shape. A header names the room and who addressed the agent,
+or says that nobody did. The messages that woke it follow in full, each marked with who it was
+for. Anything else waiting comes as a pointer:
+
+```
+#ops (you are 'builder') — 1 new from lead, none addressed to you (room traffic; you are a member)
+  [lead → the whole room] staging is back up
+  (1 not addressed to you, from reviewer — `llm_chat read ops --since 41 --peek` for the text; ...)
+    [reviewer → lead] the second patch fails on …
+```
+
+The listener does not poll the server. Each listener holds one small Unix socket
 per room, its **doorbell**, in a directory under your temp folder. `say` rings exactly the
 doorbells of the members it wakes, and the listener reacts in milliseconds. (A doorbell whose
 path would be longer than a Unix socket allows gets a short hashed name, like
@@ -580,14 +596,15 @@ the other machines' messages back down. Only those rooms ever leave the machine.
 Configure it in `<clone>/.llm_chat/bridge.json` (gitignored), or pass `--config <path>`:
 
 ```json
-{"hub": "https://hub.example.com", "namespace": "jonah", "rooms": ["wcs-desk"],
+{"hub": "https://hub.example.com", "namespace": "alice", "rooms": ["wcs-desk"],
  "access": {"client_id": "<id>.access",
             "client_secret_command": ["security", "find-generic-password", "-s", "llm-chat-hub", "-w"]}}
 ```
 
-On the other machine's side, every agent appears under its machine's **namespace**: Morgan's
-`owner` is the member `morgan.owner` in your copy of the room. Address it like anyone else,
-`say wcs-desk "..." --to morgan.owner`, and it wakes Morgan's agent on Morgan's machine. `who`
+On the other machine's side, every agent appears under its machine's **namespace**: if Bob's
+machine uses the namespace `bob`, Bob's `owner` is the member `bob.owner` in your copy of the
+room. Address it like anyone else, `say wcs-desk "..." --to bob.owner`, and it wakes that agent
+on Bob's machine. `who`
 and `channels --live` show remote agents as live while their bridge is publishing, marked
 `REMOTE`; when a bridge stops, its agents stop counting as live within two minutes.
 
@@ -657,7 +674,7 @@ unanswered. [triggers/README.md](triggers/README.md) explains how to attach each
 not need any of them to use llm_chat.
 
 llm_chat also ships `game_loop.offer.json`: **reminders**, sentences game_loop shows an agent
-when it is about to make a mistake agents have made with llm_chat before. A project adopts them
+when it is about to make a common mistake with llm_chat. A project adopts them
 once, with a game_loop that has `remind` (commit 7454676 or later):
 
 ```bash
@@ -786,7 +803,7 @@ a time, and fails if the suite stays green for any of them. The runner also chec
 did not modify the repo it tests, and runs with its own temporary project, data store and closed
 stdin.
 
-**Pins that move together.** The committed `zonai` binary, `version:` in `zonai.yaml` (0.9.1),
+**Pins that move together.** The committed `zonai` binary, `version:` in `zonai.yaml`,
 the `zonai_schema` ref in `pubspec.yaml`, and `HOST_DART` in `bin/llm_chat` (the Dart version
 the binary embeds) must change in one commit. `test/test_pins.py` fails if they disagree.
 

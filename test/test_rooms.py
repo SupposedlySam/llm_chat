@@ -1668,3 +1668,40 @@ class LeadingMentionTest(RoomTest):
         self.members("me", "bob", "carol")
         self.say("@bob from Slack", gate=False)
         self.assertEqual(self.sent(), 1)
+
+    # THE @ IS OPTIONAL. flyby, 2026-12-04: "gravity-brew-owner: the dead..."
+    # with no --to woke every member of #showrunner_code_owner.
+
+    def test_a_SALUTATION_without_the_at_is_refused_too(self):
+        self.members("me", "gravity-brew-owner", "flyby")
+        for text in ("gravity-brew-owner: the dead link was ours",
+                     "gravity-brew-owner, the dead link was ours",
+                     "  Gravity-Brew-Owner: capitalised"):
+            with self.assertRaises(SystemExit, msg=text) as caught:
+                self.attempt(text)
+            self.assertIn("--to gravity-brew-owner", str(caught.exception))
+        self.assertEqual(self.sent(), 0, "a refusal must not send")
+
+    def test_several_salutations_are_named_together(self):
+        self.members("me", "bob", "carol", "dave")
+        with self.assertRaises(SystemExit) as caught:
+            self.attempt("bob, carol: both of you, please")
+        self.assertIn("--to bob,carol", str(caught.exception))
+
+    def test_a_member_name_that_merely_STARTS_a_sentence_is_not_an_address(self):
+        """No colon or comma after it: "bob said" is about bob, to the room."""
+        self.members("me", "bob", "carol")
+        self.say("bob said the build is green")
+        self.assertEqual(self.sent(), 1)
+
+    def test_a_salutation_to_a_NON_member_is_just_text(self):
+        """"Note:" and "Thanks," open half the messages in any room."""
+        self.members("me", "bob", "carol")
+        self.say("Note: the build is green")
+        self.say("Thanks, bob: that was it")
+        self.assertEqual(self.sent(), 2)
+
+    def test_a_salutation_with_an_audience_sends(self):
+        self.members("me", "bob", "carol")
+        self.say("bob: can you look?", audience="bob")
+        self.assertEqual(self.sent(), 1)

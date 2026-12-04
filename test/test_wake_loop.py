@@ -217,7 +217,7 @@ class WakeLoopTest(unittest.TestCase):
         converts into a wake-up in the same session."""
         self.mod.addressed = lambda channel, entry: {"wakes_me": True,
                                                      "messages": []}
-        self.mod.poll = lambda channel, entry: "[other] wake up"
+        self.mod.poll = lambda channel, entry: [{"seq": 1, "from": "other", "text": "wake up", "audience": None}]
         self.mod.time = NoSleep()
         err = io.StringIO()
         with redirect_stderr(err):
@@ -283,7 +283,7 @@ class WakeLoopTest(unittest.TestCase):
                        "room": {"identity": "me", "server": "http://127.0.0.1:1"}}, f)
         self.mod.addressed = lambda channel, entry: (
             {"wakes_me": True, "messages": []} if channel == "room" else None)
-        self.mod.poll = lambda channel, entry: "[other] wake up"
+        self.mod.poll = lambda channel, entry: [{"seq": 1, "from": "other", "text": "wake up", "audience": None}]
         self.mod.time = NoSleep()
         err = io.StringIO()
         with redirect_stderr(err):
@@ -402,7 +402,7 @@ class WakeLoopTest(unittest.TestCase):
         and cannot displace an answer to another."""
         self.mod.addressed = lambda channel, entry: {"wakes_me": True,
                                                      "messages": []}
-        self.mod.poll = lambda channel, entry: "[other] hi"
+        self.mod.poll = lambda channel, entry: [{"seq": 1, "from": "other", "text": "hi", "audience": None}]
         self.mod.time = NoSleep()
         recorded = []
         real = self.mod.record_exit

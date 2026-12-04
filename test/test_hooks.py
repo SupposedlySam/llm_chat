@@ -1092,11 +1092,26 @@ class WakeTest(HookTestCase):
         self.assertIsNone(self.mod.poll("room", {"identity": "me",
                                                  "server": "http://127.0.0.1:1"}))
 
-    def test_polling_returns_the_waiting_text(self):
-        self.mod.subprocess = FakeSubprocess("[other] wake up")
+    def test_polling_returns_the_waiting_records(self):
+        self.mod.subprocess = FakeSubprocess(
+            '[{"seq": 4, "from": "other", "text": "wake up"}]')
         self.assertEqual(self.mod.poll("room", {"identity": "me",
                                                 "server": "http://127.0.0.1:1"}),
-                         "[other] wake up")
+                         [{"seq": 4, "from": "other", "text": "wake up"}])
+
+    def test_polling_asks_for_records_not_the_transcript(self):
+        """The rendered transcript cannot be split into what woke you and what
+        went past; the records can."""
+        fake = FakeSubprocess("[]")
+        self.mod.subprocess = fake
+        self.assertIsNone(self.mod.poll("room", {"identity": "me",
+                                                 "server": "http://127.0.0.1:1"}))
+        self.assertIn("--json", fake.run.calls[0])
+
+    def test_an_unparseable_read_is_nothing_rather_than_a_crash(self):
+        self.mod.subprocess = FakeSubprocess("Traceback: oops")
+        self.assertIsNone(self.mod.poll("room", {"identity": "me",
+                                                 "server": "http://127.0.0.1:1"}))
 
     def test_an_incomplete_room_record_is_skipped(self):
         self.assertIsNone(self.mod.poll("room", {"identity": None,

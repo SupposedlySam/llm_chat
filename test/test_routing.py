@@ -738,7 +738,9 @@ class WakeHeaderTest(unittest.TestCase):
         import io as _io
         from contextlib import redirect_stderr
         self.mod.addressed = lambda channel, entry: info
-        self.mod.poll = lambda channel, entry: "[alice] your build is green"
+        self.mod.poll = lambda channel, entry: [
+            {"seq": 1, "from": "alice", "text": "your build is green",
+             "audience": None}]
 
         class NoSleep:
             @staticmethod
@@ -763,11 +765,11 @@ class WakeHeaderTest(unittest.TestCase):
 
     def test_it_says_who_addressed_you(self):
         text = self.wake_text({"wakes_me": True,
-                               "messages": [{"from": "alice",
+                               "messages": [{"seq": 1, "from": "alice",
                                              "wakes_me": True,
                                              "addressed_me": True}]})
         self.assertIn("alice addressed you", text)
-        self.assertIn("your build is green", text)
+        self.assertIn("[alice → the whole room] your build is green", text)
 
     def test_room_traffic_that_WAKES_you_is_not_said_to_ADDRESS_you(self):
         """game-loop-owner, 2026-11-25: five wake-ups in
@@ -864,6 +866,52 @@ class WhoAddressedTest(unittest.TestCase):
         info = {"messages": [{"from": "bob", "addressed_me": True},
                              {"from": "alice", "addressed_me": True}]}
         self.assertEqual(waker.who_addressed(info), "alice, bob")
+
+
+class WakeBodyTest(unittest.TestCase):
+    """flyby, 2026-12-04: a room-wide message woke it, and the same wake gave
+    seq 70 — gravity-brew-owner to showrunner-code-owner — in full. What woke
+    you arrives whole; what merely went past arrives as a pointer."""
+
+    ROOM_WIDE = {"seq": 71, "from": "sco", "audience": None,
+                 "text": "gravity-brew-owner: the dead link was ours"}
+    SIDE_TALK = {"seq": 70, "from": "gbo", "audience": "sco",
+                 "text": "Report from gravity-brew-owner " + "x" * 300}
+
+    def info(self, *woke):
+        return {"messages": [{"seq": s, "wakes_me": True} for s in woke]
+                + [{"seq": 70, "wakes_me": False}]}
+
+    def test_what_woke_you_is_whole_and_says_who_it_was_for(self):
+        body = waker.render_waiting("room", "me", self.info(71),
+                                    [self.SIDE_TALK, self.ROOM_WIDE])
+        self.assertIn("[sco → the whole room] gravity-brew-owner: the dead "
+                      "link was ours", body)
+
+    def test_a_message_to_SOMEONE_ELSE_is_a_pointer_not_the_text(self):
+        body = waker.render_waiting("room", "me", self.info(71),
+                                    [self.SIDE_TALK, self.ROOM_WIDE])
+        self.assertNotIn("x" * 150, body)
+        self.assertIn("1 not addressed to you, from gbo", body)
+        self.assertIn("[gbo → sco] Report from", body)
+
+    def test_the_pointer_names_a_read_that_still_works(self):
+        """This read consumed them, so plain `read` would say nothing new."""
+        body = waker.render_waiting("room", "me", self.info(71),
+                                    [self.SIDE_TALK, self.ROOM_WIDE])
+        self.assertIn("`llm_chat read room --since 69 --peek`", body)
+
+    def test_a_message_the_peek_never_saw_is_not_upgraded(self):
+        """Arrived between `pending` and `read`: understating costs a read."""
+        late = {"seq": 72, "from": "gbo", "audience": "sco", "text": "late"}
+        body = waker.render_waiting("room", "me", self.info(71),
+                                    [self.ROOM_WIDE, late])
+        self.assertIn("1 not addressed to you, from gbo", body)
+
+    def test_a_message_to_you_reads_as_to_you(self):
+        mine = {"seq": 5, "from": "bob", "audience": "me,carol", "text": "hi"}
+        body = waker.render_waiting("room", "me", self.info(5), [mine])
+        self.assertEqual(body, "[bob → you and carol] hi")
 
 
 class WakeHeaderTextTest(unittest.TestCase):

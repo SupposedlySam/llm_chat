@@ -777,15 +777,77 @@ def wake_header(channel, identity, info):
     return header
 
 
+MAX_PASSIVE_PREVIEW = 100      # the delivery hook's preview length, kept equal
+
+
+def describe_audience(audience, identity):
+    """Who a message was for, as the wake shows it. Never blank: the reader
+    of a wake has to tell "to you" from "to the whole room" at a glance."""
+    if audience is None:
+        return "the whole room"
+    if audience == "*":
+        return "everyone"
+    if audience == "-":
+        return "nobody"
+    names = audience.split(",")
+    if identity in names:
+        others = [n for n in names if n != identity]
+        return "you" + (f" and {', '.join(others)}" if others else "")
+    return ", ".join(names)
+
+
+def render_waiting(channel, identity, info, waiting):
+    """Full text for what woke you; one line each for the rest.
+
+    flyby, 2026-12-04: a room-wide message woke it, and the same wake handed
+    over seq 70 — gravity-brew-owner to showrunner-code-owner — in full. The
+    delivery hook already gives a message not addressed to you as a pointer;
+    the waker printed the whole `read`, so one message that woke you upgraded
+    every other pending message to full text.
+
+    What woke you comes from `pending` (`info`), which knows the room's
+    default; a message that arrived after that peek is not in it and counts
+    as not waking you. Understating costs a read, overstating the context.
+    """
+    woke = {m.get("seq") for m in info.get("messages") or []
+            if m.get("wakes_me")}
+    full = [m for m in waiting if m.get("seq") in woke]
+    passive = [m for m in waiting if m.get("seq") not in woke]
+    lines = []
+    for m in full:
+        to = describe_audience(m.get("audience"), identity)
+        lines.append(f"[{m.get('from', '?')} → {to}] {m.get('text') or ''}")
+    if passive:
+        who = ", ".join(sorted({m.get("from", "?") for m in passive}))
+        # --since, from the same reasoning as the delivery hook: this read has
+        # already consumed them, so plain `read` says "nothing new", and
+        # `--all` costs the whole room to recover a handful.
+        seqs = [m.get("seq") for m in passive if isinstance(m.get("seq"), int)]
+        bound = ("--since %d" % (min(seqs) - 1)) if seqs else "--all"
+        lines.append(f"({len(passive)} not addressed to you, from {who} — "
+                     f"`llm_chat read {channel} {bound} --peek` for the text; "
+                     f"plain `read` will say nothing new, because this wake "
+                     f"already consumed them)")
+        for m in passive[:3]:
+            text = " ".join((m.get("text") or "").split())
+            if len(text) > MAX_PASSIVE_PREVIEW:
+                text = text[:MAX_PASSIVE_PREVIEW] + "…"
+            to = describe_audience(m.get("audience"), identity)
+            lines.append(f"  [{m.get('from', '?')} → {to}] {text}")
+    return "\n".join(lines)
+
+
 def poll(channel, entry):
-    """Return this channel's waiting text, or None. Advances the cursor."""
+    """Return the messages waiting here, as records, or None. Advances the
+    cursor. Records rather than the rendered transcript, so the wake can
+    split what woke you from what merely went past."""
     identity, server = entry.get("identity"), entry.get("server")
     if not identity or not server:
         return None
     try:
         out = subprocess.run(
             [sys.executable, CLI, "--server", server, "read", channel,
-             "--as", identity],
+             "--as", identity, "--json"],
             capture_output=True, text=True, timeout=8,
         ).stdout.strip()
     except Exception:
@@ -803,9 +865,13 @@ def poll(channel, entry):
         # leaves it where it was. This comment depends on that and is wrong
         # the moment it changes.
         return None
-    if not out or out.startswith("nothing new"):
+    try:
+        waiting = json.loads(out or "[]")
+    except ValueError:
         return None
-    return out
+    if not isinstance(waiting, list) or not waiting:
+        return None
+    return waiting
 
 
 def run_maintenance():
@@ -1384,11 +1450,13 @@ def listen(rooms, box):
             info = addressed(channel, entry)
             if info is None:
                 continue
-            out = poll(channel, entry)
-            if out:
+            waiting = poll(channel, entry)
+            if waiting:
                 header = wake_header(channel, entry["identity"], info)
+                body = render_waiting(channel, entry["identity"], info,
+                                      waiting)
                 blocks.append(header + "\n"
-                              + "\n".join(f"  {ln}" for ln in out.splitlines()))
+                              + "\n".join(f"  {ln}" for ln in body.splitlines()))
         if blocks:
             if box is None:
                 record_exit("woke the session (healthy)")

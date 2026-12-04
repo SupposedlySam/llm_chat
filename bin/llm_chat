@@ -3791,6 +3791,35 @@ def check_loop_shape(server, name, identity, text, audience, chan, roster,
 
 
 LEADING_MENTIONS = re.compile(r"\s*((?:@[a-z0-9._-]+[\s,:;]*)+)")
+# A salutation without the @: "bob: ...", "bob, ...", "bob, carol: ...". The
+# list must END in a colon or comma, which is what makes it an address rather
+# than the first word of a sentence ("bob said ..." does not match).
+LEADING_SALUTATION = re.compile(
+    r"\s*((?:[a-z0-9._-]+\s*,\s*)*[a-z0-9._-]+)\s*[:,]", re.I)
+
+
+def leading_addressees(text, here):
+    """The members `text` opens by addressing, in order, or [].
+
+    The bare form counts only the names BEFORE the first non-member, so
+    "Thanks, bob: ..." is not an address to bob, and "Note: ..." is nothing
+    unless somebody in the room is called note.
+    """
+    opening = LEADING_MENTIONS.match(text or "")
+    if opening:
+        named = [n.rstrip(".") for n in re.findall(r"@([a-z0-9._-]+)",
+                                                    opening.group(1))]
+        return [n for n in dict.fromkeys(named) if n in here]
+    opening = LEADING_SALUTATION.match(text or "")
+    if not opening:
+        return []
+    named = []
+    for n in opening.group(1).split(","):
+        n = n.strip().lower()
+        if n not in here:
+            break
+        named.append(n)
+    return list(dict.fromkeys(named))
 
 
 def check_leading_mention(name, identity, text, audience, chan, roster):
@@ -3800,6 +3829,12 @@ def check_leading_mention(name, identity, text, audience, chan, roster):
     owner ..." with no --to went to the room's default, every member, so a
     third agent "owed" five replies and SRCode showed it as Needs you. The @
     was the intent and the flag is what counts.
+
+    THE @ IS OPTIONAL. flyby, 2026-12-04: #showrunner_code_owner seq 71 opened
+    "gravity-brew-owner: the dead ..." with no --to, woke every member, and
+    flyby — in the room only for a request already finished — was pulled off
+    its work for an answer meant for someone else. A salutation is the same
+    intent as an @, so it gets the same refusal.
 
     REFUSED RATHER THAN INFERRED. Reading the address out of the text would
     route "@bob said..." to bob alone when it was meant for the room, and the
@@ -3815,23 +3850,17 @@ def check_leading_mention(name, identity, text, audience, chan, roster):
     here = {m["identity"] for m in roster if not m.get("done")} - {identity}
     if len(here) < 2:
         return
-    opening = LEADING_MENTIONS.match(text or "")
-    if not opening:
-        return
-    named = [n.rstrip(".") for n in re.findall(r"@([a-z0-9._-]+)",
-                                                opening.group(1))]
-    named = [n for n in dict.fromkeys(named) if n in here]
+    named = leading_addressees(text, here)
     if not named:
         return
     raise SystemExit(
-        "NOT SENT — this opens with %s but gives no audience, so it would "
-        "address\n  everyone in #%s (%d other members) and each of them would "
-        "owe you a reply.\n"
+        "NOT SENT — this opens by addressing %s but gives no audience, so it "
+        "would wake\n  everyone in #%s (%d other members) and each of them "
+        "would owe you a reply.\n"
         "  Only them:     add --to %s\n"
         "  Everyone:      add --to-all\n"
         "  On record, waking nobody:  add --to-none"
-        % (", ".join("@" + n for n in named), name, len(here),
-           ",".join(named)))
+        % (", ".join(named), name, len(here), ",".join(named)))
 
 
 def do_say(server, name, identity, text, audience=None, thread=None,

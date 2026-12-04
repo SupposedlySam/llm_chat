@@ -382,11 +382,60 @@ MUTATIONS = [
      "a note in a broadcast room, whose default wakes nobody, is refused for "
      "a reply-burden it cannot create"),
 
+    ("a salutation without the @ is an address", "bin/llm_chat",
+     '    opening = LEADING_SALUTATION.match(text or "")\n',
+     '    return []\n',
+     "\"bob: ...\" with no --to wakes every member and each owes a reply, "
+     "the slip flyby reported from #showrunner_code_owner seq 71"),
+
+    ("a salutation stops at the first non-member", "bin/llm_chat",
+     "        if n not in here:\n            break\n",
+     "        if n not in here:\n            continue\n",
+     "\"Thanks, bob: ...\" is refused as an address to bob, so ordinary "
+     "openings start costing retries"),
+
+    ("a salutation ignores case", "bin/llm_chat",
+     '[a-z0-9._-]+)\\s*[:,]", re.I)',
+     '[a-z0-9._-]+)\\s*[:,]")',
+     "\"Bob: ...\" at the start of a sentence slips past the guard"),
+
     ("a two-member room's @mention is not refused", "bin/llm_chat",
-     "    if len(here) < 2:\n        return\n    opening = ",
-     "    if len(here) < 1:\n        return\n    opening = ",
+     "    if len(here) < 2:\n        return\n    named = leading_addressees",
+     "    if len(here) < 1:\n        return\n    named = leading_addressees",
      "a message to the only other member is refused, though everyone and "
      "that one member are the same person"),
+
+    ("a wake gives what went past as a pointer", "bin/llm-chat-wake",
+     '    full = [m for m in waiting if m.get("seq") in woke]\n',
+     '    full = list(waiting)\n',
+     "one message that woke you upgrades every other pending message to "
+     "full text, the wake flyby got with seq 70 in it whole"),
+
+    ("a wake says when a message was for the whole room", "bin/llm-chat-wake",
+     '    if audience is None:\n        return "the whole room"\n',
+     '    if audience is None:\n        return "you"\n',
+     "a room-wide message reads as addressed to you, the header flyby "
+     "reported, moved into the body"),
+
+    ("a wake's pointer names a read that still works", "bin/llm-chat-wake",
+     '        bound = ("--since %d" % (min(seqs) - 1)) if seqs else "--all"\n'
+     '        lines.append(f"({len(passive)} not addressed to you',
+     '        bound = ""\n'
+     '        lines.append(f"({len(passive)} not addressed to you',
+     "the pointer says plain `read`, which this wake already consumed, so "
+     "it answers nothing new"),
+
+    ("a wake reads records, not the transcript", "bin/llm-chat-wake",
+     '             "--as", identity, "--json"],\n'
+     '            capture_output=True, text=True, timeout=8,\n'
+     '        ).stdout.strip()\n    except Exception:\n'
+     '        # A chat outage must never break the session. The message',
+     '             "--as", identity],\n'
+     '            capture_output=True, text=True, timeout=8,\n'
+     '        ).stdout.strip()\n    except Exception:\n'
+     '        # A chat outage must never break the session. The message',
+     "the read returns prose, which does not parse, and every wake is "
+     "dropped as nothing waiting"),
 
     ("a woken turn still running is recorded as a landing", "bin/llm-chat-wake",
      '        record_landing("turn-started")\n',
