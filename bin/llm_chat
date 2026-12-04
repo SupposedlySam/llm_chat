@@ -1424,15 +1424,26 @@ def read_joined() -> dict:
     deliberately left every room has an empty file, and falling back then
     would silently re-inherit rooms it just left.
     """
-    for path in (joined_path(), os.path.join(project_state_dir(),
-                                             "joined.json")):
+    own = joined_path()
+    for path in (own, os.path.join(project_state_dir(), "joined.json")):
         if not os.path.isfile(path):
             continue
         try:
             with open(path) as f:
-                return json.load(f)
+                joined = json.load(f)
         except (OSError, ValueError):
             return {}
+        # MARKED, because nobody chose these names (#46). The project file is
+        # what every session in this checkout wrote before session scoping,
+        # so a room listed there may be under a name another live session
+        # still holds. The mark survives the first write's copy, and `join`
+        # replaces the entry without it: only an entry this session has not
+        # re-joined itself stays inherited.
+        if path != own and isinstance(joined, dict):
+            for entry in joined.values():
+                if isinstance(entry, dict):
+                    entry.setdefault("inherited", True)
+        return joined
     return {}
 
 
@@ -3575,9 +3586,56 @@ def warn_if_another_session_holds(name, identity):
     anybody, and turning it into a warning would make the noisy version by
     another route.
     """
+    others = other_holders(name, identity)
+    if not others:
+        return None
+    where = others[0].get("cwd") or "?"
+    note = ("NOTE: sending as %s, and session %s is also in #%s under that "
+            "name\n  (%s). If you did not mean to be %s, you are probably "
+            "running from the\n  wrong directory — identity is resolved from "
+            "the CALLING PROJECT, and a\n  shell that kept its cwd is how a "
+            "message ends up under somebody else's name."
+            % (identity, (others[0].get("sessionId") or "?")[:8], name,
+               where, identity))
+    print(note, file=sys.stderr)
+    return note
+
+
+def refuse_inherited_if_held(name, identity, verb):
+    """Refuse an INHERITED name that another live session holds here (#46).
+
+    The note above stays a note because a name this session recorded itself
+    may be deliberate. An inherited one never is: it came from the
+    checkout's pre-session record, nobody typed it, and the session it
+    belongs to is in the room now. Observed: `join team-room` with no --as
+    re-joined as `job-runner`, `say` posted under it, and the only signal was
+    the NOTE — the transcript could not be edited afterwards.
+
+    Asks the host only for an inherited entry, so an ordinary send pays
+    nothing for it.
+    """
+    entry = read_joined().get(name) or {}
+    if not entry.get("inherited") or entry.get("identity") != identity:
+        return
+    others = other_holders(name, identity)
+    if not others:
+        return
+    raise SystemExit(
+        "refusing to %s #%s as '%s': this session never chose that name. It "
+        "came from\n  this checkout's shared record from before sessions had "
+        "their own, and session\n  %s is in #%s under it now.\n"
+        "  Join as yourself:        llm_chat join %s --as <your name>\n"
+        "  Drop it, posting nothing:  llm_chat leave %s --local\n"
+        "  If '%s' IS you:          add --as %s"
+        % (verb, name, identity, (others[0].get("sessionId") or "?")[:8],
+           name, name, name, identity, identity))
+
+
+def other_holders(name, identity):
+    """Other live sessions the host says joined #name as `identity`."""
     live = live_identities()
     if not live:
-        return None
+        return []
     mine = session_id()
     # NOT KNOWING WHO I AM IS NOT EVIDENCE THAT SOMEBODY ELSE IS HERE, and
     # leaving this out made the check loudest exactly where it knew least. An
@@ -3594,23 +3652,11 @@ def warn_if_another_session_holds(name, identity):
     # scoped to avoid, so they get silence. Closing it needs a way to identify
     # a non-agent caller, which does not exist here.
     if mine is None:
-        return None
+        return []
     here = "joined #%s" % name
-    others = [s for s in live.get(identity, [])
-              if here in (s.get("llm_chat_how") or [])
-              and s.get("sessionId") != mine and checkable(s)]
-    if not others:
-        return None
-    where = others[0].get("cwd") or "?"
-    note = ("NOTE: sending as %s, and session %s is also in #%s under that "
-            "name\n  (%s). If you did not mean to be %s, you are probably "
-            "running from the\n  wrong directory — identity is resolved from "
-            "the CALLING PROJECT, and a\n  shell that kept its cwd is how a "
-            "message ends up under somebody else's name."
-            % (identity, (others[0].get("sessionId") or "?")[:8], name,
-               where, identity))
-    print(note, file=sys.stderr)
-    return note
+    return [s for s in live.get(identity, [])
+            if here in (s.get("llm_chat_how") or [])
+            and s.get("sessionId") != mine and checkable(s)]
 
 
 # THE CONFIRMATION GATE. Two agents left alone thank each other, agree, and
@@ -3884,6 +3930,7 @@ def do_say(server, name, identity, text, audience=None, thread=None,
     # describes a transcript nobody can edit; printed first it is still a
     # chance to stop. It never blocks, so the ordering costs nothing.
     if identity_inferred:
+        refuse_inherited_if_held(name, identity, "post in")
         warn_if_another_session_holds(name, identity)
     chan = get_channel(server, name)
     if chan is None:
@@ -8126,6 +8173,10 @@ def build_parser():
                    help="ask whether you are still needed instead of "
                         "leaving outright — stays a member; a plain leave "
                         "when you are ready finishes it")
+    p.add_argument("--local", action="store_true",
+                   help="drop the room from this session's record only — "
+                        "posts nothing and leaves the server membership alone "
+                        "(for a room inherited under someone else's name)")
 
     p = sub.add_parser("close", help="end a room: transcript kept, nobody "
                                      "woken here again")
@@ -8318,6 +8369,10 @@ def main() -> int:
         return 0
     if args.cmd in ("open", "join"):
         identity = resolve_identity(args.identity, args.channel)
+        if args.identity is None:
+            # Before do_join: remember() rewrites the entry without its
+            # inherited mark, so a join that got through would launder it.
+            refuse_inherited_if_held(args.channel, identity, "join")
         broadcast = getattr(args, "broadcast", False)
         chan = do_join(server, args.channel, identity, args.topic,
                        args.max_messages, announce=(args.cmd == "open"),
@@ -8395,8 +8450,23 @@ def main() -> int:
         print(invite(args.channel, chan.get("topic"), server))
         return 0
 
+    if args.cmd == "leave" and args.local:
+        # THIS SESSION'S RECORD ONLY (#46): no goodbye posted, no membership
+        # touched. `leave` acts as the recorded name, so for a room inherited
+        # under another live session's name it would post as them and end
+        # their membership — keeping the room was the only safe move, and
+        # doctor kept warning about it.
+        if forget(args.channel):
+            print(f"forgot #{args.channel} in this session's record — nothing "
+                  f"posted, server membership unchanged")
+        else:
+            print(f"#{args.channel} is not in this session's record — "
+                  f"nothing to forget")
+        return 0
     identity = identity_for(args.channel, getattr(args, "identity", None),
                             rejoining=args.cmd == "say")
+    if args.cmd == "leave" and getattr(args, "identity", None) is None:
+        refuse_inherited_if_held(args.channel, identity, "leave")
     if args.cmd == "say":
         args.text = message_text(args)
         rejoined = do_say(server, args.channel, identity, args.text,

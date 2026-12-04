@@ -1136,16 +1136,55 @@ MUTATIONS = [
 
     ("the collision is scoped to THIS ROOM", "bin/llm_chat",
      '    here = "joined #%s" % name\n'
-     "    others = [s for s in live.get(identity, [])\n"
-     "              if here in (s.get(\"llm_chat_how\") or [])",
+     "    return [s for s in live.get(identity, [])\n"
+     "            if here in (s.get(\"llm_chat_how\") or [])",
      '    here = "joined #%s" % name\n'
-     "    others = [s for s in live.get(identity, [])\n"
-     "              if True",
+     "    return [s for s in live.get(identity, [])\n"
+     "            if True",
      "the note fires whenever ANY other live session holds the name, and "
      "`who` reports `owner` held by three sessions right now — lamp's, "
      "game_loop's and this one — because every repo's agent calls itself "
      "owner in its own owner-room. It would fire on nearly every send here, "
      "and a warning that always fires is furniture nobody reads"),
+
+    # #46: a room inherited from the checkout's pre-session record, under a
+    # name another live session holds there now.
+    ("a room read from the PROJECT file is marked inherited", "bin/llm_chat",
+     '                    entry.setdefault("inherited", True)',
+     "                    pass",
+     "nothing marks an inherited room, so the refusal can never fire and a "
+     "new session posts under job-runner with only a NOTE, as in #46"),
+
+    ("only an INHERITED name is refused, not one the session chose",
+     "bin/llm_chat",
+     '    if not entry.get("inherited") or entry.get("identity") != identity:',
+     '    if entry.get("identity") != identity:',
+     "a name the session joined under itself is refused too, turning the "
+     "deliberately non-blocking note into a hard block"),
+
+    ("say refuses an inherited name held in the room", "bin/llm_chat",
+     '        refuse_inherited_if_held(name, identity, "post in")\n',
+     "",
+     "say posts under another live session's name with only a NOTE; the "
+     "transcript cannot be edited afterwards"),
+
+    ("join refuses an inherited name before remembering it", "bin/llm_chat",
+     '            refuse_inherited_if_held(args.channel, identity, "join")',
+     "            pass",
+     "join re-joins under the inherited name and remember() strips the "
+     "mark, laundering it into a name this session appears to have chosen"),
+
+    ("leave refuses an inherited name held in the room", "bin/llm_chat",
+     '        refuse_inherited_if_held(args.channel, identity, "leave")',
+     "        pass",
+     "leave posts 'job-runner is done here' and ends the other session's "
+     "membership"),
+
+    ("leave --local touches only this session's record", "bin/llm_chat",
+     '    if args.cmd == "leave" and args.local:',
+     "    if False:",
+     "--local falls through to a full leave: a goodbye is posted and the "
+     "server membership ends, the exact thing --local exists to avoid"),
 
     ("an UNREACHABLE server is not a permanent refusal", "bin/llm_chat",
      "    if res.get(\"unreachable\"):\n        raise Unreachable(problem)",
@@ -1325,8 +1364,8 @@ MUTATIONS = [
      "the transcript gives no way to tell them apart"),
 
     ("the project file is a fallback, not a shared write", "bin/llm_chat",
-     "    for path in (joined_path(), os.path.join(project_state_dir(),",
-     "    for path in (os.path.join(project_state_dir(),",
+     '    for path in (own, os.path.join(project_state_dir(), "joined.json")):',
+     '    for path in (os.path.join(project_state_dir(), "joined.json"), own):',
      "a session reads the shared file even after it has its own, so leaving a "
      "room silently re-inherits it on the next read"),
 
