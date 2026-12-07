@@ -51,7 +51,25 @@ CLI = os.path.join(HERE, "llm_chat")
 
 SERVER_NAME = "llm_chat"
 SERVER_VERSION = "1.0.0"
-DEFAULT_PROTOCOL_VERSION = "2025-06-18"
+# The protocol revisions this server actually speaks, oldest first. All of
+# them are the handshake era (`initialize`), and for a server that offers only
+# tools they ask the same four methods of it.
+#
+# NOT 2026-07-28, deliberately. That revision drops the handshake: a modern
+# server must answer `server/discover`, read every request's `_meta`, and add
+# `resultType`, `ttlMs` and `cacheScope` to its results. This server does none
+# of that, and does not need to yet: a 2026 client on stdio probes with
+# `server/discover`, takes the -32601 it gets here as "legacy", and falls back
+# to `initialize`. The spec defines that fallback, and Claude Code 2.1.309+
+# carries it.
+#
+# The server used to ECHO whatever version the client asked for, which claims
+# support for any revision at all, 2026-07-28 included. The lifecycle rule
+# for `initialize` is to answer the requested version if supported, and
+# otherwise one the server does support, normally its latest.
+SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18",
+                               "2025-11-25")
+DEFAULT_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[-1]
 
 
 class ToolError(Exception):
@@ -947,8 +965,10 @@ def _result(msg_id, result):
 
 
 def handle_initialize(params):
+    asked = params.get("protocolVersion")
     return {
-        "protocolVersion": params.get("protocolVersion") or DEFAULT_PROTOCOL_VERSION,
+        "protocolVersion": (asked if asked in SUPPORTED_PROTOCOL_VERSIONS
+                            else DEFAULT_PROTOCOL_VERSION),
         "capabilities": {"tools": {}},
         "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
     }

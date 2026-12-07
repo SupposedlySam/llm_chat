@@ -89,6 +89,34 @@ class InitializeTest(McpTestCase):
         self.assertEqual(resp["result"]["protocolVersion"],
                          self.mod.DEFAULT_PROTOCOL_VERSION)
 
+    def test_never_claims_a_version_it_does_not_speak(self):
+        """The server echoed ANY requested version, so a client asking for
+        the handshake-free 2026-07-28 revision was told yes by a server that
+        speaks only the handshake era. It must answer its own latest."""
+        for asked in ("2026-07-28", "1999-01-01", "", None, 7):
+            with self.subTest(asked=asked):
+                resp = self.dispatch({"jsonrpc": "2.0", "id": 1,
+                                      "method": "initialize",
+                                      "params": {"protocolVersion": asked}})
+                self.assertEqual(resp["result"]["protocolVersion"], "2025-11-25")
+
+    def test_answers_every_supported_version_as_asked(self):
+        for asked in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"):
+            with self.subTest(asked=asked):
+                resp = self.dispatch({"jsonrpc": "2.0", "id": 1,
+                                      "method": "initialize",
+                                      "params": {"protocolVersion": asked}})
+                self.assertEqual(resp["result"]["protocolVersion"], asked)
+
+    def test_a_discover_probe_reads_as_legacy(self):
+        """A 2026-07-28 client probes stdio with server/discover and falls
+        back to initialize on any error that is not a modern one. This
+        server must keep giving it that error until it implements the
+        revision; a -32022 here would tell the client NOT to fall back."""
+        resp = self.dispatch({"jsonrpc": "2.0", "id": 9,
+                              "method": "server/discover", "params": {}})
+        self.assertEqual(resp["error"]["code"], -32601)
+
 
 class PingTest(McpTestCase):
     def test_replies_with_an_empty_result(self):

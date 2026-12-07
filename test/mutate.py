@@ -3597,7 +3597,9 @@ NOT_SWEPT = {
         "regardless of method, unknown method, ToolError, a generic "
         "exception, and a successful call — asserted directly",
     "bin/llm-chat-mcp:handle_initialize": "asserted directly, including the "
-        "protocol-version fallback",
+        "protocol-version fallback, every supported version answered as "
+        "asked, and an unsupported one (2026-07-28, junk, a non-string) "
+        "answered with the latest supported rather than echoed",
     "bin/llm-chat-mcp:handle_ping": "trivial, asserted directly",
     "bin/llm-chat-mcp:handle_tools_list": "asserted directly, including that "
         "every listed tool carries a description and an object schema",
