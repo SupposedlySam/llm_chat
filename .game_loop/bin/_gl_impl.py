@@ -3020,7 +3020,15 @@ GH_OUTWARD = {
 # (which belongs to no repo, so a repo scope cannot cover it). `gh api -X DELETE` is the same delete.
 GH_STANDING_NEVER_NOUNS = frozenset({"repo", "release", "gist"})
 GH_STANDING_NEVER_VERBS = frozenset({"delete", "transfer"})
-_GH_API_MUTATING = re.compile(r"(?:^|\s)(?:-X|--method)(?:\s+|=)(POST|PUT|PATCH|DELETE)\b", re.I)
+# The methods that only READ. Anything else gh is told to send -- POST, PUT, PATCH, DELETE, or a
+# method spelled at runtime -- is a write: an unknown is judged as the costly thing, never the free one.
+_GH_API_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_GH_API_FIELD_FLAGS = frozenset({"-f", "--raw-field", "-F", "--field"})
+# A graphql query this names a mutation. Read anywhere in the document, not only at its start: a
+# document can open with a comment or a fragment, and a read wrongly refused costs one authorize,
+# where a mutation wrongly passed costs a write nobody named.
+_GQL_MUTATION = re.compile(r"\bmutation\b")
+_SHELL_VAR_ONLY = re.compile(r"^\$(?:\w+|\{\w+\})$")
 # `gh api` flags that take a value, so the value is not mistaken for the endpoint.
 _GH_API_VALUE_FLAGS = frozenset({"-X", "--method", "-F", "--field", "-f", "--raw-field", "-H",
                                  "--header", "--input", "-q", "--jq", "-t", "--template",
@@ -3071,6 +3079,83 @@ def _gh_cwd_repo(cwd):
     if not slugs:
         return None, "no GitHub remote in " + cwd
     return None, "%d GitHub remotes in %s and no gh set-default" % (len(slugs), cwd)
+
+
+def _gh_api_method(argv):
+    """(method, why) for a `gh api` argv: the HTTP method it SENDS when that is a write, with how it
+    was read, else (None, None) for a read.
+
+    THE METHOD IS NOT ONLY WHAT -X SAYS. Found while verifying #152, from `gh api --help` (2.102.0):
+    "The default HTTP request method is GET normally and POST if any parameters were added." So
+    `gh api repos/o/r/issues/1/comments -f body=x` POSTs a comment with no -X anywhere, and this door
+    read it as a read because it looked for -X alone. A body from --input is a write the same way
+    (the help's own rulesets example creates one with no -X). -X GET with fields is still a read:
+    the help names it as the way to send fields as a query string.
+
+    GRAPHQL IS ALWAYS POSTED and reads and writes alike, so its method says nothing. It is a write
+    when its query names a mutation, or when the query cannot be read here (a file, stdin, an
+    --input body, a variable): unknown is judged as the write."""
+    explicit, fields, body = None, [], False
+    i = 2
+    while i < len(argv):
+        a = argv[i]
+        nxt = argv[i + 1] if i + 1 < len(argv) else ""
+        flag, eq, val = a.partition("=") if a.startswith("--") else (a, "", "")
+        if flag in ("-X", "--method"):
+            explicit = val if eq else nxt
+        elif a.startswith("-X") and len(a) > 2:
+            explicit = a[2:]                                    # -XPOST, as pflag accepts it
+        elif flag in _GH_API_FIELD_FLAGS:
+            fields.append(val if eq else nxt)
+        elif a[:2] in ("-f", "-F") and len(a) > 2:
+            fields.append(a[2:])                                # -fbody=x
+        elif flag == "--input":
+            body = True
+        if flag in _GH_API_VALUE_FLAGS and not eq:
+            i += 2
+        else:
+            i += 1
+    if (_gh_api_endpoint(argv) or "").strip("/") == "graphql":
+        if body:
+            return "POST", "a graphql document from --input, which cannot be read here"
+        for f in fields:
+            if f == _RUNTIME:
+                return "POST", "a graphql field built at runtime, which may be the query"
+            key, _, q = f.partition("=")
+            if key != "query":
+                continue
+            if q.startswith("@"):
+                return "POST", "a graphql query read from %s, which cannot be read here" % (q[1:] or "a file")
+            if _SHELL_VAR_ONLY.match(q):
+                return "POST", "a graphql query held in %s, which cannot be read here" % q
+            if _GQL_MUTATION.search(q):
+                return "POST", "a graphql mutation"
+        return None, None
+    if explicit is not None:
+        m = explicit.upper()
+        return (None, None) if m in _GH_API_READ_METHODS else (m, "-X " + explicit)
+    if body:
+        return "POST", "a body from --input and no --method, which gh sends as POST"
+    if fields:
+        return "POST", "fields (-f/-F) and no --method, which gh sends as POST"
+    return None, None
+
+
+def _gh_piece_argv(command, start):
+    """The argv of the simple command at offset START of COMMAND, read QUOTE-AWARE to its first
+    unquoted ; | & or newline. gh_outward_writes splits on every newline, so a quoted multi-line value
+    (a graphql query, a comment body) is cut in two and its first half does not parse. Read here
+    only for that piece, never the whole command: a here-doc body further on is not shell, and one
+    apostrophe in it would swallow every command after it. Raises ValueError on an unbalanced quote."""
+    lx = shlex.shlex(_unquoted_newlines_to_semis(command[start:]), posix=True, punctuation_chars=";&|")
+    lx.whitespace_split = True
+    lx.commenters = ""
+    argv = []
+    for tok in lx:
+        if tok and set(tok) <= set(";&|"):
+            break
+        argv.append(tok)
+    return argv
 
 
 def _gh_api_endpoint(argv):
@@ -3133,11 +3218,14 @@ def _gh_target(argv, noun, assigns, env, cwd, moved):
     return _gh_cwd_repo(cwd)
 
 
-def gh_outward_writes(command, cwd, env=None):
+def gh_outward_writes(command, cwd, env=None, opaque=None):
     """Every outward `gh` write at command position in `command`, in order. Pure apart from asking
-    git which remote `cwd` has, and only when the command names no repo itself.
+    git which remote `cwd` has, and only when the command names no repo itself. `opaque`, when
+    given, is why no piece's repo can be read (a process an interpreter starts with an environment
+    or directory of its own): each write is still found, and its repo is None with that reason.
 
-    Each is {"act", "noun", "verb", "method", "repo", "repo_why"}. `act` is the name a hatch grant
+    Each is {"act", "noun", "verb", "method", "method_why", "repo", "repo_why"}; `method` is what a
+    `gh api` write sends (see _gh_api_method) and `method_why` how that was read. `act` is the name a hatch grant
     carries ("gh issue comment", "gh api (mutating method)"); `repo` is "owner/name" or None, and
     `repo_why` says how it was read, or why it could not be. Read in gh's own order: --repo/-R, then
     GH_REPO (on the command, then in the environment), then the repo the cwd resolves to. A `cd`
@@ -3145,11 +3233,16 @@ def gh_outward_writes(command, cwd, env=None):
     env = os.environ if env is None else env
     out = []
     moved = False
-    for piece in re.split(r"(?:\|\||&&|[;|&\n])", command or ""):
+    command = command or ""
+    starts = [0] + [m.end() for m in re.finditer(r"\|\||&&|[;|&\n]", command)]
+    for start, piece in zip(starts, re.split(r"(?:\|\||&&|[;|&\n])", command)):
         try:
             argv = shlex.split(piece)
         except ValueError:
-            argv = piece.split()
+            try:
+                argv = _gh_piece_argv(command, start)
+            except ValueError:
+                argv = piece.split()
         assigns = {}
         while argv and _GH_ENV_ASSIGN.match(argv[0]):
             k, v = _GH_ENV_ASSIGN.match(argv[0]).groups()
@@ -3162,20 +3255,19 @@ def gh_outward_writes(command, cwd, env=None):
             continue
         noun = argv[1]
         verb = argv[2] if len(argv) > 2 else ""
-        method = None
+        method = method_why = None
         if noun == "api":
-            mm = _GH_API_MUTATING.search(piece)
-            if not mm:
+            method, method_why = _gh_api_method(argv)
+            if not method:
                 continue
-            method = mm.group(1).upper()
             act = "gh api (mutating method)"
         elif verb in GH_OUTWARD.get(noun, ()):
             act = "gh %s %s" % (noun, verb)
         else:
             continue
-        repo, why = _gh_target(argv, noun, assigns, env, cwd, moved)
+        repo, why = (None, opaque) if opaque else _gh_target(argv, noun, assigns, env, cwd, moved)
         out.append({"act": act, "noun": noun, "verb": verb, "method": method,
-                    "repo": repo, "repo_why": why})
+                    "method_why": method_why, "repo": repo, "repo_why": why})
     return out
 
 
@@ -3235,13 +3327,26 @@ def gh_door(command, cwd, cfg, env=None):
     """The write guard's whole `gh` verdict, as JSON-able data: {"writes": [...], "standing": bool,
     "policy_errors": [...]}. Each write carries "grant" (the standing grant covering it, or None).
     `standing` is True only when there is at least one write and EVERY write is covered: one
-    uncovered piece sends the whole command to the hatch, where each piece must find its own grant."""
+    uncovered piece sends the whole command to the hatch, where each piece must find its own grant.
+
+    A write a gh call makes from inside an inline interpreter program (interpreter_spawns) is a piece
+    like any other, with `via` naming the call that starts it (#152). Every other write has no `via`.
+    If reading the programs fails, the pieces at command position are still judged, and
+    `spawn_error` says what failed: the shell section of the guard reports the same failure."""
     writes = gh_outward_writes(command, cwd, env)
+    spawn_error = None
+    try:
+        for s in interpreter_spawns(command, cwd)["spawns"]:
+            for w in gh_outward_writes(s["text"], s["cwd"], env, opaque=s["opaque"]):
+                w["via"] = "%s in the %s program, line %d" % (s["call"], s["lang"], s["line"])
+                writes.append(w)
+    except Exception as e:    # a reader bug must not take the command-position door down with it
+        spawn_error = "%s: %s" % (type(e).__name__, e)
     policy, errors = gh_standing_policy(cfg)
     for w in writes:
         w["grant"] = gh_standing_grant(w, policy)
     return {"writes": writes, "standing": bool(writes) and all(w["grant"] for w in writes),
-            "policy_errors": errors}
+            "policy_errors": errors, "spawn_error": spawn_error}
 
 
 # ── interpreter writes: the files inline code writes, read in that code's own grammar ────────────
@@ -3749,6 +3854,246 @@ def interpreter_writes(command, cwd):
         for _v, call, line in unresolved:
             res["unresolved"].append({"lang": p["lang"], "call": call, "line": line})
     res["shell_text"] = "\n".join(lines)
+    return res
+
+
+# ── interpreter spawns: the processes inline code starts, read for the gh door (#152) ──────────
+#
+# THE gh DOOR READ COMMAND POSITION ONLY, so the same outward write moved one layer down walked
+# past it. Reported by a consumer (#152): with a grant for ONE `gh api` PATCH in hand, they ran
+# three PATCHes, each through `subprocess.run(["gh", "api", "-X", "PATCH", ...])` in a python
+# here-doc. None was refused and none spent the grant, so the human's one-use words were never
+# consumed and three writes the human did not name went out. Measured before this: gh_door found 0
+# writes in a python here-doc, a `python3 -c` and a `node -e` that each spawned a gh write.
+#
+# SO THE PROGRAM IS READ FOR WHAT IT RUNS, in the same grammar interpreter_writes reads it for what
+# it writes: Python with ast, node/ruby/perl against a table. A spawned command whose text is a
+# literal becomes shell text, and the gh door judges it exactly as it judges a command typed at the
+# prompt: same verbs, same repo reading, same standing grants, same hatch, one act per call site.
+#
+# WHAT CANNOT BE JUDGED IS SAID, NEVER SKIPPED: a command not written as a literal (the program it
+# runs, a shell line, or the subcommand of a gh call) is UNJUDGED, which the write guard prints as
+# a warning. A warning and not a refusal, as for a write path built at runtime: refusing every
+# `subprocess.run(cmd)` would stop ordinary scripts on a guess. An argument OTHER than those built
+# at runtime is judged with a placeholder, so `gh api -X PATCH <endpoint built at runtime>` is still
+# a PATCH, its repo unknown, and it goes to the hatch.
+#
+# NOT SEEN, each a miss: a call missing from the tables below; a command assembled by eval/exec;
+# a program read from a FILE (`python3 x.py`); one that does not parse (interpreter_writes reports
+# that one as unparsed); and a node call that does not name child_process anywhere in its program,
+# because a bare `exec(` there is far more often RegExp.prototype.exec.
+
+_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+_RUNTIME = "<runtime value>"   # stands in for an argument the program builds at runtime
+# Python's process starters: name -> (form, position). "argv": the argument at POSITION is the
+# command, a sequence (an argv) or a string (a shell line). "args": the arguments FROM position on
+# ARE the argv, as os.execl and create_subprocess_exec take them.
+_PY_SPAWNS = {
+    **{"subprocess." + f: ("argv", 0) for f in ("run", "call", "check_call", "check_output",
+                                                "Popen", "getoutput", "getstatusoutput")},
+    "os.system": ("argv", 0), "os.popen": ("argv", 0), "pty.spawn": ("argv", 0),  # theme-word-ok
+    **{"os.exec" + s: ("args", 1) for s in ("l", "le", "lp", "lpe")},
+    **{"os.exec" + s: ("argv", 1) for s in ("v", "ve", "vp", "vpe")},
+    **{"os.spawn" + s: ("args", 2) for s in ("l", "le", "lp", "lpe")},
+    **{"os.spawn" + s: ("argv", 2) for s in ("v", "ve", "vp", "vpe")},
+    "os.posix_spawn": ("argv", 1), "os.posix_spawnp": ("argv", 1),
+    "asyncio.create_subprocess_exec": ("args", 0),
+    "asyncio.create_subprocess_shell": ("argv", 0),
+}
+# The keyword spellings of the command argument, for a call that names it instead of placing it.
+_PY_SPAWN_KW = ("args", "cmd", "command", "argv")
+# Starters that take the child's whole environment positionally: what it holds is not readable
+# from here, and GH_REPO or GH_HOST in it moves the repo gh writes to.
+_PY_SPAWN_ENV = {"os.execle", "os.execlpe", "os.execve", "os.execvpe", "os.spawnle",
+                 "os.spawnlpe", "os.spawnve", "os.spawnvpe", "os.posix_spawn", "os.posix_spawnp"}
+_OPAQUE_ENV = "the program hands gh an environment of its own, which can name another repo"
+_OPAQUE_CWD = "the program starts gh in a directory it chooses at runtime"
+
+
+def _spawn_text(form, value):
+    """(text, why) for one started process. `form` is "line" (value is a shell line or None) or
+    "argv" (value is a list, None for each item built at runtime). `text` is the shell text the gh
+    door judges; when it is None, `why` says what could not be read."""
+    if form == "line":
+        return (value, None) if value is not None else (None, "its command is not a literal")
+    argv = value or [None]
+    if argv[0] is None:
+        return None, "the program it runs is not a literal"
+    head = os.path.basename(argv[0])
+    if head in _SHELLS and len(argv) > 1 and re.match(r"^-[a-z]*c$", argv[1] or ""):
+        if len(argv) < 3 or argv[2] is None:
+            return None, "it hands %s a script that is not a literal" % head
+        return argv[2], None
+    if head == "gh":
+        if None in argv[1:3]:
+            return None, "it runs gh with a subcommand built at runtime"
+        if argv[1] == "api" and any(a is None for p, a in zip(argv, argv[1:])
+                                    if p in ("-X", "--method")):
+            return None, "it runs gh api with a method built at runtime"
+    return shlex.join(_RUNTIME if a is None else a for a in argv), None
+
+
+def python_spawns(code):
+    """Every process a Python program starts through _PY_SPAWNS, as dicts {form, value, call, line,
+    cwd, opaque}: `cwd` is a literal cwd= (None when it passes none), `opaque` says why the gh
+    target cannot be read from here, or is None. Pure; never runs the code. Raises SyntaxError."""
+    tree = ast.parse(code)
+    al = _py_aliases(tree)
+    env = _py_env(tree, al)
+    val = lambda n: None if isinstance(n, ast.Starred) else _py_value(n, al, env)[0]
+    out = []
+    for n in ast.walk(tree):
+        if not isinstance(n, ast.Call):
+            continue
+        name = _py_dotted(n.func, al)
+        if name not in _PY_SPAWNS:
+            continue
+        kind, pos = _PY_SPAWNS[name]
+        kws = {k.arg: k.value for k in n.keywords if k.arg}
+        if kind == "args":
+            form, value = "argv", [val(a) for a in n.args[pos:]]
+        else:
+            node = n.args[pos] if pos < len(n.args) else next(
+                (kws[k] for k in _PY_SPAWN_KW if k in kws), None)
+            if isinstance(node, (ast.List, ast.Tuple)):
+                form, value = "argv", [val(e) for e in node.elts]
+                shell = kws.get("shell")
+                if isinstance(shell, ast.Constant) and shell.value is True:
+                    form, value = "line", value[0] if value else None
+            else:
+                form, value = "line", (val(node) if node is not None else None)
+        opaque = _OPAQUE_ENV if (name in _PY_SPAWN_ENV or "env" in kws) else None
+        cwd = None
+        if "cwd" in kws:
+            cwd = val(kws["cwd"])
+            if cwd is None:
+                opaque = opaque or _OPAQUE_CWD
+        out.append({"form": form, "value": value, "call": name + "()", "line": n.lineno,
+                    "cwd": cwd, "opaque": opaque})
+    return out
+
+
+# node, ruby and perl, by table: (language, call pattern ending where the arguments begin, form).
+# "line": its first argument is a shell line. "prog+list": a program, then an array of its
+# arguments. "auto": one argument is a shell line, several are the argv, as ruby's and perl's
+# system() decide it themselves.  theme-word-ok
+_TABLE_SPAWNS = (
+    ("node", re.compile(r"\b(?P<f>execSync|exec)\s*\("), "line"),
+    ("node", re.compile(r"\b(?P<f>execFileSync|execFile|spawnSync|spawn)\s*\("), "prog+list"),
+    ("ruby", re.compile(r"(?<![.\w])(?P<f>system|exec|spawn)\b\s*\(?"), "auto"),  # theme-word-ok
+    ("ruby", re.compile(r"\b(?P<f>IO\s*\.\s*popen|Open3\s*\.\s*\w+)\s*\(?"), "auto"),
+    ("perl", re.compile(r"(?<![\w$>])(?P<f>system|exec)\b\s*\(?"), "auto"),  # theme-word-ok
+)
+# Command substitution in the language itself: ruby `...` and %x(...), perl `...` and qx(...).
+_TABLE_BACKTICKS = {
+    "ruby": re.compile(r"`(?P<b>[^`]*)`|%x\((?P<p>[^)]*)\)|%x\{(?P<c>[^}]*)\}"),
+    "perl": re.compile(r"`(?P<b>[^`]*)`|\bqx\s*\((?P<p>[^)]*)\)|\bqx\s*\{(?P<c>[^}]*)\}"),
+}
+_TABLE_ITEM = re.compile(r"\s*(?:" + _LIT % (0, 0, 0, 0) + r"|(?P<list>\[))")
+_TABLE_COMMA = re.compile(r"\s*,")
+
+
+def _table_args(code, at):
+    """The leading arguments of a call whose arguments begin at AT: each a str (a literal), a list
+    (an array literal: its items, None for any not a literal) or None (anything else, after which
+    nothing more is read)."""
+    items = []
+    while True:
+        m = _TABLE_ITEM.match(code, at)
+        if not m:
+            items.append(None)
+            return items
+        if m.group("list"):
+            arr, at = [], m.end()
+            while True:
+                e = _TABLE_ITEM.match(code, at)
+                if not e or e.group("list"):
+                    arr.append(None)
+                    break
+                arr.append(_table_literal(e.group("v0")))
+                at = e.end()
+                c = _TABLE_COMMA.match(code, at)
+                if not c:
+                    break
+                at = c.end()
+            items.append(arr)
+            return items    # what follows an array is options, never more of the command
+        items.append(_table_literal(m.group("v0")))
+        at = m.end()
+        c = _TABLE_COMMA.match(code, at)
+        if not c:
+            return items
+        at = c.end()
+
+
+def table_spawns(lang, code):
+    """Every process a node/ruby/perl program starts through _TABLE_SPAWNS or a backtick, shaped as
+    python_spawns' are (no cwd is read from these, so `cwd` is None). Pure."""
+    out = []
+
+    def put(form, value, call, at):
+        out.append({"form": form, "value": value, "call": call,
+                    "line": code.count("\n", 0, at) + 1, "cwd": None, "opaque": None})
+
+    for tlang, pat, form in _TABLE_SPAWNS:
+        if tlang != lang or (lang == "node" and "child_process" not in code):
+            continue
+        for m in pat.finditer(code):
+            args = _table_args(code, m.end())
+            call = re.sub(r"\s+", "", m.group("f")) + "()"
+            first = args[0]
+            if form == "line" or (form == "auto" and len(args) == 1 and not isinstance(first, list)):
+                put("line", first, call, m.start())
+            elif form == "prog+list":
+                rest = args[1] if len(args) > 1 else []
+                put("argv", [first] + (rest if isinstance(rest, list) else [None]), call, m.start())
+            else:
+                put("argv", [a for x in args for a in (x if isinstance(x, list) else [x])],
+                    call, m.start())
+    if lang in _TABLE_BACKTICKS:
+        for m in _TABLE_BACKTICKS[lang].finditer(code):
+            body = next(g for g in (m.group("b"), m.group("p"), m.group("c")) if g is not None)
+            put("line", _table_literal(body), "`…`" if m.group("b") is not None else "qx/%x()",
+                m.start())
+    return out
+
+
+def interpreter_spawns(command, cwd):
+    """The processes the inline interpreter programs in a Bash command start, for the gh door. Pure.
+
+    Returns {spawns: [{text, lang, call, line, cwd, opaque}], unjudged: [{lang, call, line, why}]}.
+    `text` is shell text, judged by gh_outward_writes as a command typed at the prompt is; `cwd` is
+    the directory it runs in, or None; `opaque` is why its gh target cannot be read, or None. A
+    command that does not parse, or a python program that does not, yields nothing here:
+    interpreter_writes reports both, as unparsed."""
+    res = {"spawns": [], "unjudged": []}
+    try:
+        progs, _bodies = interpreter_programs(command, cwd)
+    except ValueError:
+        return res
+    for p in progs:
+        if p["lang"] == "python":
+            try:
+                found = python_spawns(p["code"])
+            except (SyntaxError, ValueError):
+                continue
+        else:
+            found = table_spawns(p["lang"], p["code"])
+        for s in found:
+            text, why = _spawn_text(s["form"], s["value"])
+            if text is None:
+                res["unjudged"].append({"lang": p["lang"], "call": s["call"], "line": s["line"],
+                                        "why": why})
+                continue
+            here, opaque = p["cwd"], s["opaque"]
+            if s["cwd"] is not None:
+                where = os.path.expanduser(s["cwd"])
+                here = where if os.path.isabs(where) else (
+                    os.path.normpath(os.path.join(here, where)) if here else None)
+            if here is None:
+                opaque = opaque or "the program runs in a directory a variable chose"
+            res["spawns"].append({"text": text, "lang": p["lang"], "call": s["call"],
+                                  "line": s["line"], "cwd": here, "opaque": opaque})
     return res
 
 
@@ -10806,31 +11151,81 @@ def cmd_sessionstart(s, a, payload):
 # have to rediscover each one's sharp edges from an incident of its own.
 REMINDERS_F = os.path.join(ROOT, "reminders.json")
 OFFER_CATALOGUE = os.path.join(CODE_ROOT, "offers")
+# THE PROJECT'S REMINDERS, AND THIS MACHINE'S. reminders.json is tracked: it reaches everyone who
+# clones the project, which is right for a rule about the project's own tools. It was wrong for a
+# HOST's rules. SRCode's offer was adopted into game_loop's own repo (2026-12-05) and the only way
+# to keep five rules about an app nobody cloning the repo has out of git was never to commit the
+# file — which also kept out every rule that DID belong to the project. Jonah asked whether they
+# were good for everyone who clones it; they were not, and the store could not say so.
+# reminders.local.json is the machine's half, gitignored like config.local.json, and a rule there
+# REPLACES a project rule of the same name on this machine only (the triggers.json precedent).
+REMINDERS_LOCAL_F = os.path.join(ROOT, "reminders.local.json")
+REMINDER_STORES = (("shared", REMINDERS_F), ("local", REMINDERS_LOCAL_F))
 
 
-def _remind_store():
-    """(rules, problem). A store that exists and does not parse is a PROBLEM, never an empty list:
-    "no reminders" and "could not read the reminders" are opposite facts, and the hook that reads
-    this must say which one it is looking at."""
+def _remind_read(path):
+    """(rules, problem) for ONE store. A store that exists and does not parse is a PROBLEM, never
+    an empty list: "no reminders" and "could not read the reminders" are opposite facts, and the
+    hook that reads this must say which one it is looking at."""
     try:
-        with open(REMINDERS_F) as f:
+        with open(path) as f:
             doc = json.load(f)
     except FileNotFoundError:
         return [], None
     except (OSError, ValueError) as e:
-        return [], f"{REMINDERS_F} cannot be read: {e}"
+        return [], f"{path} cannot be read: {e}"
     rules = doc.get("reminders") if isinstance(doc, dict) else None
     if not isinstance(rules, list):
-        return [], f"{REMINDERS_F} has no \"reminders\" list"
+        return [], f"{path} has no \"reminders\" list"
     return rules, None
 
 
-def _remind_save(rules):
-    tmp = REMINDERS_F + ".tmp"
+def _remind_store():
+    """(rules, problem): the project's rules with this machine's laid over them by name. Either
+    store unreadable is a problem for the pair, because firing half the rules while saying nothing
+    is the silence the single-store version refused."""
+    merged, at, problems = [], {}, []
+    for _scope, path in REMINDER_STORES:
+        rules, problem = _remind_read(path)
+        if problem:
+            problems.append(problem)
+        for r in rules:
+            name = r.get("name") if isinstance(r, dict) else None
+            if name in at:
+                merged[at[name]] = r        # this machine's rule replaces the project's, here only
+                continue
+            if name is not None:            # an unnamed rule is kept, so compile can say it is broken
+                at[name] = len(merged)
+            merged.append(r)
+    return merged, ("; ".join(problems) or None)
+
+
+def _remind_holders(name):
+    """[scope] of every store that holds a rule by this name, in REMINDER_STORES order."""
+    return [scope for scope, path in REMINDER_STORES
+            if any(isinstance(r, dict) and r.get("name") == name for r in _remind_read(path)[0])]
+
+
+def _remind_save(rules, scope="shared"):
+    """Write ONE store. Callers pass that store's own rules, never the merged view: writing the
+    merged list into reminders.json would commit this machine's rules into the project's."""
+    path = dict(REMINDER_STORES)[scope]
+    tmp = path + ".tmp"
     with open(tmp, "w") as f:
         json.dump({"reminders": rules}, f, indent=2)
         f.write("\n")
-    os.replace(tmp, REMINDERS_F)
+    os.replace(tmp, path)
+
+
+def _remind_scope(a, default="shared"):
+    if getattr(a, "local", False) and getattr(a, "shared", False):
+        die("--local and --shared name opposite stores; pass one")
+    return "local" if getattr(a, "local", False) else "shared" if getattr(a, "shared", False) else default
+
+
+def _remind_where(scope):
+    return ("this machine only (.game_loop/reminders.local.json, gitignored)" if scope == "local"
+            else "the project (.game_loop/reminders.json, committed)")
 
 
 def _remind_compiled(rules):
@@ -10856,6 +11251,12 @@ def cmd_remindhook(s, a, payload):
     if event is None or (not rules and problem is None):
         sys.exit(0)
     compiled, broken = _remind_compiled(rules)
+    # A RULE WITH `when` IS TRUE ONLY WHERE ITS PROBE IS: a host's rule (SRCode's Preview pane) read
+    # in a session that host is not running points at something that is not there. Judged per hook
+    # call, because the same project is opened under different hosts. Only PRESENT counts: a probe
+    # that cannot be read leaves the rule quiet rather than telling the agent about a pane it may
+    # not have.
+    compiled = [c for c in compiled if not c["when"] or _remind_probe(c["when"]) == "present"]
     last = None
     if event == "stop":
         if payload.get("stop_hook_active"):
@@ -10892,14 +11293,19 @@ def cmd_remindhook(s, a, payload):
     sys.exit(0)
 
 
+def _remind_probe(probes):
+    return remind.probe(probes, REPO_ROOT, shutil.which, os.path.exists, os.environ.get)
+
+
 def _remind_offers(include_path):
     """[(offer, path, where)] after the tool's-own-wins pick, plus [(path, problems)] for offers
     that did not parse. `include_path` adds checkouts behind executables on PATH: ~0.2s over ~2,000
     entries, measured, so `discover` pays it and session start does not."""
     dirs = os.environ.get("PATH", "").split(os.pathsep) if include_path else []
     found, bad = [], []
+    advertised = os.environ.get(remind.OFFERS_ENV, "").split(os.pathsep)
     for path, where in remind.candidate_paths(REPO_ROOT, dirs, OFFER_CATALOGUE, os.path.realpath,
-                                              os.path.isfile, os.listdir):
+                                              os.path.isfile, os.listdir, advertised):
         try:
             with open(path) as f:
                 doc = json.load(f)
@@ -10924,7 +11330,7 @@ def _remind_survey(include_path):
         checked = remind.offer_rules(offer)
         rows.append({
             "tool": offer["tool"], "version": offer.get("version"), "path": path, "where": where,
-            "detected": remind.probe(offer["detect"], REPO_ROOT, shutil.which, os.path.exists),
+            "detected": _remind_probe(offer["detect"]),
             "rules": [{"name": q.get("name"), "say": q.get("say"), "ok": not p, "problems": p}
                       for q, p in checked],
             "adopted": adopted, "stale": stale, "missing": missing})
@@ -10947,7 +11353,7 @@ def reminders_status_lines():
             f", {len(broken)} INACTIVE (`game_loop remind list` says why)" if broken else ""))
     for offer, _path, _where in offers:
         adopted, stale, missing = remind.adoption(offer, rules)
-        if remind.probe(offer["detect"], REPO_ROOT, shutil.which, os.path.exists) == "absent":
+        if _remind_probe(offer["detect"]) == "absent":
             continue
         if missing:
             lines.append(f"reminders on offer from {offer['tool']}: {len(missing)} not adopted"
@@ -10976,19 +11382,32 @@ def cmd_remind(s, a):
         _c, problems = remind.compile_rule(rule)
         if problems:
             die("the rule was NOT added:\n  " + "\n  ".join(problems))
-        replaced = any(r.get("name") == a.name for r in rules)
-        rules = [r for r in rules if r.get("name") != a.name] + [rule]
-        _remind_save(rules)
-        logline({"kind": "reminder_added", "rule": a.name, "replaced": replaced})
-        print(f"{'replaced' if replaced else 'added'} reminder {a.name}: "
+        scope = _remind_scope(a)
+        mine = _remind_read(dict(REMINDER_STORES)[scope])[0]
+        replaced = any(r.get("name") == a.name for r in mine)
+        _remind_save([r for r in mine if r.get("name") != a.name] + [rule], scope)
+        logline({"kind": "reminder_added", "rule": a.name, "replaced": replaced, "scope": scope})
+        print(f"{'replaced' if replaced else 'added'} reminder {a.name} for {_remind_where(scope)}: "
               f"{len(rule['fires_on'])} example(s) fire, {len(rule['silent_on'])} stay silent")
         return
     if act == "rm":
-        if not any(r.get("name") == a.name for r in rules):
+        holders = _remind_holders(a.name)
+        if not holders:
             die(f"no reminder named {a.name}")
-        _remind_save([r for r in rules if r.get("name") != a.name])
-        logline({"kind": "reminder_removed", "rule": a.name})
-        print(f"removed reminder {a.name}")
+        if a.local or a.shared:
+            scope = _remind_scope(a)
+            if scope not in holders:
+                die(f"{a.name} is not in {_remind_where(scope)}; it is held by " + " and ".join(
+                    _remind_where(h) for h in holders))
+        elif len(holders) > 1:
+            die(f"{a.name} is held by both the project and this machine (this machine's replaces "
+                "the project's here). Pass --local or --shared to say which one goes.")
+        else:
+            scope = holders[0]
+        mine = _remind_read(dict(REMINDER_STORES)[scope])[0]
+        _remind_save([r for r in mine if r.get("name") != a.name], scope)
+        logline({"kind": "reminder_removed", "rule": a.name, "scope": scope})
+        print(f"removed reminder {a.name} from {_remind_where(scope)}")
         return
     if act == "test":
         hold = [r for r in rules if r.get("name") == a.name]
@@ -11011,11 +11430,13 @@ def cmd_remind(s, a):
             counts = None     # UNKNOWN, printed as "?", never as zero fires
             print(f"⚠ the log cannot be read ({e}): fire counts are UNKNOWN")
         compiled, broken = _remind_compiled(rules)
+        local = {r.get("name") for r in _remind_read(REMINDERS_LOCAL_F)[0] if isinstance(r, dict)}
         for c in compiled:
             r = c["rule"]
             src = (r.get("from") or {}).get("tool")
             print(f"  {r['name']:<32} fired {'?' if counts is None else counts.get(r['name'], 0):>3}x in {BYPASS_WINDOW_DAYS}d"
-                  f"{'  from ' + src if src else ''}{'  BLOCKS STOP' if r.get('block_stop') else ''}")
+                  f"{'  from ' + src if src else ''}{'  BLOCKS STOP' if r.get('block_stop') else ''}"
+                  f"{'  THIS MACHINE ONLY' if r['name'] in local else ''}")
             print(f"      {r['say']}")
         for n, p in broken:
             print(f"  ✗ {n or '<unnamed>'}: INACTIVE — " + " / ".join(p))
@@ -11050,8 +11471,15 @@ def cmd_remind(s, a):
         if not hit:
             die(f"no offer from a tool named {a.name}; `game_loop remind discover` lists them")
         offer, _path, where = hit[0]
+        # AN ADVERTISED OFFER DEFAULTS TO THIS MACHINE. It is found because a host runs THIS
+        # session, not because the project has the tool, so the project's committed store is the
+        # wrong default for it. Every other offer is a tool the project itself carries.
+        scope = _remind_scope(a, default="local" if where == "advertised" else "shared")
+        mine = _remind_read(dict(REMINDER_STORES)[scope])[0]
         want = set(a.rule or [])
-        _adopted, stale, _missing = remind.adoption(offer, rules)
+        # HELD MEANS HELD IN THE STORE BEING WRITTEN: a rule this machine holds is not yet the
+        # project's, so `adopt --shared` must still take it.
+        _adopted, stale, _missing = remind.adoption(offer, mine)
         took, kept, same, skipped = [], [], [], []
         for q, problems in remind.offer_rules(offer):
             short = q["name"].split("/", 1)[-1]
@@ -11069,12 +11497,15 @@ def cmd_remind(s, a):
             # WHERE, NOT THE PATH: reminders.json is meant to be committed (it holds no command and
             # no credential, only patterns and sentences), and an absolute path is one machine's.
             q["from"]["where"] = where
-            rules = [r for r in rules if r.get("name") != q["name"]] + [q]
+            mine = [r for r in mine if r.get("name") != q["name"]] + [q]
             took.append(q["name"])
         if took:
-            _remind_save(rules)
+            _remind_save(mine, scope)
             logline({"kind": "reminder_adopted", "tool": a.name, "rules": took,
-                     "version": offer.get("version"), "where": where})
+                     "version": offer.get("version"), "where": where, "scope": scope})
+            print(f"into {_remind_where(scope)}"
+                  + ("; --shared would commit them for everyone who clones it" if scope == "local"
+                     else ""))
         for n in took:
             print(f"adopted {n}")
         for n in same:
@@ -14006,9 +14437,13 @@ def _local_key_diff(here, there):
     Anything else is {"here": v, "there": v}, with a key absent on one side given as null and
     "present" naming the side that has it. A file that is not a JSON object gives
     {"unparsed": [the side(s)]}: the bytes differ and the keys cannot be told, which is never {}.
+    A path of None is a side with NO file, compared as the empty policy it is (see _compare_local).
     """
     sides = {}
     for name, path in (("here", here), ("there", there)):
+        if path is None:
+            sides[name] = {}
+            continue
         try:
             with open(path) as fh:
                 d = json.load(fh)
@@ -14060,6 +14495,49 @@ def _local_keys_sentence(keys):
     return "Keys that differ: " + "; ".join(parts) + "."
 
 
+def _compare_local(pdir):
+    """config.local.json in this tree against the main checkout's: matched / drifted / unreadable,
+    plus `absent` (the side(s) with no file) and `keys` (_local_key_diff's answer when drifted).
+
+    A MISSING FILE IS AN EMPTY POLICY, NOT AN UNREADABLE ONE (showrunner, 2026-12-02). This used
+    _compare, whose _same_bytes answers None on any OSError, ENOENT included. So a tree-only file
+    landed in "unreadable", which no branch read, and the verdict was clean. A local layer only
+    ADDS (its keys merge with union semantics), so a tree carrying allow_write_roots or an mcp_*
+    grant the main checkout lacks enforces less than it, and that reported as byte-identical.
+
+    THE TWO DIRECTIONS ARE NOT SYMMETRIC, and that is deliberate:
+      - this tree has one, the main checkout has none: this tree's keys are compared against {}, so
+        every key it adds is named. A file holding no keys at all adds nothing and matches.
+      - this tree has none, the main checkout has one: the ordinary case. The file is gitignored and
+        per-tree, a tree without local wiring is only ever STRICTER, and reporting it would make
+        every adopted worktree notes-drifted on day one. Said as `absent`, never as "unreadable",
+        because nothing failed to read.
+    A copy that exists and cannot be read stays "unreadable", and the caller now says so.
+    """
+    here = os.path.join(ROOT, "config.local.json")
+    there = os.path.join(pdir, "config.local.json")
+    res = {"matched": [], "drifted": [], "unreadable": [],
+           "absent": [n for n, p in (("here", here), ("there", there)) if not os.path.lexists(p)],
+           "keys": {}}
+    if "here" in res["absent"]:
+        # Neither tree has one: the same (empty) policy. Only the main checkout has one: not
+        # compared, and `absent` says why.
+        if "there" in res["absent"]:
+            res["matched"].append("config.local.json")
+        return res
+    if "there" in res["absent"]:
+        keys = _local_key_diff(here, None)
+        res["drifted" if keys else "matched"].append("config.local.json")
+        res["keys"] = keys
+        return res
+    same = _same_bytes(here, there)
+    res["unreadable" if same is None else "matched" if same else "drifted"].append(
+        "config.local.json")
+    if same is False:
+        res["keys"] = _local_key_diff(here, there)
+    return res
+
+
 # `worktree --porcelain` verdicts, and what each is FOR. Only "clean" means compared-and-matching,
 # and it is the only 0 — the ways of not knowing are deliberately NOT folded in with it, because a
 # caller that reads "cannot determine" as "clean" is the exact silent-and-wrong failure this exists
@@ -14079,12 +14557,54 @@ WORKTREE_EXIT = {"clean": 0, "drifted": 1, "notes-drifted": 3, "code-drifted": 1
                  "not-a-worktree": 2, "no-parent-harness": 2, "unreadable": 2}
 
 
+def _sort_pair(res, name, here, there):
+    """File it under matched / drifted / unreadable, and record a side with NO file in `absent`.
+
+    MISSING AND UNREADABLE ARE DIFFERENT FINDINGS (#151). _same_bytes answers None on any OSError, ENOENT included, so
+    a file present in one tree and missing from the other was filed as "could not be read". A
+    stable install shipped bin/remind.py, the main checkout predated it, and spawn refused a
+    Crawler for a script that "could not be read" and existed nowhere on disk; the real answer was
+    "the main checkout is a release behind". A file on one side only is DETERMINED drift, and
+    `absent` names the side that lacks it. A file on neither side is the same on both: matched.
+    "unreadable" is kept for a file that exists and fails to open.
+    """
+    in_here, in_there = os.path.lexists(here), os.path.lexists(there)
+    if in_here != in_there:
+        res["drifted"].append(name)
+        res["absent"]["there" if in_here else "here"].append(name)
+        return
+    if not in_here:
+        res["matched"].append(name)
+        return
+    same = _same_bytes(here, there)
+    res["unreadable" if same is None else "matched" if same else "drifted"].append(name)
+
+
+def _pair_result():
+    return {"matched": [], "drifted": [], "unreadable": [], "absent": {"here": [], "there": []}}
+
+
+def _absent_sentence(absent, prefix=""):
+    """Which side lacks which file, and what usually fixes it — '' when nothing is absent."""
+    parts = []
+    if absent["there"]:
+        parts.append("the main checkout LACKS " + ", ".join(prefix + n for n in absent["there"])
+                     + ", which this tree has")
+    if absent["here"]:
+        parts.append("this tree LACKS " + ", ".join(prefix + n for n in absent["here"])
+                     + ", which the main checkout has")
+    if not parts:
+        return ""
+    return (" — " + "; ".join(parts) + ". A file on one side only usually means one install is a "
+            "different release: bring the older one up to date by re-running game_loop's "
+            "installer on it")
+
+
 def _compare(names, pdir):
-    """Split `names` into matched / drifted / unreadable against the same file under `pdir`."""
-    res = {"matched": [], "drifted": [], "unreadable": []}
+    """Split `names` into matched / drifted / unreadable (+ absent) against the file under `pdir`."""
+    res = _pair_result()
     for name in names:
-        same = _same_bytes(os.path.join(ROOT, name), os.path.join(pdir, name))
-        res["unreadable" if same is None else "matched" if same else "drifted"].append(name)
+        _sort_pair(res, name, os.path.join(ROOT, name), os.path.join(pdir, name))
     return res
 
 
@@ -14115,10 +14635,9 @@ def _compare_code(pdir):
     running the same harness" is a legitimate question a caller previously had no way to ask -- and
     widening can only ever report MORE drift, never less.
     """
-    res = {"matched": [], "drifted": [], "unreadable": []}
+    res = _pair_result()
     for name in sorted(set(code_files(ROOT)) | set(code_files(pdir))):
-        same = _same_bytes(os.path.join(ROOT, "bin", name), os.path.join(pdir, "bin", name))
-        res["unreadable" if same is None else "matched" if same else "drifted"].append(name)
+        _sort_pair(res, name, os.path.join(ROOT, "bin", name), os.path.join(pdir, "bin", name))
     return res
 
 
@@ -14167,7 +14686,10 @@ def worktree_drift():
     code = _compare_code(pdir)
     # `harness` now means what its name says: owned files AND the code. Widening only ever reports
     # MORE drift, so a caller that trusted the old narrower answer is not newly misled by this one.
-    harness = {k: owned[k] + ["bin/" + n for n in code[k]] for k in owned}
+    harness = {k: owned[k] + ["bin/" + n for n in code[k]]
+               for k in ("matched", "drifted", "unreadable")}
+    harness["absent"] = {side: owned["absent"][side] + ["bin/" + n for n in code["absent"][side]]
+                         for side in ("here", "there")}
     here_pinned, here_sha = pin_status(ROOT)
     there_pinned, there_sha = pin_status(pdir)
     base = {**base, "rules": rules, "owned_files": owned, "code": code, "harness": harness,
@@ -14182,7 +14704,8 @@ def worktree_drift():
     if rules["drifted"]:
         return {**base, "status": "drifted",
                 "detail": f"{len(rules['drifted'])} RULE file(s) differ from the main checkout — "
-                          "these trees enforce different things: " + ", ".join(rules["drifted"])}
+                          "these trees enforce different things: " + ", ".join(rules["drifted"])
+                          + _absent_sentence(rules["absent"])}
     if rules["unreadable"]:
         return {**base, "status": "unreadable",
                 "detail": "rule file(s) could not be read, so they are NOT known to match: "
@@ -14195,10 +14718,8 @@ def worktree_drift():
     # detail sentence was also the config.local.json one, so a ledger difference was reported as a
     # policy difference. Found by reproducing both while adding the key diff showrunner asked for.
     # The order is now: rules, then the ways of not knowing, then code, then notes.
-    _local = _compare(["config.local.json"], pdir)
-    base["local_override"] = {**_local, "keys": (_local_key_diff(
-        os.path.join(ROOT, "config.local.json"), os.path.join(pdir, "config.local.json"))
-        if _local["drifted"] else {})}
+    _local = _compare_local(pdir)
+    base["local_override"] = _local
     base["compares"]["local_override"] = ["config.local.json"]
     if owned["unreadable"]:
         return {**base, "status": "unreadable",
@@ -14228,7 +14749,8 @@ def worktree_drift():
     if code["drifted"]:
         return {**base, "status": "code-drifted",
                 "detail": "the rules match, but these harness SCRIPTS differ, so the two "
-                          "trees do not enforce them the same way: " + ", ".join(code["drifted"])}
+                          "trees do not enforce them the same way: " + ", ".join(code["drifted"])
+                          + _absent_sentence(code["absent"], "bin/")}
     # LAST, BELOW EVERY DETERMINED FINDING ABOUT THE HARNESS ITSELF. config.local.json changes
     # EFFECTIVE policy — its keys merge with UNION semantics, so allow_write_roots and every mcp_*
     # grant written there is additive and cannot be narrowed by the project's own config — but a
@@ -14239,22 +14761,29 @@ def worktree_drift():
     # NOTES WEIGHT: the file is legitimately per-tree and gitignored. Exit 3 warns without blocking,
     # which is what a consumer asked for — the point is that the override stops being SILENT to the
     # layer above, not that it becomes an error.
-    # BOTH SIDES MUST EXIST. A worktree that simply has no local wiring while the parent does is
-    # the ORDINARY case — the file is gitignored and per-tree by design — and reporting that as
-    # drift would make every adopted worktree notes-drifted on day one, which is a check nobody
-    # would keep. The attack path (a session authoring one) is closed at the WRITE by #65; this
-    # comparison exists so that two trees which BOTH carry local wiring and disagree stop looking
-    # byte-identical to the layer above.
+    # ONE DIRECTION ONLY. A worktree that has no local wiring while the parent does is the ORDINARY
+    # case — the file is gitignored and per-tree by design, and a tree without it is only stricter —
+    # so it is never drift. A tree that carries one the main checkout LACKS is: its keys only add,
+    # and it used to report clean (showrunner, 2026-12-02; _compare_local has the whole of it). The
+    # attack path (a session authoring one) is closed at the WRITE by #65; this comparison exists so
+    # the layer above can see a tree enforcing less than the main checkout.
     notes = []
     if owned["drifted"]:
         notes.append("these owned-but-not-rule file(s) differ, which is ordinary for per-tree "
-                     "notes: " + ", ".join(owned["drifted"]))
+                     "notes: " + ", ".join(owned["drifted"]) + _absent_sentence(owned["absent"]))
     if _local["drifted"]:
-        notes.append("config.local.json differs between these trees. Not a rule file, but its "
+        notes.append(("config.local.json exists in this tree and NOT in the main checkout"
+                      if "there" in _local["absent"] else
+                      "config.local.json differs between these trees")
+                     + ". Not a rule file, but its "
                      "keys MERGE WITH UNION semantics — allow_write_roots, deploy_verbs, "
                      "read_roots and every mcp_* grant — so these trees can enforce different "
                      "EFFECTIVE policy while every rule file is byte-identical. "
-                     + _local_keys_sentence(base["local_override"]["keys"]))
+                     + _local_keys_sentence(_local["keys"]))
+    if _local["unreadable"]:
+        # It used to fall through to clean: an unknown policy reported as a matching one.
+        notes.append("config.local.json could not be read on at least one side, so whether these "
+                     "trees enforce the same EFFECTIVE policy is NOT known")
     if notes:
         return {**base, "status": "notes-drifted",
                 "detail": "the rules and harness scripts match; " + " Also, ".join(notes)}
@@ -15731,10 +16260,12 @@ def harden_artifact(p):
         return resolve_read(p), None
     path, name = p.rsplit("#", 1)
     real = resolve_read(path)
-    if real is None or real != os.path.realpath(REMINDERS_F):
-        return None, (f"{p}: a #fragment is understood only on {REMINDERS_F}, where it names a "
-                      "reminder; anywhere else this harness cannot check what it points at")
-    rules, problem = _remind_store()
+    stores = {os.path.realpath(f) for _s, f in REMINDER_STORES}
+    if real is None or real not in stores:
+        return None, (f"{p}: a #fragment is understood only on {REMINDERS_F} or "
+                      f"{REMINDERS_LOCAL_F}, where it names a reminder; anywhere else this "
+                      "harness cannot check what it points at")
+    rules, problem = _remind_read(real)
     if problem:
         return None, f"{p}: {problem}"
     held = [r for r in rules if isinstance(r, dict) and r.get("name") == name]
@@ -16720,6 +17251,10 @@ def build_parser():
     rmd.add_argument("--rule", action="append", help="adopt: only this rule of the tool's (repeat)")
     rmd.add_argument("--update", action="store_true", help="adopt: replace rules already held with the offer's")
     rmd.add_argument("--json", action="store_true", help="discover: the survey as JSON, for setup tools")
+    rmd.add_argument("--local", action="store_true",
+                     help="add/adopt/rm: this machine's store (reminders.local.json, gitignored)")
+    rmd.add_argument("--shared", action="store_true",
+                     help="add/adopt/rm: the project's store (reminders.json, committed)")
     sub.add_parser("statusline")  # statusline entrypoint (limits tap + one-row render); not for humans
     sub.add_parser("sessionstart")  # SessionStart entrypoint (also after compaction); not for humans
     sub.add_parser("readcheck")   # the write guard's require_read check; not for humans

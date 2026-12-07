@@ -28,14 +28,29 @@ DETECTION IS DECLARATIVE, NOT A COMMAND. An offer says how to tell its tool is p
 executed. Discovery runs at setup and at session start over every manifest it walks past, including
 one in a directory nobody chose to trust, so a `detect` that was a shell command would run code from
 every such file. Presence is all detection has to establish, and a PATH lookup and a file test
-establish it without running anything.
+establish it without running anything. `{"env": NAME}` is the third probe: a variable set and
+non-empty. It exists for a tool that is a HOST rather than something installed, an app that runs
+the agent's session and says so in the session's environment (SRCode exports SRCODE_CLI), and
+which is on no PATH, in no `.lamp/` and in no project directory.
+
+A HOST'S RULES ARE TRUE ONLY INSIDE IT. A rule adopted into a project's reminders.json fires in
+every session there, and "open it in your Preview pane" read in a session SRCode is not hosting
+points at a pane that does not exist. `when` is a list of the same probes, judged on every hook
+call, and a rule with one fires only where a probe is present. An offer may set `when` once for
+all its rules.
+
+ADVERTISED, NOT SEARCHED FOR. A host's manifest lives inside the host, so nothing the walk below
+looks at reaches it. GAME_LOOP_OFFERS lists offer files (or directories holding one), separated
+like PATH; a host that wants its rules found exports it into the sessions it runs. That is a
+location the host chose to name, which is the same standard as a `.lamp/` copy someone put there,
+and unlike guessing a location from an unrelated variable it needs no knowledge of any one host.
 """
 import json
 import os
 import re
 
 RULE_KEYS = {"name", "match", "near", "window", "unless", "say", "block_stop", "events",
-             "fires_on", "silent_on", "from"}
+             "fires_on", "silent_on", "from", "when"}
 EVENTS = ("prompt", "pre", "post", "stop")
 HOOK_EVENT = {"UserPromptSubmit": "prompt", "PreToolUse": "pre", "PostToolUse": "post",
               "Stop": "stop"}
@@ -48,7 +63,8 @@ DEFAULT_WINDOW = 300
 EXCERPT = 160
 OFFER_FILE = "game_loop.offer.json"
 OFFER_SCHEMA = 1
-PROBES = ("on_path", "exists")
+PROBES = ("on_path", "exists", "env")
+OFFERS_ENV = "GAME_LOOP_OFFERS"
 
 
 def _compile(pat, field, problems):
@@ -94,6 +110,8 @@ def compile_rule(rule):
         # stop reminder that does not block would fire, be logged, and reach nobody, which is a
         # check with nothing to say looking exactly like one that is working.
         problems.append("events: 'stop' reaches the model only as a block; add block_stop or drop it")
+    if "when" in rule:
+        check_probes("when", rule["when"], problems, negatable=True)
     for side in ("fires_on", "silent_on"):
         ex = rule.get(side)
         if not isinstance(ex, list) or not ex or not all(isinstance(t, str) and t for t in ex):
@@ -106,7 +124,7 @@ def compile_rule(rule):
     if problems:
         return None, problems
     compiled = {"rule": rule, "match": match, "near": near, "unless": unless, "window": window,
-                "events": tuple(events)}
+                "events": tuple(events), "when": rule.get("when") or []}
     for t in rule["fires_on"]:
         if judge(compiled, t) is None:
             problems.append("fires_on example stays SILENT: " + _clip(t))
@@ -224,15 +242,9 @@ def check_offer(doc):
     tool = doc.get("tool")
     if not isinstance(tool, str) or not NAME_RE.match(tool) or "/" in tool:
         problems.append("tool: the tool's name, lower-case letters, digits, dashes and underscores")
-    detect = doc.get("detect")
-    if not isinstance(detect, list) or not detect:
-        problems.append("detect: at least one probe, e.g. {\"on_path\": \"<tool>\"}")
-    else:
-        for p in detect:
-            if not (isinstance(p, dict) and len(p) == 1 and next(iter(p)) in PROBES
-                    and isinstance(next(iter(p.values())), str) and next(iter(p.values()))):
-                problems.append("detect: each probe is one of " + ", ".join(PROBES)
-                                + " with a non-empty string: %r" % (p,))
+    check_probes("detect", doc.get("detect"), problems)
+    if "when" in doc:
+        check_probes("when", doc["when"], problems, negatable=True)
     rules = doc.get("reminders")
     if not isinstance(rules, list):
         problems.append("reminders: a list of rules")
@@ -241,9 +253,40 @@ def check_offer(doc):
     return doc, []
 
 
+def _simple_probe(p):
+    return (isinstance(p, dict) and len(p) == 1 and next(iter(p)) in PROBES
+            and isinstance(next(iter(p.values())), str) and bool(next(iter(p.values()))))
+
+
+def check_probes(field, probes, problems, negatable=False):
+    """`detect` and `when` are the same shape: a non-empty list of one-key probes, each naming a
+    kind this version knows and a non-empty string.
+
+    `when` also takes `{"not": <probe>}`, one level deep. A tool whose own hook already says a
+    thing needs its offer to say it only where that hook is NOT installed, or every project with
+    both hears it twice (showrunner's reach hook, reported by its owner 2026-12-05). `detect` does
+    not take it: detect asks whether the tool is here, and "detected wherever X is missing" would
+    put an offer on show in projects that never heard of the tool."""
+    if not isinstance(probes, list) or not probes:
+        problems.append(field + ": at least one probe, e.g. {\"on_path\": \"<tool>\"}")
+        return
+    for p in probes:
+        if negatable and isinstance(p, dict) and list(p) == ["not"]:
+            if _simple_probe(p["not"]):
+                continue
+            problems.append(field + ": \"not\" takes one probe, not a list or another not: %r" % (p,))
+            continue
+        if not _simple_probe(p):
+            problems.append(field + ": each probe is one of " + ", ".join(PROBES)
+                            + (", or {\"not\": <probe>}" if negatable else "")
+                            + " with a non-empty string: %r" % (p,))
+
+
 def offer_rules(offer):
     """[(qualified_rule, problems)] — each rule's name prefixed with the tool, so two tools can both
-    ship a rule called `secret-handoff` and a project can hold both."""
+    ship a rule called `secret-handoff` and a project can hold both. An offer-level `when` is
+    copied into every rule that does not set its own, so the adopted rule carries its condition
+    with it: the hook reads the project's store, never the offer."""
     out = []
     for r in offer["reminders"]:
         q = dict(r) if isinstance(r, dict) else r
@@ -251,19 +294,31 @@ def offer_rules(offer):
             q["name"] = offer["tool"] + "/" + q["name"]
         if isinstance(q, dict):
             q["from"] = {"tool": offer["tool"], "version": offer.get("version")}
+            if "when" in offer and "when" not in q:
+                q["when"] = offer["when"]
         _c, problems = compile_rule(q)
         out.append((q, problems))
     return out
 
 
-def probe(detect, root, which, exists):
+def probe(detect, root, which, exists, getenv):
     """'present', 'absent', or 'unknown' for a list of probes; ANY present probe is enough.
 
-    `which` and `exists` are passed in (shutil.which, os.path.exists in production) so this stays
-    pure. A probe that raises is UNKNOWN, never ABSENT: "could not look" is not "not there"."""
+    `which`, `exists` and `getenv` are passed in (shutil.which, os.path.exists, os.environ.get in
+    production) so this stays pure. A probe that raises is UNKNOWN, never ABSENT: "could not look"
+    is not "not there"."""
     unknown = False
     for p in detect:
         kind, arg = next(iter(p.items()))
+        if kind == "not" and isinstance(arg, dict):
+            # NEGATION INVERTS ONLY A KNOWN ANSWER. "Could not look" negated is still "could not
+            # look": reading it as present would fire a rule exactly where the hook it defers to
+            # may well be installed.
+            inner = probe([arg], root, which, exists, getenv)
+            if inner == "absent":
+                return "present"
+            unknown = unknown or inner == "unknown"
+            continue
         if kind not in PROBES:
             # check_offer refuses these, so only a caller that skipped it lands here; a probe this
             # version cannot read is still "could not look", and must not hide the offer as absent.
@@ -274,18 +329,21 @@ def probe(detect, root, which, exists):
                 return "present"
             if kind == "exists" and exists(os.path.join(root, arg)):
                 return "present"
+            if kind == "env" and getenv(arg):
+                return "present"
         except Exception:
             unknown = True
     return "unknown" if unknown else "absent"
 
 
-def candidate_paths(root, path_dirs, catalogue_dir, realpath, isfile, listdir):
+def candidate_paths(root, path_dirs, catalogue_dir, realpath, isfile, listdir, advertised=()):
     """Every place an offer may sit, as [(path, where)], tools' own manifests before the catalogue.
 
     WHERE TOOLS LAND, and nowhere else: a lamp-vendored copy (.lamp/<tool>/), a tool installed into
     its own dot-directory at the project root (.showrunner/), and the checkout behind an executable
-    on PATH (bin/<tool> -> its parent). Not a recursive search: a manifest found by walking the
-    whole disk would be one nobody put there for this project."""
+    on PATH (bin/<tool> -> its parent); plus what a host ADVERTISES in GAME_LOOP_OFFERS
+    (`advertised`, each an offer file or a directory holding one). Not a recursive search: a
+    manifest found by walking the whole disk would be one nobody put there for this project."""
     seen, out = set(), []
 
     def add(p, where):
@@ -299,6 +357,9 @@ def candidate_paths(root, path_dirs, catalogue_dir, realpath, isfile, listdir):
     for sub in sorted(_ls(listdir, root)):
         if sub.startswith(".") and sub not in (".git", ".lamp"):
             add(os.path.join(root, sub, OFFER_FILE), "installed")
+    for a in advertised:
+        if a:
+            add(a if a.endswith(".json") else os.path.join(a, OFFER_FILE), "advertised")
     for d in path_dirs:
         for exe in sorted(_ls(listdir, d)):
             target = realpath(os.path.join(d, exe))

@@ -992,6 +992,24 @@
       "change": "New `game_loop remind` verb: add/list/rm/test a reminder (a regex plus a sentence, held to its own fires_on/silent_on examples), and `discover`/`adopt` reminders that installed tools offer in a game_loop.offer.json (or that game_loop's catalogue in .game_loop/offers/ offers for them). install.sh registers `game_loop remindhook` on UserPromptSubmit, PreToolUse (Bash|Write|Edit|NotebookEdit|mcp__.*), PostToolUse (all tools) and Stop. `status` names offers not yet adopted.",
       "consequence": "Nothing fires until a project adds or adopts a reminder; with no .game_loop/reminders.json the hook exits at once. Re-run install.sh to get the four registrations (each is its own entry, so an upgrade adds them), then reload the session. Commit .game_loop/reminders.json if the team should share its reminders: it holds patterns and sentences, never a command. A rule marked block_stop blocks ONE turn-end per matching line per session.",
       "why_it_qualifies": "a new hook runs on every prompt and tool call, and status prints a new line. A consumer, 2026-12-02: their agent offered AirDrop and Signal for a token handoff while the repo had a secrets script for it, and the note saying so was not read at that moment."
+    },
+    {
+      "seq": 107,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "gh door (write guard): gh calls an inline program starts",
+      "change": "The outward-GitHub gate now reads inline python/node/ruby/perl programs (here-doc, -c, -e) for the processes they start, and judges a literal gh command there exactly as a typed one: same verbs, repo reading, standing grants and authorize hatch. The refusal names the call (`started by subprocess.run() in the python program, line 2`). A command built at runtime is not judged and is WARNED about, not refused. The deny header lost its 'at command position' qualifier.",
+      "consequence": "A script that shells out to a gh write verb (or gh api with a mutating method) is now refused without a grant, and an authorize grant is SPENT by it. One act per call site: a call inside a loop is one act, so a one-use grant covers the whole loop. A spawn given its own env= or a runtime cwd= has no readable repo and is never covered by a standing grant; authorize it per use.",
+      "why_it_qualifies": "the same command that passed before is now refused. A consumer, #152: holding a grant for one gh api PATCH, they ran three through subprocess.run in a python here-doc; none was refused and the grant was never spent."
+    },
+    {
+      "seq": 108,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "gh door (write guard): gh api without -X",
+      "change": "A gh api call is now judged by the method gh SENDS: fields (-f/-F) or an --input body with no --method is a POST, any method but GET/HEAD/OPTIONS is a write (a method in a variable included), and -XPOST/--method=PATCH spellings are read. For graphql the query decides: a mutation, or a query the door cannot read (@file, --input, a $VAR, a runtime field), is a write. -X GET with fields stays a read. The refusal says how the method was read.",
+      "consequence": "`gh api <endpoint> -f key=value` with no -X, which passed as a read before, is now refused without a grant, and an authorize grant for `gh api` is spent by it. A gh_standing_writes \"api\" grant covers it as the POST it is. A graphql query read from a file or variable now needs a grant even when it only reads; inline the query to keep it free.",
+      "why_it_qualifies": "commands that passed are now refused. Found while verifying #152: gh api --help (2.102.0) says the method is POST whenever parameters are added, so comments went out through gh api -f with no grant."
     }
   ],
   "schema": 1

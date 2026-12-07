@@ -2352,8 +2352,16 @@ somebody meets it."
     #     the expensive direction. Here the calculus inverts: `gh issue comment` is a phrase this
     #     project WRITES about constantly -- it blocked a grep of this very file, and it sits in the
     #     body of the issue that asked for this check -- so a prose matcher would refuse the repo's
-    #     own documentation of the rule. A verb nested in an interpreter argument is the gap that
-    #     buys, and it is stated here rather than discovered.
+    #     own documentation of the rule. A verb nested in `bash -c` or a substitution is the gap
+    #     that buys, and it is stated here rather than discovered.
+    #
+    #     A gh CALL AN INLINE PROGRAM STARTS IS A PIECE TOO (#152). A consumer held a grant for one
+    #     `gh api` PATCH and ran three through subprocess.run in a python here-doc: none refused,
+    #     none spent the grant. gh_door now reads each python/node/ruby/perl program for the
+    #     processes it starts (_gl_impl.interpreter_spawns) and judges a literal one here, exactly
+    #     as a command typed at the prompt, with `via` naming the call. One act per CALL SITE: a
+    #     call inside a loop is one act, and the grant it spends covers every pass. A command built
+    #     at runtime cannot be judged; the shell section below warns about it instead.
     #
     #     EVERY OUTWARD PIECE, NOT THE FIRST (2026-12-01). The reader used to stop at the first hit,
     #     so a grant for one comment carried a repo delete chained behind it. The reader now lives
@@ -2389,17 +2397,19 @@ print("\n".join(w["act"] for w in d["writes"] if not w["grant"]))')
 import json, os
 d = json.loads(os.environ["GH_DOOR"])
 for w in d["writes"]:
+    via = ("\n              started by " + w["via"]) if w.get("via") else ""
     if w["grant"]:
-        print("  covered    %s on %s (gh_standing_writes: %s)" % (w["act"], w["repo"], w["grant"]))
+        print("  covered    %s on %s (gh_standing_writes: %s)%s" % (w["act"], w["repo"], w["grant"], via))
     else:
-        print("  NOT COVERED %s on %s (%s)" % (w["act"], w["repo"] or "an unknown repo", w["repo_why"]))
+        sends = ("\n              it sends %s: %s" % (w["method"], w["method_why"])) if w.get("method_why") else ""
+        print("  NOT COVERED %s on %s (%s)%s%s" % (w["act"], w["repo"] or "an unknown repo", w["repo_why"], sends, via))
 if d["policy_errors"]:
     print("")
     print("gh_standing_writes IS SET AND REFUSED WHOLE, so none of it applies:")
     for e in d["policy_errors"]:
         print("  - " + e)')
           gh_first=$(printf '%s\n' "$gh_need" | sed -n 1p)
-          deny "BLOCKED: outward GitHub write at command position -> $(printf '%s' "$gh_need" | paste -sd, - | sed 's/,/, /g')
+          deny "BLOCKED: outward GitHub write -> $(printf '%s' "$gh_need" | paste -sd, - | sed 's/,/, /g')
 $gh_report
 
 This is visible to other people, under the account owner's name, and it does not come back. The MCP
@@ -2407,8 +2417,11 @@ door refuses the identical action and asks for a hatch; this one used to let it 
 which made the log read as MORE controlled than the tool actually was — every MCP call carried the
 human's words, and the shell equivalent carried nothing.
 
-READS ARE UNTOUCHED: gh issue list, gh pr view, gh pr checks, gh api without -X. Only the verbs
-somebody else can see are here. EVERY write in the command must be covered, not only the first.
+READS ARE UNTOUCHED: gh issue list, gh pr view, gh pr checks, and a gh api that sends GET. Note gh
+api POSTs when given -f/-F fields or an --input body and no --method, and a graphql mutation is a
+write; -X GET keeps fields a read. Only the verbs somebody else can see are here. EVERY write in the command must be covered, not only the first.
+A gh call that a python, node, ruby or perl program in this command STARTS is a write here too, one
+per call site: a call inside a loop is ONE act, so the grant it spends covers every pass of it.
 
 If a HUMAN has explicitly authorized this, quote them and try again:
   game_loop authorize --path \"$gh_first\" --reason \"<their exact words>\" [--uses N]
@@ -2425,8 +2438,8 @@ part of your command runs — so authorize-then-verb in ONE command is refused a
 granted. Everything else in that command is discarded too, including a here-doc writing the body
 file you were about to pass. Authorize in one call; run the verb in the next.
 
-WRITING ABOUT THE VERB RATHER THAN RUNNING IT? You are not: this matches COMMAND POSITION only, so
-prose quoting the command is not affected, and neither is a --body-file whose CONTENTS mention it."
+WRITING ABOUT THE VERB RATHER THAN RUNNING IT? You are not: this matches COMMAND POSITION, and the
+commands an inline program starts, so prose quoting the command is not affected, and neither is a --body-file whose CONTENTS mention it."
         fi
         printf '%s\n' "gh: '$(printf '%s' "$gh_need" | paste -sd, -)' allowed by a spent human authorization — $(printf '%s' "$gh_auth" | sed -n 2p)" >&2
       fi
@@ -2473,6 +2486,9 @@ if re.search(r"(?:^|[^A-Za-z0-9_.-])(?:python[0-9.]*|node(?:js)?|ruby|perl)(?:[^
         sys.path.insert(0, os.path.join(os.environ["CODE_DIR"], "bin"))
         import _gl_impl
         interp = _gl_impl.interpreter_writes(cmd, cwd)
+        # The processes those programs START, read for the gh door (#152). Only the ones it could
+        # not judge reach this section, as warnings: the door itself judges the rest.
+        interp["spawns_unjudged"] = _gl_impl.interpreter_spawns(cmd, cwd)["unjudged"]
         cmd = interp["shell_text"]
     except Exception as e:
         interp = {"targets": [], "unresolved": [], "unparsed": [
@@ -3007,8 +3023,12 @@ for h_ in dict.fromkeys(interp_hits):
 for w_ in interp["unresolved"]:
     print("INTERP_WARN\t%s: %s, line %s of that program, writes a path not written as a literal"
           % (w_["lang"], w_["call"], w_["line"]))
+for w_ in interp.get("spawns_unjudged", []):
+    print("INTERP_WARN\t%s: %s, line %s of that program, starts a process the gh gate cannot judge: %s"
+          % (w_["lang"], w_["call"], w_["line"], w_["why"]))
 for w_ in interp["unparsed"]:
-    print("INTERP_WARN\t%s: not read for writes, because %s" % (w_["lang"], w_["why"]))
+    print("INTERP_WARN\t%s: not read for writes or for the processes it starts, because %s"
+          % (w_["lang"], w_["why"]))
 PY
 )
 
@@ -3257,10 +3277,10 @@ perl write call missing from its table."
       fi
     fi
     if [ -n "${interp_warn:-}" ]; then
-      interp_warn_note="game_loop: these interpreter writes were NOT judged, so nothing checked where they land:
+      interp_warn_note="game_loop: these interpreter calls were NOT judged, so nothing checked where they land or what they run:
 $(printf '%s\n' "$interp_warn" | sed 's/^/    /')
-A path built at runtime, or a program that does not parse, cannot be judged from the command
-text. If one can land outside this repo, knowing where is on you."
+A path or a command built at runtime, or a program that does not parse, cannot be judged from the
+command text. If one can land outside this repo, or write to GitHub, knowing that is on you."
       if [ -n "$interp_note" ]; then
         interp_note="$interp_note
 $interp_warn_note"
