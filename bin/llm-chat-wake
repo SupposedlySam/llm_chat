@@ -240,15 +240,20 @@ def post_to_inbox(path, token, text):
              + "\n")
     conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     conn.settimeout(5)
+    sent = False
     try:
         conn.connect(path)
         conn.sendall(lines.encode())
         conn.shutdown(socket.SHUT_WR)
+        sent = True
         while conn.recv(4096):
             pass
         return True
     except socket.timeout:
-        return True               # sent; the inbox simply kept the line open
+        # After SHUT_WR a timeout only means the inbox kept the line open:
+        # the post is out. One in connect() or sendall() means it never
+        # left, and must not be logged as a wake that was posted.
+        return sent
     except OSError:
         return False
     finally:

@@ -123,6 +123,52 @@ class InboxTest(unittest.TestCase):
         missing = os.path.join(self.box.dir, "gone.sock")
         self.assertFalse(self.mod.post_to_inbox(missing, "t", "hi"))
 
+    def post_with_timeout_at(self, step):
+        """post_to_inbox against a socket whose `step` times out."""
+        class Stalls:
+            def __init__(self, *a):
+                self.shut = False
+
+            def settimeout(self, _):
+                pass
+
+            def connect(self, _):
+                if step == "connect":
+                    raise socket.timeout()
+
+            def sendall(self, _):
+                if step == "sendall":
+                    raise socket.timeout()
+
+            def shutdown(self, _):
+                self.shut = True
+
+            def recv(self, _):
+                if step == "recv":
+                    raise socket.timeout()
+                return b""
+
+            def close(self):
+                pass
+
+        real = self.mod.socket.socket
+        self.mod.socket.socket = Stalls
+        try:
+            return self.mod.post_to_inbox(self.box.path, "t", "hi")
+        finally:
+            self.mod.socket.socket = real
+
+    def test_a_timeout_BEFORE_the_line_was_sent_is_a_failed_post(self):
+        """2026-12-07: a timeout in connect() or sendall() was caught by the
+        same clause as one after shutdown, so wake.exit logged a wake as
+        posted that never left. Only after SHUT_WR is the line sent."""
+        self.assertFalse(self.post_with_timeout_at("connect"))
+        self.assertFalse(self.post_with_timeout_at("sendall"))
+
+    def test_a_timeout_AFTER_shutdown_is_still_a_sent_post(self):
+        """The inbox may simply keep the connection open after reading."""
+        self.assertTrue(self.post_with_timeout_at("recv"))
+
     def test_alive_means_ACCEPTS_not_merely_exists(self):
         """Dead sessions leave socket files behind; this machine had more of
         them than live sessions."""
