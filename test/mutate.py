@@ -3477,9 +3477,10 @@ NOT_SWEPT = {
         "no-lsof and unparseable asserted directly — the four bind shapes "
         "against REAL sockets, because a stub of lsof's format proves nothing "
         "when the format is what the first version got wrong",
-    "bin/llm_chat:serve_command": "the bind flag and the port asserted "
-        "directly, plus a scan proving no doc or script spells the command "
-        "without a bind — the prose copies are where the wide one survived",
+    "bin/llm_chat:serve_command": "the bind flag, `--release` and the port "
+        "asserted directly, plus a scan proving no doc or script spells the "
+        "command without both flags — the prose copies are where the wide "
+        "one survived",
     "bin/llm_chat:own_checkout": "own, copy, no-repo and symlinked-own "
         "asserted directly against REAL git, because the defect it exists for "
         "was what git actually answers and no stub could have caught it",

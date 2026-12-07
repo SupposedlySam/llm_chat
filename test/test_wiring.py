@@ -628,6 +628,13 @@ class ServeCommandTest(unittest.TestCase):
     def test_the_serve_command_binds_LOOPBACK(self):
         self.assertIn("--host=::1", cli.serve_command(7717))
 
+    def test_the_serve_command_runs_without_FILE_WATCHERS(self):
+        """Dev mode (no `--release`) keeps file watchers and recompiles on
+        change; llm_chat compiles before every start and restarts on
+        purpose, so the watchers only cost the machine. The 7717 server ran
+        that way for 38 days from this repo's root."""
+        self.assertIn("--release", cli.serve_command(7717))
+
     def test_the_port_is_the_one_asked_for(self):
         """A hardcoded 7717 would silently serve the wrong workspace for
         anyone running a second server, which the README documents doing."""
@@ -662,7 +669,10 @@ class ServeCommandTest(unittest.TestCase):
             for number, line in enumerate(lines, 1):
                 if "zonai serve --port" not in line:
                     continue
-                if "--host=" in line:
+                # BOTH flags, so a by-hand command copied from a doc starts
+                # the same server the program does: loopback, and no file
+                # watchers.
+                if "--host=" in line and "--release" in line:
                     continue
                 # The two lines that MUST show the wide form: they are the
                 # measurement, quoted as evidence of what it does. Recognised

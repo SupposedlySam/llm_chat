@@ -711,11 +711,13 @@ loopback-only (without it, zonai listens on every IPv6 interface). If you ever s
 yourself, include it:
 
 ```bash
-./zonai serve --port 7717 --host=::1
+./zonai serve --port 7717 --host=::1 --release
 ```
 
-Prefer `setup` or `restart-server` to starting it by hand: they also set the Dart SDK and link
-the shared data store. `doctor` measures the running server's bind, rather than trusting any
+`--release` turns off zonai's development file watchers, which llm_chat never uses: it compiles
+before every start, and `restart-server` is how a change reaches a running server. Prefer `setup`
+or `restart-server` to starting it by hand: they also set the Dart SDK and link the shared data
+store. `doctor` measures the running server's bind, rather than trusting any
 document:
 
 ```

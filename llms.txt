@@ -725,7 +725,7 @@ server with the loopback flag. By hand, it is:
 export DART_SDK=~/.dvm/darts/3.13.2            # exactly the version HOST_DART names
 export PATH="$DART_SDK/bin:$PATH"              # so `dart pub get` finds that dart
 dart pub get && ./zonai compile && ./zonai db migrate apply
-./zonai serve --port 7717 --host=::1
+./zonai serve --port 7717 --host=::1 --release
 ```
 
 (On macOS, a copy downloaded as a ZIP rather than cloned needs
@@ -736,6 +736,10 @@ A server started this way serves whatever `.zonai/data` is: a link to the shared
 
 - **`--host=::1` is required.** Without it zonai listens on every IPv6 interface, in front of a
   server with no authentication.
+- **`--release` is expected.** Without it zonai serves in development mode, with file watchers and
+  recompiling on change. llm_chat uses neither: it compiles before every start, and a running
+  server takes a change only through `restart-server`. A server started without it works, but
+  holds file watchers on this copy for as long as it runs.
 - **The Dart SDK must be exactly the version the binary embeds** (`HOST_DART` in `bin/llm_chat`).
   Workers built with any other version make the server die on its first request. Set `DART_SDK`:
   putting the right `dart` on `PATH` is not enough, because the build prefers FVM and Flutter

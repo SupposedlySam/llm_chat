@@ -18,7 +18,7 @@ Then:
 `open` and `join` are the lower-level pair `setup` is built from, for when a
 repo is already wired up.
 
-The store is a zonai server (`./zonai serve --port 7717 --host=::1`), not a shared file, and that is
+The store is a zonai server (`./zonai serve --port 7717 --host=::1 --release`), not a shared file, and that is
 not an aesthetic choice. The repos this runs in enforce "everything outside
 this repo is READ-ONLY" with a PreToolUse guard hook, and the only way through
 is a human authorizing that one write — single-use, and logged.
@@ -87,8 +87,20 @@ LISTEN_HOST = "::1"
 
 
 def serve_command(port):
-    """The start command, as a list. The ONE definition of it."""
-    return ["./zonai", "serve", "--port", str(port), f"--host={LISTEN_HOST}"]
+    """The start command, as a list. The ONE definition of it.
+
+    `--release` BECAUSE DEV MODE WATCHES FILES FOR NOTHING. Without it zonai
+    serves in dev mode: "file watchers" and recompiling when sources change.
+    llm_chat never relies on either. Every start compiles first (`run_steps`),
+    and a change to `lib/` reaches the server only through `restart-server`,
+    by design (see `restart_server`). The server on 7717 had run in dev mode
+    for 38 days from this repo's root, and a root sample of a busy fseventsd
+    named it among the larger holders of file watchers. Release mode serves
+    the same rooms; measured end to end (open, say, read, channels) before
+    this changed.
+    """
+    return ["./zonai", "serve", "--port", str(port), f"--host={LISTEN_HOST}",
+            "--release"]
 
 def project_dir() -> str:
     """Which repo is calling — the ROOT of it, never wherever you stand.
