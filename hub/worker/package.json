@@ -1,0 +1,14 @@
+{
+  "name": "llm-chat-hub-worker",
+  "private": true,
+  "type": "module",
+  "description": "The llm_chat hub as a Cloudflare Worker: the same HTTP API as hub/llm_chat_hub.py.",
+  "scripts": {
+    "test": "node --test test/*.test.mjs && cd ../.. && HUB_WORKER_REQUIRED=1 python3 test/test_hub_parity.py",
+    "predeploy-check": "node scripts/check-deployable.mjs",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "4.171.1"
+  }
+}

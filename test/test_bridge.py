@@ -10,10 +10,8 @@ code; only the two network hops are short-circuited.
 import io
 import json
 import os
-import random
 import sys
 import tempfile
-import time
 import unittest
 import urllib.parse
 from contextlib import redirect_stderr, redirect_stdout
@@ -362,7 +360,10 @@ class AudienceTest(unittest.TestCase):
                          ("acme,ann.x", ["ann.x"]))
 
 
-class HubTest(unittest.TestCase):
+class DevModeTest(unittest.TestCase):
+    """What only the Python hub's dev-insecure mode has. Everything the hub
+    does over HTTP is in test_hub_parity.py, run against every hub."""
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -370,48 +371,10 @@ class HubTest(unittest.TestCase):
         self.addCleanup(store.db.close)
         self.hub = hub_mod.Hub(store, hub_mod.insecure_namespaces)
 
-    def post(self, ns, body):
-        return self.hub.handle("POST", "/v1/rooms/r/messages", {},
-                               {"X-Hub-Namespace": ns}, body)
-
-    def test_a_machine_may_speak_ONLY_for_its_own_namespace(self):
-        with self.assertRaises(hub_mod.Refused) as refused:
-            self.post("jonah", {"from": "bob.owner", "text": "hi",
-                                "origin_seq": 1})
-        self.assertEqual(refused.exception.status, 403)
-        with self.assertRaises(hub_mod.Refused):
-            self.hub.handle("PUT", "/v1/presence", {},
-                            {"X-Hub-Namespace": "jonah"},
-                            {"live": ["bob.owner"]})
-
-    def test_a_RETRY_is_not_a_second_message(self):
-        body = {"from": "jonah.acme", "text": "hi", "origin_seq": 7}
-        first = self.post("jonah", body)
-        again = self.post("jonah", body)
-        self.assertEqual(first[1]["seq"], again[1]["seq"])
-        self.assertEqual(again[0], 200)
-        self.assertEqual(len(self.hub.store.since("r", 0)), 1)
-
-    def test_seq_is_per_room_and_gap_free(self):
-        for i in range(3):
-            self.post("jonah", {"from": "jonah.a", "text": str(i),
-                                "origin_seq": i})
-        self.assertEqual([m["seq"] for m in self.hub.store.since("r", 0)],
-                         [1, 2, 3])
-        self.assertEqual([m["seq"] for m in self.hub.store.since("r", 2)],
-                         [3])
-
     def test_no_namespace_header_is_refused_in_dev_mode(self):
         with self.assertRaises(hub_mod.Refused) as refused:
             self.hub.handle("GET", "/v1/whoami", {}, {}, None)
         self.assertEqual(refused.exception.status, 401)
-
-    def test_a_ROOM_LIST_limits_what_exists(self):
-        self.hub.rooms = {"acme-desk"}
-        with self.assertRaises(hub_mod.Refused) as refused:
-            self.hub.handle("GET", "/v1/rooms/other/messages", {},
-                            {"X-Hub-Namespace": "jonah"}, None)
-        self.assertEqual(refused.exception.status, 404)
 
     def test_dev_insecure_will_not_bind_beyond_loopback(self):
         saved = os.environ.get("HUB_AUTH")
@@ -627,110 +590,6 @@ class HubEnvTest(unittest.TestCase):
             json.dump({"keys": []}, f)
         self.assertEqual(hub_mod.AccessVerifier._fetch("file://" + path),
                          {"keys": []})
-
-
-# ── Cloudflare Access tokens, signed here with a throwaway RSA key ───────────
-def _probable_prime(bits, rng):
-    while True:
-        n = rng.getrandbits(bits) | (1 << bits - 1) | 1
-        if all(n % p for p in (3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)) and \
-                all(pow(rng.randrange(2, n - 1), n - 1, n) == 1
-                    for _ in range(20)):
-            return n
-
-
-def _keypair(bits=1024, seed=7):
-    rng = random.Random(seed)
-    e = 65537
-    while True:
-        p, q = _probable_prime(bits // 2, rng), _probable_prime(bits // 2, rng)
-        phi = (p - 1) * (q - 1)
-        if p != q and phi % e:
-            return p * q, e, pow(e, -1, phi)
-
-
-KEY = _keypair()
-
-
-def _b64(data):
-    import base64
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
-
-
-def token(claims, alg="RS256", kid="k1", key=KEY):
-    import hashlib
-    n, e, d = key
-    head = _b64(json.dumps({"alg": alg, "kid": kid}).encode())
-    body = _b64(json.dumps(claims).encode())
-    k = (n.bit_length() + 7) // 8
-    digest = hub_mod.SHA256_PREFIX + hashlib.sha256(
-        ("%s.%s" % (head, body)).encode()).digest()
-    em = b"\x00\x01" + b"\xff" * (k - len(digest) - 3) + b"\x00" + digest
-    sig = pow(int.from_bytes(em, "big"), d, n).to_bytes(k, "big")
-    return "%s.%s.%s" % (head, body, _b64(sig))
-
-
-class AccessTokenTest(unittest.TestCase):
-    TEAM = "team.cloudflareaccess.com"
-
-    def setUp(self):
-        n, e, _ = KEY
-        certs = {"keys": [{"kid": "k1", "kty": "RSA",
-                           "n": _b64(n.to_bytes((n.bit_length() + 7) // 8,
-                                                "big")),
-                           "e": _b64(e.to_bytes(3, "big"))}]}
-        self.verifier = hub_mod.AccessVerifier(self.TEAM, "AUD1",
-                                               fetch=lambda url: certs)
-        self.namespace_for = hub_mod.access_namespaces(
-            self.verifier, {"abc.access": "jonah", "other.access": "bob"})
-
-    def claims(self, **over):
-        c = {"aud": ["AUD1"], "iss": "https://" + self.TEAM,
-             "exp": time.time() + 60, "common_name": "abc.access"}
-        c.update(over)
-        return c
-
-    def ns(self, tok):
-        return self.namespace_for({"Cf-Access-Jwt-Assertion": tok})
-
-    def test_a_valid_service_token_maps_to_its_namespace(self):
-        self.assertEqual(self.ns(token(self.claims())), "jonah")
-
-    def test_a_body_swapped_onto_a_real_signature_is_refused(self):
-        """Jonah's valid token, with the body edited to claim Bob's client
-        id — a MAPPED one, so only the signature check can refuse it."""
-        tampered = token(self.claims()).split(".")
-        tampered[1] = _b64(json.dumps(self.claims(
-            common_name="other.access")).encode())
-        with self.assertRaises(hub_mod.Refused) as refused:
-            self.ns(".".join(tampered))
-        self.assertIn("signature", str(refused.exception))
-
-    def test_every_way_to_be_wrong_is_refused(self):
-        tampered = token(self.claims()).split(".")
-        tampered[1] = _b64(json.dumps(self.claims(
-            common_name="other.access")).encode())
-        cases = {
-            "tampered body": ".".join(tampered),
-            "other app": token(self.claims(aud=["AUD2"])),
-            "other team": token(self.claims(iss="https://evil.example")),
-            "expired": token(self.claims(exp=time.time() - 1)),
-            "alg none": token(self.claims(), alg="none"),
-            "unknown key": token(self.claims(), kid="k2"),
-            "no token": None,
-            "junk": "not.a.jwt",
-        }
-        for name, tok in cases.items():
-            with self.subTest(case=name):
-                with self.assertRaises(hub_mod.Refused):
-                    self.namespace_for({} if tok is None else
-                                       {"Cf-Access-Jwt-Assertion": tok})
-
-    def test_a_valid_token_with_NO_namespace_names_its_client_id(self):
-        with self.assertRaises(hub_mod.Refused) as refused:
-            self.ns(token(self.claims(common_name="new.access")))
-        self.assertEqual(refused.exception.status, 403)
-        self.assertIn("new.access", str(refused.exception))
 
 
 if __name__ == "__main__":

@@ -6,7 +6,9 @@ credential; the bridge puts this machine's key up when it changes and writes
 the other machines' keys into the presence record the CLI reads.
 
 The hub here is the real hub on a temporary SQLite file, reached through its
-`handle` method, with a fake clock. The bridge side gets fakes at each of its
+`handle` method, with a fake clock: what only a clock can show. What any
+client can see over HTTP (refusals, the namespace, the log) is in
+hub_cases.py, run against every hub by test_hub_parity.py. The bridge side gets fakes at each of its
 boundaries: a counting hub client, a key source, and a list for what it says.
 """
 import io
@@ -88,73 +90,10 @@ class HubKeysTest(unittest.TestCase):
         self.assertEqual(self.keys()["jonah"],
                          {"age": KEY_B, "set_at": 5000})
 
-    def test_the_namespace_comes_from_the_CREDENTIAL_never_the_body(self):
-        status, payload = self.call(
-            "PUT", "jonah", {"age": KEY_A, "namespace": "bob"})
-        self.assertEqual((status, payload["namespace"]), (200, "jonah"))
-        self.assertEqual(sorted(self.keys()), ["jonah"],
-                         "a body naming another machine must not set its key")
-
-    def test_anything_but_an_age_public_key_is_a_400(self):
-        bad = {
-            "missing": {},
-            "not a string": {"age": 7},
-            "empty": {"age": ""},
-            "too short": {"age": KEY_A[:-1]},
-            "too long": {"age": KEY_A + "q"},
-            "upper case": {"age": KEY_A.upper()},
-            "not bech32 (b)": {"age": "age1" + "b" * 58},
-            "a SECRET key": {"age": "AGE-SECRET-KEY-1" + "Q" * 58},
-            "padded": {"age": " " + KEY_A},
-            "trailing newline": {"age": KEY_A + "\n"},
-        }
-        for name, body in bad.items():
-            with self.subTest(case=name):
-                with self.assertRaises(hub_mod.Refused) as refused:
-                    self.call("PUT", "jonah", body)
-                self.assertEqual(refused.exception.status, 400)
-        for body in (None, [KEY_A], KEY_A):
-            with self.subTest(body=body):
-                with self.assertRaises(hub_mod.Refused) as refused:
-                    self.call("PUT", "jonah", body)
-                self.assertEqual(refused.exception.status, 400)
-        self.assertEqual(self.keys(), {}, "nothing refused was stored")
-
-    def test_keys_need_a_credential_like_every_other_route(self):
-        for method in ("GET", "PUT"):
-            with self.subTest(method=method):
-                with self.assertRaises(hub_mod.Refused) as refused:
-                    self.hub.handle(method, "/v1/keys", {}, {},
-                                    {"age": KEY_A})
-                self.assertEqual(refused.exception.status, 401)
-
     def test_a_key_is_kept_across_a_restart_of_the_hub(self):
         self.call("PUT", "jonah", {"age": KEY_A})
         again = hub_mod.Hub(self.hub.store, hub_mod.insecure_namespaces)
         self.assertEqual(again.keys.all_keys()["jonah"]["age"], KEY_A)
-
-    def test_over_HTTP_the_log_never_carries_the_body(self):
-        """Method, path and status only, as for messages."""
-        from http.server import HTTPServer
-        import threading
-        server = HTTPServer(("127.0.0.1", 0), hub_mod.make_handler(self.hub))
-        self.addCleanup(server.server_close)
-        client = bridge_mod.Hub({
-            "hub": "http://127.0.0.1:%d" % server.server_address[1],
-            "namespace": "jonah", "dev_namespace_header": True})
-        result = {}
-        worker = threading.Thread(target=lambda: result.update(
-            v=client.request("PUT", "/v1/keys", {"age": KEY_A})))
-        log = io.StringIO()
-        with redirect_stderr(log):
-            worker.start()
-            while worker.is_alive():
-                server.timeout = 0.05
-                server.handle_request()
-        self.assertEqual(result["v"],
-                         (200, {"namespace": "jonah", "changed": True}))
-        self.assertIn("PUT /v1/keys", log.getvalue())
-        self.assertNotIn(KEY_A, log.getvalue())
 
 
 class CountingHub:

@@ -1,0 +1,44 @@
+// The llm_chat hub on Cloudflare Workers. hub/README.md, "Deploy on
+// Cloudflare Workers", says what to create and set before `wrangler deploy`.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "llm-chat-hub",
+  "main": "src/index.js",
+  "compatibility_date": "2025-09-01",
+
+  // Refuses the deploy when this config asks for anything but HUB_AUTH=access,
+  // when `main` reaches code outside src/, or when src/ trusts the dev-mode
+  // namespace header. `wrangler deploy` runs it first and stops on a failure.
+  // The Worker also refuses to start unless HUB_AUTH=access (src/index.js),
+  // which catches what this cannot see: --var, a secret, another --config.
+  "build": { "command": "node scripts/check-deployable.mjs" },
+
+  // Set your hostname here, for example
+  //   "routes": [{ "pattern": "hub.example.com", "custom_domain": true }],
+  // and put a Cloudflare Access application in front of it.
+  //
+  // workers.dev is off: nothing checks a token on that name before the
+  // Worker does. The Worker refuses a request without a token anyway.
+  "workers_dev": false,
+  "preview_urls": false,
+
+  "vars": {
+    "HUB_AUTH": "access",
+    // A comma list; when set, only these rooms exist on this hub.
+    "HUB_ROOMS": "acme-desk"
+  },
+  // Set as secrets, not here (`wrangler secret put <NAME>`):
+  //   CF_TEAM_DOMAIN   <team>.cloudflareaccess.com
+  //   CF_ACCESS_AUD    the Access application's AUD tag
+  //   HUB_NAMESPACES   {"<jonah client id>": "jonah", "<bob client id>": "bob"}
+
+  "durable_objects": {
+    "bindings": [
+      { "name": "ROOMS", "class_name": "RoomLog" },
+      { "name": "DIRECTORY", "class_name": "HubDirectory" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["RoomLog", "HubDirectory"] }
+  ]
+}
