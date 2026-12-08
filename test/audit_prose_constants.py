@@ -8,7 +8,7 @@ RUN BEFORE BUILDING A CHECK FOR IT, and the answer was: do not build one.
 
 THE ARGUMENT THIS SETTLED. A day of stale-prose defects — "reverts eleven
 fixes" (230), "default 200" (600), "the suite fingerprints .llm_chat/ and
-.claude/" (it asks git) — plus wcs finding a module docstring that described
+.claude/" (it asks git) — plus acme finding a module docstring that described
 the pre-fix world two hours after the fix landed, in the same file, written by
 them. From that I said a blind-spot note is a stale exemption in prose and
 that I had no mechanism for it.
@@ -28,7 +28,7 @@ scans them for a server start command with no bind address.
 
 What caught the rest was not a scanner. It was the tests — a change to
 DEFAULT_MAX_MESSAGES that broke nothing revealed that nothing referenced it —
-and wcs's own move: taking a claim to the artifact. The transferable thing is
+and acme's own move: taking a claim to the artifact. The transferable thing is
 a test that makes the author name their evidence, which is what kept "NO
 RECORD" from being written as "STOPPED". That is a practice, not a scan, and
 this file exists to record that the scan was measured and refused.

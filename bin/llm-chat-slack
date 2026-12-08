@@ -772,7 +772,7 @@ def say(room, identity, text, addressing=None, thread=None):
     # returned True, the caller counted `relayed += 1`, and the cursor moved
     # past a message that never left. Nothing looked wrong anywhere.
     #
-    # wcs relayed the framing from the gents owner, and it is the right one:
+    # acme relayed the framing from the gents owner, and it is the right one:
     # an effector that silently no-ops yields FALSE CONFIDENCE rather than
     # zero output. That is why this was invisible — the count went up.
     if done.returncode != 0:
@@ -990,7 +990,7 @@ def pump_threads(config, slack, messages, threads, members=None):
                     # was never looked at again — on the one channel where the
                     # sender is a person, waiting.
                     #
-                    # wcs reported it and showrunner named the shape: one
+                    # acme reported it and showrunner named the shape: one
                     # value answering two questions — "how far have I read"
                     # and "what is safe to never re-read" — which disagree in
                     # exactly the case that matters. Stopping here keeps them

@@ -26,7 +26,7 @@ REAL = """🧞 llm_chat #36 granted — 7126b91
   /Users/supposedlysam/dev/game_loop  #33 → #36
   /Users/supposedlysam/dev/lamp  #33 → #36
   /Users/supposedlysam/dev/showrunner  #35 → #36
-  /Users/supposedlysam/dev/wholesale-command-station  #35 → #36
+  /Users/supposedlysam/dev/acme-station  #35 → #36
    Only projects that ran `lamp add` are counted.
 """
 

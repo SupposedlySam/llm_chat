@@ -351,7 +351,7 @@ class RepoDamageTest(unittest.TestCase):
                          "— the exclusion is being matched against directories")
 
     def test_AN_ESCAPE_OUTSIDE_THE_NAMED_DIRECTORIES_IS_CAUGHT(self):
-        """The gap wcs named in #learnings: "a guard that names directories
+        """The gap acme named in #learnings: "a guard that names directories
         reports all-clear about a set that stopped containing everything."
 
         This watched `.llm_chat/` and `.claude/` only, so a test writing into

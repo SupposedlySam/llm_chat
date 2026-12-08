@@ -467,7 +467,7 @@ class DeliverScopeTest(unittest.TestCase):
             self.assertEqual(list(deliver.joined_for(A) or {}), ["shared"])
 
     def test_the_TERMINAL_case_is_not_empty_either(self):
-        """wcs's refinement, and the half a bare `continue` misses.
+        """acme's refinement, and the half a bare `continue` misses.
 
         With only the fallthrough, a corrupt session file plus NO project file
         runs off the end of the loop and returns {} — deaf again by the same

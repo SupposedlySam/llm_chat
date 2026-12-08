@@ -105,7 +105,7 @@ class QuietTest(unittest.TestCase):
         not tell them apart, and this mutation SURVIVED the first honest sweep
         while reading as defended.
 
-        wcs's rule, exactly: when a derived value combines two quantities, the
+        acme's rule, exactly: when a derived value combines two quantities, the
         fixture has to give them DIFFERENT values."""
         self.tool_ran(ago=30)
         def dead(*a, **kw):
@@ -263,7 +263,7 @@ class ReportingTest(unittest.TestCase):
         project", which is not the fact "no agent ran a tool" — and a bare
         number invites you to read the second.
 
-        wcs's rule, from #learnings while this was being written: when a
+        acme's rule, from #learnings while this was being written: when a
         computation's inputs can each be independently missing, the guard
         belongs on the COMPUTATION. The strict form refuses to produce a
         number; here the message signal is genuinely server-wide, so the
@@ -518,7 +518,7 @@ class RunTest(unittest.TestCase):
 
     def test_THE_DECISION_ALSO_SAYS_WHEN_ITS_VIEW_WAS_PARTIAL(self):
         """The caveat had been added to the REPORT and not to the run, which
-        is the site where partial sight actually costs something. wcs's
+        is the site where partial sight actually costs something. acme's
         second rule, an hour after the first: when you add a precondition to a
         derived value, grep for the arithmetic rather than the field."""
         self.queue()

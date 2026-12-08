@@ -4,7 +4,7 @@ Two machines are simulated in-process: each has its own fake llm_chat server
 and its own project, and runs the real CLI code (`cli.run`) for every call the
 bridge makes. The hub is the real hub, on a temporary SQLite file, reached
 through its `handle` method rather than HTTP. So everything between "an agent
-says something on Jonah's Mac" and "Morgan's agent is woken" is production
+says something on Jonah's Mac" and "Bob's agent is woken" is production
 code; only the two network hops are short-circuited.
 """
 import io
@@ -25,7 +25,7 @@ cli = load("llm_chat")
 bridge_mod = load("llm-chat-bridge")
 hub_mod = load(os.path.join("hub", "llm_chat_hub.py"), "llm_chat_hub")
 
-ROOM = "wcs-desk"
+ROOM = "acme-desk"
 
 
 class Machine:
@@ -109,8 +109,8 @@ class BridgeTest(unittest.TestCase):
         real_host = cli.host_sessions
         cli.host_sessions = lambda: []
         self.addCleanup(lambda: setattr(cli, "host_sessions", real_host))
-        self.jonah = self.machine("jonah", "wcs")
-        self.morgan = self.machine("morgan", "owner")
+        self.jonah = self.machine("jonah", "acme")
+        self.bob = self.machine("bob", "owner")
 
     def machine(self, name, agent):
         m = Machine(name, self.tmp.name)
@@ -126,7 +126,7 @@ class BridgeTest(unittest.TestCase):
 
     def cycle(self, *machines):
         with redirect_stderr(io.StringIO()):
-            for m in machines or (self.jonah, self.morgan):
+            for m in machines or (self.jonah, self.bob):
                 m.bridge.cycle()
 
     def said_on_hub(self):
@@ -137,98 +137,98 @@ class BridgeTest(unittest.TestCase):
     def from_(self, machine, sender):
         return [m for m in machine.messages() if m["from_identity"] == sender]
 
-    # ── the acceptance test wcs asked for ────────────────────────────────────
+    # ── the acceptance test acme asked for ────────────────────────────────────
     def test_each_side_WAKES_the_other_and_nothing_ECHOES(self):
         self.cycle()                                   # readers join
-        self.morgan.say("owner", "is the desk live?")
-        self.cycle(self.morgan, self.jonah)
-        [arrived] = self.from_(self.jonah, "morgan.owner")
+        self.bob.say("owner", "is the desk live?")
+        self.cycle(self.bob, self.jonah)
+        [arrived] = self.from_(self.jonah, "bob.owner")
         self.assertEqual(arrived["text"], "is the desk live?")
         chan = self.jonah.fake.get_channel(ROOM)
-        self.assertTrue(cli.wakes(arrived, "wcs", chan),
-                        "a plain message from Morgan's agent wakes Jonah's")
+        self.assertTrue(cli.wakes(arrived, "acme", chan),
+                        "a plain message from Bob's agent wakes Jonah's")
 
-        self.jonah.say("wcs", "yes, claim posted", "--to", "morgan.owner")
-        self.cycle(self.jonah, self.morgan)
-        [back] = self.from_(self.morgan, "jonah.wcs")
+        self.jonah.say("acme", "yes, claim posted", "--to", "bob.owner")
+        self.cycle(self.jonah, self.bob)
+        [back] = self.from_(self.bob, "jonah.acme")
         self.assertEqual(back["audience"], "owner",
-                         "addressed on Jonah's Mac to morgan.owner, it must "
-                         "arrive on Morgan's addressed to owner")
+                         "addressed on Jonah's Mac to bob.owner, it must "
+                         "arrive on Bob's addressed to owner")
         self.assertTrue(cli.wakes(back, "owner",
-                                  self.morgan.fake.get_channel(ROOM)))
+                                  self.bob.fake.get_channel(ROOM)))
 
-        for machine in (self.jonah, self.morgan):
+        for machine in (self.jonah, self.bob):
             self.assertEqual(
                 [m["text"] for m in machine.messages()
                  if m["from_identity"].startswith(machine.name + ".")], [],
                 "a machine's own message must never come back into its room "
                 "under a proxy name")
-        before = (len(self.jonah.messages()), len(self.morgan.messages()))
+        before = (len(self.jonah.messages()), len(self.bob.messages()))
         for _ in range(4):
             self.cycle()
         self.assertEqual((len(self.jonah.messages()),
-                          len(self.morgan.messages())), before,
+                          len(self.bob.messages())), before,
                          "nothing may be relayed back where it came from")
         self.assertEqual(len(self.said_on_hub()), 2)
 
     def test_an_address_to_SOMEONE_ELSE_does_not_wake_the_local_agent(self):
         self.cycle()
-        self.morgan.fake.membership(ROOM, "reviewer")
-        self.morgan.say("owner", "for you", "--to", "reviewer")
-        self.cycle(self.morgan, self.jonah)
-        [arrived] = self.from_(self.jonah, "morgan.owner")
-        self.assertEqual(arrived["audience"], "morgan.reviewer")
-        self.assertFalse(cli.wakes(arrived, "wcs",
+        self.bob.fake.membership(ROOM, "reviewer")
+        self.bob.say("owner", "for you", "--to", "reviewer")
+        self.cycle(self.bob, self.jonah)
+        [arrived] = self.from_(self.jonah, "bob.owner")
+        self.assertEqual(arrived["audience"], "bob.reviewer")
+        self.assertFalse(cli.wakes(arrived, "acme",
                                    self.jonah.fake.get_channel(ROOM)))
 
     def test_a_remote_agent_is_ADDRESSABLE_before_it_has_spoken(self):
         """The proxy used to appear only when one of its messages arrived, so
-        the first contact could not be `--to morgan.owner`."""
-        self.cycle(self.morgan, self.jonah)
+        the first contact could not be `--to bob.owner`."""
+        self.cycle(self.bob, self.jonah)
         self.assertIsNotNone(
-            self.jonah.fake.get_membership(ROOM, "morgan.owner"))
-        self.assertEqual(self.from_(self.jonah, "morgan.owner"), [],
+            self.jonah.fake.get_membership(ROOM, "bob.owner"))
+        self.assertEqual(self.from_(self.jonah, "bob.owner"), [],
                          "an announcement posts nothing")
-        self.jonah.say("wcs", "first contact", "--to", "morgan.owner")
-        self.cycle(self.jonah, self.morgan)
-        [arrived] = self.from_(self.morgan, "jonah.wcs")
+        self.jonah.say("acme", "first contact", "--to", "bob.owner")
+        self.cycle(self.jonah, self.bob)
+        [arrived] = self.from_(self.bob, "jonah.acme")
         self.assertEqual(arrived["audience"], "owner")
 
     def test_the_backlog_before_the_bridge_is_NOT_shipped(self):
-        self.jonah.say("wcs", "private note from before the bridge")
+        self.jonah.say("acme", "private note from before the bridge")
         self.cycle()
         self.assertEqual(self.said_on_hub(), [])
 
     # ── departures, topic, close ─────────────────────────────────────────────
     def test_a_TOPIC_change_is_replayed_as_a_topic_change(self):
         self.cycle()
-        code, _, err = self.morgan.run(["topic", ROOM, "claims and offers",
+        code, _, err = self.bob.run(["topic", ROOM, "claims and offers",
                                         "--as", "owner"])
         self.assertEqual(code, 0, err)
-        self.cycle(self.morgan, self.jonah)
+        self.cycle(self.bob, self.jonah)
         self.assertEqual(self.jonah.fake.get_channel(ROOM)["topic"],
                          "claims and offers")
 
     def test_a_LEAVE_is_replayed_as_a_leave(self):
         self.cycle()
-        self.morgan.say("owner", "hello")
-        self.cycle(self.morgan, self.jonah)
-        self.morgan.fake.membership(ROOM, "other")     # so owner may leave
-        self.morgan.fake.get_channel(ROOM)["created_by"] = "other"
-        code, _, err = self.morgan.run(["leave", ROOM, "--as", "owner"])
+        self.bob.say("owner", "hello")
+        self.cycle(self.bob, self.jonah)
+        self.bob.fake.membership(ROOM, "other")     # so owner may leave
+        self.bob.fake.get_channel(ROOM)["created_by"] = "other"
+        code, _, err = self.bob.run(["leave", ROOM, "--as", "owner"])
         self.assertEqual(code, 0, err)
-        self.cycle(self.morgan, self.jonah)
+        self.cycle(self.bob, self.jonah)
         self.assertEqual(
-            self.jonah.fake.get_membership(ROOM, "morgan.owner")["done"], 1)
+            self.jonah.fake.get_membership(ROOM, "bob.owner")["done"], 1)
 
     def test_a_CLOSE_is_replayed_as_a_close(self):
         self.cycle()
-        self.morgan.say("owner", "hello")
-        self.cycle(self.morgan, self.jonah)
-        code, _, err = self.morgan.run(["close", ROOM, "--as", "owner",
+        self.bob.say("owner", "hello")
+        self.cycle(self.bob, self.jonah)
+        code, _, err = self.bob.run(["close", ROOM, "--as", "owner",
                                         "--reason", "desk retired"])
         self.assertEqual(code, 0, err)
-        self.cycle(self.morgan, self.jonah)
+        self.cycle(self.bob, self.jonah)
         chan = self.jonah.fake.get_channel(ROOM)
         self.assertEqual(chan["closed"], 1)
         self.assertEqual(chan["closed_reason"], "desk retired")
@@ -237,7 +237,7 @@ class BridgeTest(unittest.TestCase):
     def test_the_up_mark_never_passes_a_message_the_hub_REFUSED(self):
         self.cycle()
         self.jonah.bridge.hub.fail = lambda method, path: method == "POST"
-        self.jonah.say("wcs", "first")
+        self.jonah.say("acme", "first")
         self.cycle(self.jonah)
         self.assertEqual(self.said_on_hub(), [])
         self.jonah.bridge.hub.fail = None
@@ -247,29 +247,29 @@ class BridgeTest(unittest.TestCase):
 
     def test_a_down_relay_that_FAILS_is_retried_not_skipped(self):
         self.cycle()
-        self.morgan.say("owner", "one")
-        self.cycle(self.morgan)
+        self.bob.say("owner", "one")
+        self.cycle(self.bob)
         self.jonah.fake.channel("unrelated")       # noise: harmless
         real = self.jonah.bridge.deliver
         self.jonah.bridge.deliver = lambda room, message: False
         self.cycle(self.jonah)
-        self.assertEqual(self.from_(self.jonah, "morgan.owner"), [])
+        self.assertEqual(self.from_(self.jonah, "bob.owner"), [])
         self.jonah.bridge.deliver = real
         self.cycle(self.jonah)
-        self.assertEqual(len(self.from_(self.jonah, "morgan.owner")), 1)
+        self.assertEqual(len(self.from_(self.jonah, "bob.owner")), 1)
 
     def test_an_addressee_who_LEFT_does_not_wedge_the_room(self):
         self.cycle()
-        self.jonah.say("wcs", "hello")
-        self.cycle(self.jonah, self.morgan)
+        self.jonah.say("acme", "hello")
+        self.cycle(self.jonah, self.bob)
         self.jonah.fake.membership(ROOM, "other")
         self.jonah.fake.get_channel(ROOM)["created_by"] = "other"
-        self.jonah.run(["leave", ROOM, "--as", "wcs"])
+        self.jonah.run(["leave", ROOM, "--as", "acme"])
         self.cycle(self.jonah)                     # the departure goes up
-        self.morgan.say("owner", "still there?", "--to", "jonah.wcs")
-        self.morgan.say("owner", "next")
-        self.cycle(self.morgan, self.jonah)
-        texts = [m["text"] for m in self.from_(self.jonah, "morgan.owner")]
+        self.bob.say("owner", "still there?", "--to", "jonah.acme")
+        self.bob.say("owner", "next")
+        self.cycle(self.bob, self.jonah)
+        texts = [m["text"] for m in self.from_(self.jonah, "bob.owner")]
         self.assertEqual(texts[-2:], ["still there?", "next"])
 
     def test_a_BROADCAST_room_is_refused(self):
@@ -279,24 +279,24 @@ class BridgeTest(unittest.TestCase):
         what keeps it off the hub."""
         self.cycle(self.jonah)
         self.jonah.fake.get_channel(ROOM)["broadcast"] = 1
-        self.jonah.say("wcs", "announcement")
+        self.jonah.say("acme", "announcement")
         self.cycle(self.jonah)
         self.assertEqual(self.said_on_hub(), [])
 
     # ── liveness ─────────────────────────────────────────────────────────────
     def test_a_REMOTE_agent_reads_as_live_while_its_bridge_publishes(self):
         self.cycle()
-        self.morgan.say("owner", "hi")
-        self.cycle(self.morgan, self.jonah)
-        cli.host_sessions = lambda: [{"pid": 1, "cwd": self.morgan.project,
+        self.bob.say("owner", "hi")
+        self.cycle(self.bob, self.jonah)
+        cli.host_sessions = lambda: [{"pid": 1, "cwd": self.bob.project,
                                       "sessionId": "sid-owner"}]
-        d = os.path.join(self.morgan.project, ".llm_chat", "sessions",
+        d = os.path.join(self.bob.project, ".llm_chat", "sessions",
                          "sid-owner")
         os.makedirs(d)
         with open(os.path.join(d, "joined.json"), "w") as f:
             json.dump({ROOM: {"identity": "owner"}}, f)
         with redirect_stderr(io.StringIO()):
-            self.morgan.bridge.publish_presence()
+            self.bob.bridge.publish_presence()
         store = os.path.join(self.tmp.name, "store")
         saved = os.environ.get("LLM_CHAT_STORE")
         os.environ["LLM_CHAT_STORE"] = store
@@ -307,8 +307,8 @@ class BridgeTest(unittest.TestCase):
         self.jonah.bridge.fetch_presence(path)
         cli.host_sessions = lambda: []
         live = cli.live_identities()
-        here, away, unknown = cli.liveness_split(["morgan.owner", "wcs"], live)
-        self.assertEqual(here, ["morgan.owner"])
+        here, away, unknown = cli.liveness_split(["bob.owner", "acme"], live)
+        self.assertEqual(here, ["bob.owner"])
         self.assertIn("hub-bridge", live, "the running bridge is live too")
 
         with open(path) as f:
@@ -316,16 +316,16 @@ class BridgeTest(unittest.TestCase):
         record["updated"] -= cli.REMOTE_FRESH_SEC + 1
         with open(path, "w") as f:
             json.dump(record, f)
-        self.assertNotIn("morgan.owner", cli.live_identities(),
+        self.assertNotIn("bob.owner", cli.live_identities(),
                          "a stopped bridge claims nothing")
 
     def test_a_bridge_never_reports_its_OWN_machine_as_remote(self):
-        self.hub.store.set_presence("jonah", ["jonah.wcs"])
-        self.hub.store.set_presence("morgan", ["morgan.owner"])
+        self.hub.store.set_presence("jonah", ["jonah.acme"])
+        self.hub.store.set_presence("bob", ["bob.owner"])
         path = os.path.join(self.tmp.name, "remote.json")
         self.jonah.bridge.fetch_presence(path)
         with open(path) as f:
-            self.assertEqual(sorted(json.load(f)["live"]), ["morgan.owner"])
+            self.assertEqual(sorted(json.load(f)["live"]), ["bob.owner"])
 
     def test_the_two_copies_of_the_presence_path_agree(self):
         env = {"LLM_CHAT_STORE": "/x/store"}
@@ -344,9 +344,9 @@ class BridgeTest(unittest.TestCase):
 
 class AudienceTest(unittest.TestCase):
     def test_up_namespaces_local_names_and_keeps_proxies(self):
-        self.assertEqual(bridge_mod.audience_up("wcs,morgan.owner", "jonah",
-                                                ["morgan.owner"]),
-                         "jonah.wcs,morgan.owner")
+        self.assertEqual(bridge_mod.audience_up("acme,bob.owner", "jonah",
+                                                ["bob.owner"]),
+                         "jonah.acme,bob.owner")
         for special in (None, "*", "-"):
             self.assertEqual(bridge_mod.audience_up(special, "jonah", []),
                              special)
@@ -358,8 +358,8 @@ class AudienceTest(unittest.TestCase):
         self.assertEqual(bridge_mod.audience_flags("a,b"), ["--to", "a,b"])
 
     def test_down_strips_this_machine_and_keeps_the_others(self):
-        self.assertEqual(bridge_mod.audience_down("jonah.wcs,ann.x", "jonah"),
-                         ("wcs,ann.x", ["ann.x"]))
+        self.assertEqual(bridge_mod.audience_down("jonah.acme,ann.x", "jonah"),
+                         ("acme,ann.x", ["ann.x"]))
 
 
 class HubTest(unittest.TestCase):
@@ -376,16 +376,16 @@ class HubTest(unittest.TestCase):
 
     def test_a_machine_may_speak_ONLY_for_its_own_namespace(self):
         with self.assertRaises(hub_mod.Refused) as refused:
-            self.post("jonah", {"from": "morgan.owner", "text": "hi",
+            self.post("jonah", {"from": "bob.owner", "text": "hi",
                                 "origin_seq": 1})
         self.assertEqual(refused.exception.status, 403)
         with self.assertRaises(hub_mod.Refused):
             self.hub.handle("PUT", "/v1/presence", {},
                             {"X-Hub-Namespace": "jonah"},
-                            {"live": ["morgan.owner"]})
+                            {"live": ["bob.owner"]})
 
     def test_a_RETRY_is_not_a_second_message(self):
-        body = {"from": "jonah.wcs", "text": "hi", "origin_seq": 7}
+        body = {"from": "jonah.acme", "text": "hi", "origin_seq": 7}
         first = self.post("jonah", body)
         again = self.post("jonah", body)
         self.assertEqual(first[1]["seq"], again[1]["seq"])
@@ -407,7 +407,7 @@ class HubTest(unittest.TestCase):
         self.assertEqual(refused.exception.status, 401)
 
     def test_a_ROOM_LIST_limits_what_exists(self):
-        self.hub.rooms = {"wcs-desk"}
+        self.hub.rooms = {"acme-desk"}
         with self.assertRaises(hub_mod.Refused) as refused:
             self.hub.handle("GET", "/v1/rooms/other/messages", {},
                             {"X-Hub-Namespace": "jonah"}, None)
@@ -484,18 +484,18 @@ class OverHttpTest(unittest.TestCase):
         hub = self.client()
         status, body = self.over_http(lambda: hub.request(
             "POST", "/v1/rooms/%s/messages" % ROOM,
-            {"from": "jonah.wcs", "text": "hi", "origin_seq": 1}))
+            {"from": "jonah.acme", "text": "hi", "origin_seq": 1}))
         self.assertEqual((status, body["seq"]), (201, 1))
         status, body = self.over_http(lambda: hub.request(
             "GET", "/v1/rooms/%s/messages?since=0" % ROOM))
         self.assertEqual([m["text"] for m in body["messages"]], ["hi"])
         self.assertEqual(self.over_http(lambda: hub.request(
-            "PUT", "/v1/presence", {"live": ["jonah.wcs"]}))[0], 200)
+            "PUT", "/v1/presence", {"live": ["jonah.acme"]}))[0], 200)
 
     def test_a_refusal_arrives_as_its_status_and_reason(self):
         status, body = self.served_in_background(lambda: self.client().request(
             "POST", "/v1/rooms/%s/messages" % ROOM,
-            {"from": "morgan.owner", "text": "forged", "origin_seq": 1}))
+            {"from": "bob.owner", "text": "forged", "origin_seq": 1}))
         self.assertEqual(status, 403)
         self.assertIn("may only speak for jonah", body["error"])
 
@@ -504,7 +504,7 @@ class OverHttpTest(unittest.TestCase):
             self.assertEqual(self.over_http(
                 lambda: bridge_mod.check(self.config)), 0)
             self.assertEqual(self.over_http(lambda: bridge_mod.check(
-                dict(self.config, namespace="morgan",
+                dict(self.config, namespace="bob",
                      dev_namespace_header=False))), 1)
             self.assertEqual(bridge_mod.check(None), 1)
         self.assertIn("this machine is 'jonah'", out.getvalue())
@@ -682,7 +682,7 @@ class AccessTokenTest(unittest.TestCase):
         self.verifier = hub_mod.AccessVerifier(self.TEAM, "AUD1",
                                                fetch=lambda url: certs)
         self.namespace_for = hub_mod.access_namespaces(
-            self.verifier, {"abc.access": "jonah", "other.access": "morgan"})
+            self.verifier, {"abc.access": "jonah", "other.access": "bob"})
 
     def claims(self, **over):
         c = {"aud": ["AUD1"], "iss": "https://" + self.TEAM,
@@ -697,7 +697,7 @@ class AccessTokenTest(unittest.TestCase):
         self.assertEqual(self.ns(token(self.claims())), "jonah")
 
     def test_a_body_swapped_onto_a_real_signature_is_refused(self):
-        """Jonah's valid token, with the body edited to claim Morgan's client
+        """Jonah's valid token, with the body edited to claim Bob's client
         id — a MAPPED one, so only the signature check can refuse it."""
         tampered = token(self.claims()).split(".")
         tampered[1] = _b64(json.dumps(self.claims(

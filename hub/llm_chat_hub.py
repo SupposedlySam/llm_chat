@@ -21,7 +21,7 @@ already work.
     GET  /v1/presence                every machine's, with when last seen
     GET  /v1/whoami                  which namespace your credential is
 
-WHO MAY SAY WHAT. Every name on the hub is `<machine>.<name>` (`jonah.wcs`).
+WHO MAY SAY WHAT. Every name on the hub is `<machine>.<name>` (`jonah.acme`).
 A machine's credential maps to ONE namespace, and the hub refuses any message
 whose `from` is outside it. A perimeter alone authenticates the machine, not
 the name, so without this either machine could post as the other's agents.

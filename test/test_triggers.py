@@ -312,11 +312,11 @@ class DigestMainTest(unittest.TestCase):
 
     def test_reports_other_agents_learnings(self):
         digest.subprocess.run = FakeRun(
-            stdout=records(("wcs", "capture a real payload", False)))
+            stdout=records(("acme", "capture a real payload", False)))
         code, out = self.go(["--as", "owner"])
         self.assertEqual(code, 0)
         self.assertIn("capture a real payload", out)
-        self.assertIn("wcs", out)
+        self.assertIn("acme", out)
 
     def test_never_advances_the_cursor(self):
         """The PostToolUse hook already consumes this room and moves the cursor.

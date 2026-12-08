@@ -11,10 +11,10 @@ wakes in a millisecond — and this process copies chosen rooms to a hub
 Only rooms named in the config ever leave the machine.
 
 NAMES. On the hub every name is `<machine>.<name>`. A remote agent appears in
-the local room as a PROXY member under that full name (`morgan.owner`), joined
-by this bridge, so `say --to morgan.owner` is an ordinary addressed message:
-it is stored with that audience, carried up, and posted on Morgan's machine as
-`--to owner`, which rings Morgan's doorbell there. Wakes stay local on both
+the local room as a PROXY member under that full name (`bob.owner`), joined
+by this bridge, so `say --to bob.owner` is an ordinary addressed message:
+it is stored with that audience, carried up, and posted on Bob's machine as
+`--to owner`, which rings Bob's doorbell there. Wakes stay local on both
 ends; only the log travels.
 
 THE LOOP, AND HOW IT CANNOT EAT ITSELF:
@@ -42,7 +42,7 @@ arrive looking like this room's own), and Slack threads (a Slack ts means
 nothing on the other machine). Broadcast rooms are refused outright.
 
 LIVENESS. `who`, `channels --live` and `say`'s reach line ask the local host,
-which cannot see Morgan's Mac — every proxy would read as "no live session".
+which cannot see Bob's Mac — every proxy would read as "no live session".
 So each bridge publishes which of its members are live, and writes what the
 other machines published to `<store>/port-<port>.remote.json`, which the CLI
 reads for proxy names. A stale file (bridge stopped) means remote names fall
@@ -51,7 +51,7 @@ back to "not live here", which is the honest answer.
 CONFIG, `.llm_chat/bridge.json` in this checkout (gitignored):
 
     {"hub": "https://hub.example.com", "namespace": "jonah",
-     "rooms": ["wcs-desk"],
+     "rooms": ["acme-desk"],
      "access": {"client_id": "<id>.access",
                 "client_secret_command": ["security", "find-generic-password",
                                           "-s", "llm-chat-hub", "-w"]},
@@ -362,7 +362,7 @@ class Bridge:
 
         Without this a remote agent cannot be addressed until it has SPOKEN:
         its proxy only appears here when one of its messages arrives, and
-        until then `say --to morgan.owner` is refused as "not in the room".
+        until then `say --to bob.owner` is refused as "not in the room".
         The announcement creates the proxy on the far side and posts nothing
         there. Its origin_seq counts DOWN from -1, so it can never collide
         with a message's local seq, which counts up from 1.

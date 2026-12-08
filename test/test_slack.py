@@ -786,7 +786,7 @@ class ThreadRepliesTest(BridgeTest):
         self.assertEqual([t for _, _, t, _, _ in self.said], ["first", "second"])
 
     # ── a relay that FAILED must not move the mark ──────────────────────────
-    # Reported by wcs, and the shape named by showrunner: one value answering
+    # Reported by acme, and the shape named by showrunner: one value answering
     # two questions — "how far have I read" and "what is safe to never re-read"
     # — which disagree in exactly the case that matters. On this channel the
     # sender is a person, so a dropped reply is somebody waiting.

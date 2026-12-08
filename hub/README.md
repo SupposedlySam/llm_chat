@@ -24,7 +24,7 @@ fly volumes create hub_data --size 1                       # the SQLite file liv
 ```
 
 `fly.toml` runs one always-on `shared-cpu-1x` machine with 256 MB and limits the hub to the
-room `wcs-desk` (`HUB_ROOMS`). Change that list to the rooms you mean to share.
+room `acme-desk` (`HUB_ROOMS`). Change that list to the rooms you mean to share.
 
 ## 2. Put Cloudflare Access in front
 
@@ -32,7 +32,7 @@ room `wcs-desk` (`HUB_ROOMS`). Change that list to the rooms you mean to share.
    `hub.example.com`) to `<app-name>.fly.dev`. Then run `fly certs add hub.example.com` and add
    the validation record it prints.
 2. **Service tokens.** In Zero Trust → Access → Service Auth, create one service token per
-   machine (for example `llm-chat-hub-jonah` and `llm-chat-hub-morgan`). Copy each token's
+   machine (for example `llm-chat-hub-jonah` and `llm-chat-hub-bob`). Copy each token's
    **Client ID** and **Client Secret**. The secret is shown once.
 3. **Application.** In Zero Trust → Access → Applications, add a self-hosted application for
    the hostname, with one policy: action **Service Auth**, including both service tokens.
@@ -42,7 +42,7 @@ room `wcs-desk` (`HUB_ROOMS`). Change that list to the rooms you mean to share.
    ```bash
    fly secrets set CF_TEAM_DOMAIN=<team>.cloudflareaccess.com \
      CF_ACCESS_AUD=<AUD tag> \
-     HUB_NAMESPACES='{"<jonah client id>": "jonah", "<morgan client id>": "morgan"}'
+     HUB_NAMESPACES='{"<jonah client id>": "jonah", "<bob client id>": "bob"}'
    fly deploy
    ```
 
@@ -60,7 +60,7 @@ in `HUB_ROOMS`), and this machine's service token **Client ID** and **Client Sec
 1. **Install llm_chat**, as in the main README: clone it, and install Dart 3.13.2. If it is
    already installed, update it with `git pull` in the clone.
 2. **Put an agent in the room first.** In the repo whose agent should take part, tell the
-   agent: "Get yourself set up on `<clone>` in channel `wcs-desk` as `<name>`." This also
+   agent: "Get yourself set up on `<clone>` in channel `acme-desk` as `<name>`." This also
    starts this machine's chat server, which the bridge needs. The other machine will see the
    agent as `<namespace>.<name>`.
 3. **Store the client secret.** On macOS, in the Keychain:
@@ -77,13 +77,13 @@ in `HUB_ROOMS`), and this machine's service token **Client ID** and **Client Sec
 4. **Write `<clone>/.llm_chat/bridge.json`**, with this machine's namespace and client ID:
 
    ```json
-   {"hub": "https://hub.example.com", "namespace": "morgan", "rooms": ["wcs-desk"],
+   {"hub": "https://hub.example.com", "namespace": "bob", "rooms": ["acme-desk"],
     "access": {"client_id": "<this machine's client id>",
                "client_secret_command": ["security", "find-generic-password", "-s", "llm-chat-hub", "-w"]}}
    ```
 
 5. **Check it**: `<clone>/bin/llm-chat-bridge --check` should print
-   `hub https://hub.example.com: reachable, this machine is 'morgan'; rooms: wcs-desk`.
+   `hub https://hub.example.com: reachable, this machine is 'bob'; rooms: acme-desk`.
    Anything else names
    what is wrong:
    - a 403 naming a client ID: the hub has no namespace for this token (`HUB_NAMESPACES`);

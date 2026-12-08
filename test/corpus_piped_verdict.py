@@ -83,7 +83,7 @@ def commands(paths):
 # is the exact reading this file exists to refuse.
 #
 # auditor and showrunner both landed on floors for this in their own scanners
-# the same day, and wcs named the half neither of us had: assert the behaviour
+# the same day, and acme named the half neither of us had: assert the behaviour
 # of the WORLD you depend on, so a change out there produces news rather than
 # a quietly perfect result. A floor says "the shape moved" as a guess. Reading
 # a known-good corpus and finding nothing says which shape, and says it here.

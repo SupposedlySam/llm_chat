@@ -2829,7 +2829,7 @@ class DoctorTest(unittest.TestCase):
         self.assertNotIn("UNCOMMITTED CHANGES", self.report())
 
     def test_the_MISSING_HOOK_remedy_names_the_tree_that_wired_this_repo(self):
-        """wcs's shape: THE REMEDY NEVER READS THE DIAGNOSIS.
+        """acme's shape: THE REMEDY NEVER READS THE DIAGNOSIS.
 
         Their `doctor` detected an arrangement, described it correctly,
         approved it — and eleven lines later printed a remedy computed from a
@@ -2893,7 +2893,7 @@ class DoctorTest(unittest.TestCase):
         cli.rows = lambda server, table, *a, **kw: (
             [{"name": "supposedlysam_human", "closed": 0}]
             if table == "channels" else [])
-        cli.bridge_for = lambda name: ("other", "wcs_human")
+        cli.bridge_for = lambda name: ("other", "acme_human")
         self.addCleanup(lambda: setattr(cli, "rows", real_rows))
         self.addCleanup(lambda: setattr(cli, "bridge_for", real_bridge))
         text = self.report()
@@ -2906,51 +2906,51 @@ class DoctorTest(unittest.TestCase):
         pointing doctor at an unreachable server on purpose. The joined rooms
         are local and must still be reported when the server cannot be
         asked."""
-        self.human_room("wcs_human", ("none", None))
+        self.human_room("acme_human", ("none", None))
         text = self.report()
-        self.assertIn("#wcs_human", text)
+        self.assertIn("#acme_human", text)
 
     def test_doctor_says_CANNOT_TELL_from_a_consumer_workspace(self):
         """A vendored consumer has no bridge config of its own, and the
         bridge is a process elsewhere serving a shared server. Reporting
         "NO BRIDGE CONFIGURED" there was a confident answer about somebody
         else's tree — measured by lamp-owner from a consumer on #42."""
-        self.human_room("wcs_human", ("unknown", None))
+        self.human_room("acme_human", ("unknown", None))
         text = self.report()
         self.assertIn("CANNOT TELL", text)
         self.assertIn("runs elsewhere", text)
         self.assertNotIn("NO BRIDGE CONFIGURED", text)
 
     def test_doctor_reports_an_UNBRIDGED_human_room(self):
-        """Reachable without sending anything, which is the point. wcs found
+        """Reachable without sending anything, which is the point. acme found
         their bridge was down because their human happened to mention a
         message he never received."""
-        self.human_room("wcs_human", ("none", None))
+        self.human_room("acme_human", ("none", None))
         self.assertIn("NO BRIDGE CONFIGURED", self.report())
 
     def test_doctor_reports_a_bridge_aimed_at_ANOTHER_room(self):
-        self.human_room("supposedlysam_human", ("other", "wcs_human"))
+        self.human_room("supposedlysam_human", ("other", "acme_human"))
         text = self.report()
         self.assertIn("NOT this room", text)
-        self.assertIn("#wcs_human", text)
+        self.assertIn("#acme_human", text)
 
     def test_doctor_says_LAST_CHECKED_IN_for_a_live_bridge(self):
         """Paired: the healthy state is reported too, with its age, so the
         line is read rather than skipped as an alarm that is always on."""
-        self.human_room("wcs_human", ("live", 120000))
+        self.human_room("acme_human", ("live", 120000))
         self.assertIn("last checked in 2m ago", self.report())
 
     def test_doctor_distinguishes_NO_RECORD_from_STOPPED(self):
-        self.human_room("wcs_human", ("norecord", None))
+        self.human_room("acme_human", ("norecord", None))
         stated = self.report()
         self.assertIn("NO RECORD", stated)
         self.assertNotIn("STOPPED", stated)
 
     def test_doctor_reports_a_bridge_that_STOPPED(self):
-        """The state wcs called the most dangerous, and they are right: a
+        """The state acme called the most dangerous, and they are right: a
         config is what makes a reader believe delivery happened, so a
         configured bridge that died reads healthier than no bridge at all."""
-        self.human_room("wcs_human", ("stale", 4 * 60 * 60 * 1000))
+        self.human_room("acme_human", ("stale", 4 * 60 * 60 * 1000))
         text = self.report()
         self.assertIn("STOPPED CHECKING IN 4h ago", text)
 
@@ -2958,8 +2958,8 @@ class DoctorTest(unittest.TestCase):
         """A sixth state added later must not fall through to whichever
         branch happens to be last. Silence is the honest default for a
         verdict this code has never heard of."""
-        self.human_room("wcs_human", ("something-new", None))
-        self.assertNotIn("wcs_human", self.report())
+        self.human_room("acme_human", ("something-new", None))
+        self.assertNotIn("acme_human", self.report())
 
     def test_an_ORDINARY_room_gets_no_bridge_line(self):
         """`bridge_for` returns None for a room nobody expects to leave the
@@ -3017,7 +3017,7 @@ class DoctorTest(unittest.TestCase):
         self.addCleanup(lambda: setattr(cli, "own_checkout", real))
 
     def test_a_VENDORED_copy_is_told_the_report_cannot_see_it(self):
-        """wcs's report, and the half that costs more than the false alarm.
+        """acme's report, and the half that costs more than the false alarm.
 
         Their hooks run from `.lamp/llm_chat`, a copy with no `.git`, so every
         git question asked inside it was answered by their own project — and

@@ -91,7 +91,7 @@ def joined_for(session_id):
             # resolver. Nothing in the system is positioned to notice.
             unreadable.append(path)
     if unreadable:
-        # AND NOT `{}` AT THE END EITHER — wcs's refinement, which is the half
+        # AND NOT `{}` AT THE END EITHER — acme's refinement, which is the half
         # that `continue` alone misses. With only a `continue`, a corrupt
         # SESSION file falls through to the project file and an agent that has
         # one is rescued; an agent that has only ever joined in-session has no
@@ -827,7 +827,7 @@ def main() -> int:
         "is refused,\nbecause a shell eats backticks out of it and the send "
         "still reports success.\n"
         # BOTH FORMS, because naming only one makes it the only one anybody
-        # tries. wcs hit a guard in their repo that refused this whole command
+        # tries. acme hit a guard in their repo that refused this whole command
         # and had nothing to fall back to, having been told this is THE form
         # for anything multi-line. The dead end was mine: `--file <path>` has
         # always worked and was never mentioned here.

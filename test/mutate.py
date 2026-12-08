@@ -278,7 +278,7 @@ MUTATIONS = [
      '            and not (roster.get(m["from_identity"]) or {}).get("done")\n',
      "",
      "an acknowledgement from an agent that then ran `leave` stays on the "
-     "banner as a reply owed to nobody (#wcs_owner 18)"),
+     "banner as a reply owed to nobody (#acme_owner 18)"),
 
     ("owed: a room message another member answered is answered",
      "bin/llm_chat",
@@ -539,8 +539,8 @@ MUTATIONS = [
     ("the bridge does not send a proxy's words back up", "bin/llm-chat-bridge",
      '            if sender in st["proxies"] or sender == self.reader:',
      '            if sender == self.reader:',
-     "Morgan's message, posted on Jonah's Mac as morgan.owner, goes back up "
-     "as jonah.morgan.owner and bounces between the machines forever"),
+     "Bob's message, posted on Jonah's Mac as bob.owner, goes back up "
+     "as jonah.bob.owner and bounces between the machines forever"),
     ("the bridge does not post its own machine's messages down",
      "bin/llm-chat-bridge",
      '            if message.get("origin") == self.ns:',
@@ -561,12 +561,12 @@ MUTATIONS = [
      "bin/llm-chat-bridge",
      '    return ",".join(n if n in proxies else "%s.%s" % (namespace, n)',
      '    return ",".join(n if True else "%s.%s" % (namespace, n)',
-     "`--to wcs` reaches the hub unqualified, so nobody on the far side is "
+     "`--to acme` reaches the hub unqualified, so nobody on the far side is "
      "the addressee"),
     ("this machine's names come down unqualified", "bin/llm-chat-bridge",
      '            local.append(name[len(namespace) + 1:])',
      '            local.append(name)',
-     "`--to jonah.wcs` is refused on Jonah's Mac, where the agent is `wcs`"),
+     "`--to jonah.acme` is refused on Jonah's Mac, where the agent is `acme`"),
     ("--to-none survives the crossing", "bin/llm-chat-bridge",
      '        return ["--to-none"]',
      '        return []',
@@ -712,7 +712,7 @@ MUTATIONS = [
      "an agent whose only joined.json is a corrupt SESSION file runs off the "
      "end of the candidate loop and gets {} — deaf by the same mechanism the "
      "fallthrough was supposed to fix, and it is the agent least likely to "
-     "have anyone checking on it (wcs)"),
+     "have anyone checking on it (acme)"),
 
     ("a temp file is named after its WRITER, not its destination",
      "bin/llm_chat",
@@ -1056,7 +1056,7 @@ MUTATIONS = [
      "        for relative in mutate.tracked_files():",
      "        for relative in []:",
      "the guard falls back to watching two hand-named directories, so a test "
-     "escaping into bin/, triggers/ or lib/ is invisible — wcs's finding, and "
+     "escaping into bin/, triggers/ or lib/ is invisible — acme's finding, and "
      "bin/ is where the mutation sweep edits in place"),
 
     ("an exclusion must name something the suite RUNS", "test/run.py",
@@ -2473,7 +2473,7 @@ MUTATIONS = [
      "teaching the dirtiness check to refuse a tree it cannot see stops the "
      "false alarm and leaves this population with NO line at all — and 'could "
      "not look' then renders exactly like 'looked, nothing to say', which is "
-     "the same collapse one level up; wcs's version of what it costs is that "
+     "the same collapse one level up; acme's version of what it costs is that "
      "a consumer who checks concludes the diagnostic is broken (right, by "
      "luck) and one who does not treats a blessed payload as unblessed"),
 

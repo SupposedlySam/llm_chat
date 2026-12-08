@@ -177,7 +177,7 @@ def executable_lines(path):
 # .llm_chat/joined.json that the live hooks would then have polled on every
 # tool call. Nothing in the run failed; it was found by accident.
 #
-# THIS LIST USED TO BE THE WHOLE GUARD, and that was the defect wcs named in
+# THIS LIST USED TO BE THE WHOLE GUARD, and that was the defect acme named in
 # #learnings: "a guard that names directories reports all-clear about a set
 # that stopped containing everything." It watched two directories, so a test
 # escaping into bin/, triggers/, lib/ or the repo root was invisible — and
@@ -190,7 +190,7 @@ def executable_lines(path):
 # here is only what git is TOLD to ignore, which is a genuinely closed set:
 # state our own hooks write.
 #
-# wcs's literal form was `git ls-files --cached --others`, without
+# acme's literal form was `git ls-files --cached --others`, without
 # --exclude-standard. Measured here that is 189 files including an 815MB
 # SQLite database, so the principle is adopted and the command is not.
 GUARDED_IGNORED = (".llm_chat", ".claude")

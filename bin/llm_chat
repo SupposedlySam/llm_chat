@@ -63,7 +63,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 #
 # THIS USED TO SAY "zonai binds [::1] only on macOS", AND THAT WAS FALSE.
 # Right instruction, wrong reason, and the reason was doing security work
-# elsewhere in these docs. wcs measured it and I reproduced it here:
+# elsewhere in these docs. acme measured it and I reproduced it here:
 #
 #     ./zonai serve --port 7717         ->  TCP *:7717 (LISTEN)
 #     ./zonai serve --port 7717 --host=::1  ->  TCP [::1]:7717 (LISTEN)
@@ -2608,7 +2608,7 @@ def bridge_for(room):
       ("live",  age_ms)    configured, and beating
 
     WHY THIS EXISTS. `say` into a human-named room with nothing serving it
-    printed success. Reported by wcs after their human lost a message and only
+    printed success. Reported by acme after their human lost a message and only
     noticed by chance: the line they read was
 
         LEFT FOR supposedlysam — no live session, so nobody was woken
@@ -2674,7 +2674,7 @@ def bridge_for(room):
 def bridge_note(room):
     """The line `say` prints about whether a person will see this, or "".
 
-    NOT A REFUSAL, and wcs asked for that explicitly: the message is stored
+    NOT A REFUSAL, and acme asked for that explicitly: the message is stored
     correctly and readable, and using a room as a queue for a bridge you will
     start later is legitimate. What was missing is not permission, it is the
     fact.
@@ -2992,12 +2992,12 @@ def shared_name_note(audience, live):
     owns whatever the message is about, and on a machine where several
     projects each call their agent `owner` those are different things.
 
-    Measured when it happened: wcs sent a detailed, correct bug report about
+    Measured when it happened: acme sent a detailed, correct bug report about
     `llm_user_testing` to `owner` in #llm_chat_owner. It arrived at the
     llm_chat owner, because that is who `owner` is in that room.
 
         owner -> dev/llm_chat, dev/lamp, dev/game_loop
-        wcs   -> dev/wholesale-command-station
+        acme   -> dev/acme-station
 
     Three live sessions answer to `owner`; none of them is the project the
     report was about. The delivery was CORRECT by the room's rules and wrong
@@ -3244,7 +3244,7 @@ def owed_in(server, name, entry, identity, store=None):
     # then demanded a reply that `say` holds as loop-shaped, so the only
     # honest move (say nothing) left a debt standing.
     #
-    # Two more, from wcs's banner (2026-11-30), where three of four "owed"
+    # Two more, from acme's banner (2026-11-30), where three of four "owed"
     # rooms were false:
     #
     # A SENDER WHO HAS LEFT IS WAITING FOR NOTHING. `leave` is their "I have
@@ -4683,7 +4683,7 @@ def checkout_dirty(root=None):
           rc=0                     <- a CONFIDENT answer about someone else
 
     Right command, wrong namespace, and rc=0 makes it indistinguishable from
-    a real answer. Reported by wcs, whose hooks run from `.lamp/llm_chat`:
+    a real answer. Reported by acme, whose hooks run from `.lamp/llm_chat`:
     doctor told them the payload serving their session was unblessed, using
     thirteen dirty files belonging to their own project as the evidence. It
     fires hardest at the worst moment — they were dirty precisely BECAUSE
@@ -5277,7 +5277,7 @@ def activity_blind_spots(project=None):
     the same fact as "no agent ran a tool" — and the second is what a bare
     number invites you to read.
 
-    wcs's rule, arriving in #learnings while this was being written: when a
+    acme's rule, arriving in #learnings while this was being written: when a
     computation's inputs can each be independently missing, the guard belongs
     on the COMPUTATION rather than on the inputs, because a caller can
     otherwise combine present fields into a meaningless whole. The strict form
@@ -5431,7 +5431,7 @@ def run_maintenance(server, project=None, force=False):
         if seconds < QUIET_SECONDS:
             return []               # silent: this is the ordinary case
     # THE SAME PRECONDITION AS describe_quiet, at the OTHER site computing
-    # from these inputs. wcs again, an hour after the first one: when you add
+    # from these inputs. acme again, an hour after the first one: when you add
     # a precondition to a derived value, grep for the arithmetic rather than
     # the field. The report had grown this caveat and the decision had not —
     # and the decision is where partial sight actually costs something.
@@ -6137,7 +6137,7 @@ def do_doctor(server):
     # `--host=::1` existed keeps its old bind for as long as it runs, and no
     # correction to any document reaches it.
     # THE ROOMS THAT CLAIM TO REACH A PERSON. Asked here so it can be found
-    # without sending anything — wcs learned their bridge was down by their
+    # without sending anything — acme learned their bridge was down by their
     # human happening to mention a message he never got.
     # EVERY human room ON THE SERVER, not only the ones this session joined.
     #
@@ -6322,7 +6322,7 @@ def do_doctor(server):
         # run, two remedies for one situation, and only one of them had read
         # the diagnosis.
         #
-        # wcs's name for the shape, from a doctor in their own repo that
+        # acme's name for the shape, from a doctor in their own repo that
         # detected an arrangement, approved it, and then printed a remedy that
         # would have undone it: THE REMEDY NEVER READS THE DIAGNOSIS. Worse
         # than a false error, because the detection is correct and emphatic —
@@ -6470,7 +6470,7 @@ def do_doctor(server):
               "this checkout,\n  and it is why the sweep runs in copies. "
               "Worth knowing before you trust a\n  green check about the "
               "code you are standing on.")
-    # THE OTHER HALF OF wcs's REPORT, and the more expensive half. Teaching
+    # THE OTHER HALF OF acme's REPORT, and the more expensive half. Teaching
     # `checkout_dirty` to refuse a tree it cannot see stops the false alarm,
     # and leaves this population with NO line at all — which reads as "looked,
     # nothing to say" when the truth is "could not look". That is the same
@@ -7040,7 +7040,7 @@ def server_bind(server):
     address, zonai listens on the IPv6 WILDCARD in front of a server with no
     authentication; `--host=::1` is what makes it loopback. Every start command
     HERE now carries the flag, and a test scans this repo's documents for one
-    that does not — but wcs found two more spellings in THEIR repo, one of them
+    that does not — but acme found two more spellings in THEIR repo, one of them
     beside the sentence "it runs LOCALLY — loopback only". Their reading, which
     is the reason for this function:
 

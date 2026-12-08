@@ -924,7 +924,7 @@ class OwedTest(RoomTest):
         self.fake.tables["messages"][-1]["text"] = "thanks!"
         self.assertEqual(self.owed()[0], 0)
 
-    # wcs, relayed by showrunner-code-owner in #llm_chat_owner, 2026-11-30:
+    # acme, relayed by showrunner-code-owner in #llm_chat_owner, 2026-11-30:
     # SRCode's "You owe a reply" banner showed four rooms and only one was
     # real. The three below are the false ones, each from the live rows.
 
@@ -934,7 +934,7 @@ class OwedTest(RoomTest):
              "done": done, "seen_seq": 0})
 
     def test_a_SENDER_WHO_HAS_LEFT_is_owed_nothing(self):
-        """#wcs_owner 18: "Thanks, got it. Triaging..." to the room, and the
+        """#acme_owner 18: "Thanks, got it. Triaging..." to the room, and the
         sender ran `leave` straight after. `leave` says "I have nothing left
         to add"; a reply to it goes to nobody waiting for one."""
         self.arrange(mine=[1], theirs=[2], audience=None)

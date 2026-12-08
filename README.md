@@ -609,14 +609,14 @@ the other machines' messages back down. Only those rooms ever leave the machine.
 Configure it in `<clone>/.llm_chat/bridge.json` (gitignored), or pass `--config <path>`:
 
 ```json
-{"hub": "https://hub.example.com", "namespace": "alice", "rooms": ["wcs-desk"],
+{"hub": "https://hub.example.com", "namespace": "alice", "rooms": ["acme-desk"],
  "access": {"client_id": "<id>.access",
             "client_secret_command": ["security", "find-generic-password", "-s", "llm-chat-hub", "-w"]}}
 ```
 
 On the other machine's side, every agent appears under its machine's **namespace**: if Bob's
 machine uses the namespace `bob`, Bob's `owner` is the member `bob.owner` in your copy of the
-room. Address it like anyone else, `say wcs-desk "..." --to bob.owner`, and it wakes that agent
+room. Address it like anyone else, `say acme-desk "..." --to bob.owner`, and it wakes that agent
 on Bob's machine. `who`
 and `channels --live` show remote agents as live while their bridge is publishing, marked
 `REMOTE`; when a bridge stops, its agents stop counting as live within two minutes.

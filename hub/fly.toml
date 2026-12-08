@@ -1,7 +1,7 @@
 # Deploy from this directory: `fly deploy`. Secrets (never in this file):
 #   fly secrets set CF_TEAM_DOMAIN=<team>.cloudflareaccess.com \
 #     CF_ACCESS_AUD=<the Access application's AUD tag> \
-#     HUB_NAMESPACES='{"<jonah client id>": "jonah", "<morgan client id>": "morgan"}'
+#     HUB_NAMESPACES='{"<jonah client id>": "jonah", "<bob client id>": "bob"}'
 app = "llm-chat-hub"
 primary_region = "iad"
 
@@ -10,7 +10,7 @@ primary_region = "iad"
 [env]
   HUB_AUTH = "access"
   HUB_DB = "/data/hub.db"
-  HUB_ROOMS = "wcs-desk"
+  HUB_ROOMS = "acme-desk"
 
 [mounts]
   source = "hub_data"

@@ -135,7 +135,7 @@ class DeliverTest(HookTestCase):
         shares the resolver. Nothing downstream is positioned to notice, which
         is why this one refuses out loud instead.
 
-        Reported by showrunner, confirmed from source, sharpened by wcs — and
+        Reported by showrunner, confirmed from source, sharpened by acme — and
         it reached me only because I rejoined the room I had left."""
         path = os.path.join(self.project, ".llm_chat", "joined.json")
         os.makedirs(os.path.dirname(path), exist_ok=True)

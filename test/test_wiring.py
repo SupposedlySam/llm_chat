@@ -462,7 +462,7 @@ class DirtyCheckoutTest(unittest.TestCase):
         it was asked cannot survive its subject learning a new question, and
         cannot catch a bug about which question got asked. That is why the
         real-git fixture below exists as well — no stub of any keying could
-        have caught wcs's report, because the defect WAS what git says.
+        have caught acme's report, because the defect WAS what git says.
         """
         class Done:
             pass
@@ -605,7 +605,7 @@ class ServeCommandTest(unittest.TestCase):
     """Every start command binds loopback, and there is only one of them.
 
     `./zonai serve --port N` binds the IPv6 WILDCARD — every IPv6 interface —
-    in front of a server with no authentication of any kind. Measured by wcs
+    in front of a server with no authentication of any kind. Measured by acme
     on their machine and reproduced on this one:
 
         ./zonai serve --port 7717             ->  TCP *:7717 (LISTEN)
@@ -693,7 +693,7 @@ class ServerBindTest(unittest.TestCase):
     server that is already running: the bind is fixed at startup, and nothing
     restarts one.
 
-    wcs's reading, after two more bare start commands turned up in THEIR repo
+    acme's reading, after two more bare start commands turned up in THEIR repo
     — one of them beside the sentence "it runs LOCALLY — loopback only":
 
         the count is not four across two scripts and two documents, it is
@@ -894,7 +894,7 @@ class VendoredCopyIsNotDirtyTest(unittest.TestCase):
     """A COPY inside somebody else's repo, built with real git, because the
     defect was what git actually does.
 
-    wcs reported doctor telling them the hooks serving their session ran from
+    acme reported doctor telling them the hooks serving their session ran from
     a tree with uncommitted changes. Their vendored payload was untouched;
     the thirteen dirty files were their OWN project's, and they were dirty
     precisely because they had just vendored a fresh copy. So the warning was
@@ -934,7 +934,7 @@ class VendoredCopyIsNotDirtyTest(unittest.TestCase):
         git("add", "-A")
         git("commit", "-qm", "init")
         # The consumer is dirty. The vendored payload is not — nobody has
-        # touched it. This is wcs's machine.
+        # touched it. This is acme's machine.
         with open(os.path.join(self.consumer, "tracked.txt"), "a") as f:
             f.write("edited\n")
         with open(os.path.join(self.vendored, "bin", "llm-chat-wake"), "w") as f:

@@ -14,14 +14,14 @@
       "events": ["pre"],
       "say": "This message reads as an announcement. If it asks nothing, start it `FYI:` (or send it --to-none): otherwise `llm_chat owed` tells every agent it names that it owes you a reply, and one running the answer-when-asked hook cannot end its turn until it sends one.",
       "fires_on": [
-        "llm_chat say wcs_owner --to wcs --file - <<'EOF'\nlamp #77 is out: owed no longer counts replies nobody is waiting for.\nEOF",
+        "llm_chat say acme_owner --to acme --file - <<'EOF'\nlamp #77 is out: owed no longer counts replies nobody is waiting for.\nEOF",
         "/Users/me/dev/llm_chat/bin/llm_chat say srcode_requests --to app-owner,cli-owner \"Released 2.3: the Run card keeps its output.\""
       ],
       "silent_on": [
-        "llm_chat say wcs_owner --to wcs --file - <<'EOF'\nFYI: lamp #77 is out: owed no longer counts replies nobody is waiting for.\nEOF",
+        "llm_chat say acme_owner --to acme --file - <<'EOF'\nFYI: lamp #77 is out: owed no longer counts replies nobody is waiting for.\nEOF",
         "llm_chat say ops --to-none \"Released 2.3: the Run card keeps its output.\"",
-        "llm_chat say ops --to wcs \"Released 2.3. Does the Run card keep its output for you now?\"",
-        "llm_chat say ops --to wcs \"done: shipped the owed fix\"",
+        "llm_chat say ops --to acme \"Released 2.3. Does the Run card keep its output for you now?\"",
+        "llm_chat say ops --to acme \"done: shipped the owed fix\"",
         "git tag v2.3 && echo released"
       ]
     }

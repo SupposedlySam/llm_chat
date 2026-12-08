@@ -48,7 +48,7 @@ class OfferTest(unittest.TestCase):
     def test_a_broken_example_is_caught(self):
         # Pair: the check above can fail. A silent_on line the rule fires on is refused.
         doc = json.loads(json.dumps(self.doc))
-        doc["reminders"][0]["silent_on"].append("llm_chat say ops --to wcs \"lamp #78 is out\"")
+        doc["reminders"][0]["silent_on"].append("llm_chat say ops --to acme \"lamp #78 is out\"")
         offer, _ = self.remind.check_offer(doc)
         _rule, problems = self.remind.offer_rules(offer)[0]
         self.assertTrue(any("FIRES" in p for p in problems), problems)

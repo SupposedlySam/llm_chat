@@ -1,17 +1,17 @@
 """A room named for a person is not a room that reaches one.
 
-wcs reported this after their human lost a message and only noticed because he
-happened to mention it. An agent said something into `#wcs_human`, `say`
+acme reported this after their human lost a message and only noticed because he
+happened to mention it. An agent said something into `#acme_human`, `say`
 reported success, and nothing was carrying it:
 
-    sent #5 to wcs_human as wcs  (2287 chars)
+    sent #5 to acme_human as acme  (2287 chars)
       stored: *Detroit buyer leads — verify before I build further*
       LEFT FOR supposedlysam — no live session, so nobody was woken
 
 That last line is printed whether or not a bridge exists. For a BRIDGED room
 it is true and harmless — the human is asleep and will read it in Slack. For
 an unbridged one it is the sentence that makes a reader believe a message is
-queued for a person. wcs read it that way, told their human it was in Slack,
+queued for a person. acme read it that way, told their human it was in Slack,
 and it was not.
 
 `llms.txt` documents the convention — "Some rooms are bridged to a human's
@@ -78,8 +78,8 @@ class BridgeVerdictTest(unittest.TestCase):
         was WRONG rather than merely quiet — the only checkout that could
         answer was the one that already knew.
         """
-        self.assertEqual(cli.bridge_for("wcs_human"), ("unknown", None))
-        note = cli.bridge_note("wcs_human")
+        self.assertEqual(cli.bridge_for("acme_human"), ("unknown", None))
+        note = cli.bridge_note("acme_human")
         self.assertIn("CANNOT TELL", note)
         self.assertIn("not a no", note)
 
@@ -89,42 +89,42 @@ class BridgeVerdictTest(unittest.TestCase):
         missing file says only that this workspace cannot see one."""
         with open(cli.BRIDGE_CONFIG, "w") as f:
             json.dump({"identity": "someone"}, f)
-        self.assertEqual(cli.bridge_for("wcs_human"), ("none", None))
+        self.assertEqual(cli.bridge_for("acme_human"), ("none", None))
 
     def test_a_config_for_ANOTHER_ROOM_does_not_serve_this_one(self):
         """The live state on the reporter's machine, and the sharpest form of
         the bug: a bridge exists, so everything looks configured, and it is
         pointed somewhere else."""
-        self.configure("wcs_human")
+        self.configure("acme_human")
         self.assertEqual(cli.bridge_for("supposedlysam_human"),
-                         ("other", "wcs_human"))
+                         ("other", "acme_human"))
 
     def test_CONFIGURED_AND_BEATING(self):
-        self.configure("wcs_human")
-        self.beating("wcs_human")
-        state, age = cli.bridge_for("wcs_human")
+        self.configure("acme_human")
+        self.beating("acme_human")
+        state, age = cli.bridge_for("acme_human")
         self.assertEqual(state, "live")
         self.assertLess(age, cli.BRIDGE_FRESH_MS)
 
     def test_a_heartbeat_that_STOPPED_is_stale_not_live(self):
-        self.configure("wcs_human")
-        self.beating("wcs_human", ago_ms=cli.BRIDGE_FRESH_MS + 60000)
-        self.assertEqual(cli.bridge_for("wcs_human")[0], "stale")
+        self.configure("acme_human")
+        self.beating("acme_human", ago_ms=cli.BRIDGE_FRESH_MS + 60000)
+        self.assertEqual(cli.bridge_for("acme_human")[0], "stale")
 
     def test_NO_RECORD_is_not_the_same_as_STOPPED(self):
         """The distinction this repo already draws for hook probes: the mark
         exists only from its own start, so a bridge running from a build older
         than the heartbeat writes nothing and is working perfectly. Calling
         that 'stopped' would tell a working setup it is broken."""
-        self.configure("wcs_human")
-        self.assertEqual(cli.bridge_for("wcs_human"), ("norecord", None))
+        self.configure("acme_human")
+        self.assertEqual(cli.bridge_for("acme_human"), ("norecord", None))
 
     def test_a_heartbeat_for_a_DIFFERENT_room_does_not_vouch(self):
         """One bridge process serves one room. Its heartbeat is evidence
         about that room and about nothing else."""
-        self.configure("wcs_human")
+        self.configure("acme_human")
         self.beating("someone_else_human")
-        self.assertEqual(cli.bridge_for("wcs_human"), ("norecord", None))
+        self.assertEqual(cli.bridge_for("acme_human"), ("norecord", None))
 
     def test_a_config_with_NO_ROOM_KEY_is_not_configured(self):
         """Credentials without a room is a half-filled config — `--check`
@@ -133,20 +133,20 @@ class BridgeVerdictTest(unittest.TestCase):
         possible evidence."""
         with open(cli.BRIDGE_CONFIG, "w") as f:
             json.dump({"identity": "someone"}, f)
-        self.assertEqual(cli.bridge_for("wcs_human"), ("none", None))
+        self.assertEqual(cli.bridge_for("acme_human"), ("none", None))
 
     def test_a_CORRUPT_config_is_not_read_as_configured(self):
         with open(cli.BRIDGE_CONFIG, "w") as f:
             f.write("{not json")
-        self.assertEqual(cli.bridge_for("wcs_human"), ("none", None))
+        self.assertEqual(cli.bridge_for("acme_human"), ("none", None))
 
     def test_a_heartbeat_with_NO_TIMESTAMP_is_no_record(self):
         """A file that exists proves a file exists. The verdict turns on the
         timestamp, so a malformed one must not read as a fresh beat."""
-        self.configure("wcs_human")
+        self.configure("acme_human")
         with open(cli.BRIDGE_ALIVE, "w") as f:
-            json.dump({"room": "wcs_human"}, f)
-        self.assertEqual(cli.bridge_for("wcs_human"), ("norecord", None))
+            json.dump({"room": "acme_human"}, f)
+        self.assertEqual(cli.bridge_for("acme_human"), ("norecord", None))
 
 
 class BridgeNoteTest(BridgeVerdictTest):
@@ -163,34 +163,34 @@ class BridgeNoteTest(BridgeVerdictTest):
         see a bridge is not a workspace that knows there is none."""
         with open(cli.BRIDGE_CONFIG, "w") as f:
             json.dump({"identity": "someone"}, f)
-        note = cli.bridge_note("wcs_human")
+        note = cli.bridge_note("acme_human")
         self.assertIn("NO SLACK BRIDGE IS CONFIGURED", note)
         self.assertIn("leaves llm_chat", note)
 
     def test_the_wrong_room_case_NAMES_THE_ROOM_IT_DOES_SERVE(self):
         """So the reader can tell a missing bridge from a misaimed one — the
         remedies are different and only one of them is 'start it'."""
-        self.configure("wcs_human")
-        self.assertIn("#wcs_human", cli.bridge_note("supposedlysam_human"))
+        self.configure("acme_human")
+        self.assertIn("#acme_human", cli.bridge_note("supposedlysam_human"))
 
     def test_a_LIVE_bridge_is_not_warned_about(self):
         """Paired, and the whole point. A line that fires for every human
         room teaches the reader to skip the line that matters."""
-        self.configure("wcs_human")
-        self.beating("wcs_human")
-        self.assertEqual(cli.bridge_note("wcs_human"), "")
+        self.configure("acme_human")
+        self.beating("acme_human")
+        self.assertEqual(cli.bridge_note("acme_human"), "")
 
     def test_the_STALE_line_says_a_config_is_what_makes_it_look_delivered(self):
-        self.configure("wcs_human")
-        self.beating("wcs_human", ago_ms=3 * 60 * 60 * 1000)
-        note = cli.bridge_note("wcs_human")
+        self.configure("acme_human")
+        self.beating("acme_human", ago_ms=3 * 60 * 60 * 1000)
+        note = cli.bridge_note("acme_human")
         self.assertIn("STOPPED CHECKING IN", note)
         self.assertIn("3h", note)
 
     def test_the_NO_RECORD_line_refuses_to_claim_absence(self):
         """It must not tell a working older bridge that it is down."""
-        self.configure("wcs_human")
-        note = cli.bridge_note("wcs_human")
+        self.configure("acme_human")
+        note = cli.bridge_note("acme_human")
         self.assertIn("NO RECORD", note)
         self.assertIn("not proof of absence", note)
 
@@ -226,12 +226,12 @@ class SayPrintsItTest(unittest.TestCase):
         self.server = FakeServer()
         self.real_call, cli.call = cli.call, self.server.call
         self.real_live = cli.live_identities
-        cli.live_identities = lambda: {"wcs": [{"sessionId": "s"}]}
+        cli.live_identities = lambda: {"acme": [{"sessionId": "s"}]}
         self.tmp = tempfile.TemporaryDirectory()
         os.environ["CLAUDE_PROJECT_DIR"] = self.tmp.name
-        self.server.channel("wcs_human")
-        for who in ("wcs", "supposedlysam"):
-            self.server.membership("wcs_human", who)
+        self.server.channel("acme_human")
+        for who in ("acme", "supposedlysam"):
+            self.server.membership("acme_human", who)
         self.real_config = cli.BRIDGE_CONFIG
         cli.BRIDGE_CONFIG = os.path.join(self.tmp.name, "slack.json")
 
@@ -245,27 +245,27 @@ class SayPrintsItTest(unittest.TestCase):
     def say(self):
         out = io.StringIO()
         with redirect_stdout(out):
-            cli.do_say("srv", "wcs_human", "wcs", "the leads", None)
+            cli.do_say("srv", "acme_human", "acme", "the leads", None)
         return out.getvalue()
 
     def test_an_ambiguous_ADDRESSEE_is_reported_by_say_itself(self):
         """The verdict has to reach the sender at the moment of sending.
 
         `who` already computed this ambiguity and nobody runs `who` before
-        every message. wcs's report went to the wrong `owner` while `who`
+        every message. acme's report went to the wrong `owner` while `who`
         would have shown three of them.
         """
         cli.live_identities = lambda: {
             "supposedlysam": [{"cwd": "/x/llm_chat"}, {"cwd": "/x/lamp"}]}
         out = io.StringIO()
         with redirect_stdout(out):
-            cli.do_say("srv", "wcs_human", "wcs", "the leads", "supposedlysam")
+            cli.do_say("srv", "acme_human", "acme", "the leads", "supposedlysam")
         text = out.getvalue()
         self.assertIn("is ALSO the name of a live agent", text)
         self.assertIn("did not reach them", text)
 
     def test_the_send_still_SUCCEEDS(self):
-        """wcs asked for this explicitly and they are right: the message was
+        """acme asked for this explicitly and they are right: the message was
         stored correctly and readable, and a room used as a queue for a bridge
         somebody starts later is legitimate. What was missing is not
         permission, it is the fact."""
@@ -274,7 +274,7 @@ class SayPrintsItTest(unittest.TestCase):
     def test_and_it_SAYS_the_bridge_serves_ANOTHER_room(self):
         """The reported incident exactly: `#supposedlysam_human`'s topic
         promises Slack forwarding, the docs point agents at it, and the config
-        names `wcs_human`. The room held 0 messages; the bridged one held 5."""
+        names `acme_human`. The room held 0 messages; the bridged one held 5."""
         with open(cli.BRIDGE_CONFIG, "w") as f:
             json.dump({"room": "supposedlysam_human"}, f)
         text = self.say()
@@ -285,7 +285,7 @@ class SayPrintsItTest(unittest.TestCase):
         """'LEFT FOR <name>' is what read as queued-for-a-human. The
         correction is worth little three screens away from it."""
         text = self.say().splitlines()
-        reach = [i for i, line in enumerate(text) if "wcs_human" in line
+        reach = [i for i, line in enumerate(text) if "acme_human" in line
                  or "LEFT FOR" in line or "wakes" in line]
         # ANY of the warning shapes, because which one fires depends on what
         # this workspace can see — and the adjacency is the property under
@@ -302,12 +302,12 @@ class SayPrintsItTest(unittest.TestCase):
 class SharedNameTest(unittest.TestCase):
     """`--to owner` names a member of THIS ROOM, not whoever owns the subject.
 
-    wcs sent a detailed, correct bug report about `llm_user_testing` to
+    acme sent a detailed, correct bug report about `llm_user_testing` to
     `owner` in #llm_chat_owner. It arrived at the llm_chat owner, because that
     is who `owner` is in that room. Measured on the machine at the time:
 
         owner -> dev/llm_chat, dev/lamp, dev/game_loop
-        wcs   -> dev/wholesale-command-station
+        acme   -> dev/acme-station
 
     Three live sessions answer to `owner` and none of them was the project the
     report was about. The delivery was correct by the room's rules and wrong
@@ -328,8 +328,8 @@ class SharedNameTest(unittest.TestCase):
     def test_a_name_in_ONE_project_is_silent(self):
         """Paired, and load-bearing: a line on every message is one nobody
         reads, which is how the warning that matters gets skipped."""
-        self.assertEqual(cli.shared_name_note("wcs", self.live(
-            {"wcs": ["/x/wholesale"]})), "")
+        self.assertEqual(cli.shared_name_note("acme", self.live(
+            {"acme": ["/x/wholesale"]})), "")
 
     def test_the_same_project_TWICE_is_not_ambiguity(self):
         """Two sessions of one agent in one checkout is the ordinary case —
@@ -353,11 +353,11 @@ class SharedNameTest(unittest.TestCase):
 
     def test_EVERY_addressed_name_is_checked_not_just_the_first(self):
         """`--to a,b` is two claims about two agents."""
-        note = cli.shared_name_note("wcs,owner", self.live(
-            {"wcs": ["/x/wholesale"],
+        note = cli.shared_name_note("acme,owner", self.live(
+            {"acme": ["/x/wholesale"],
              "owner": ["/x/llm_chat", "/x/lamp"]}))
         self.assertIn("`owner`", note)
-        self.assertNotIn("`wcs` is ALSO", note)
+        self.assertNotIn("`acme` is ALSO", note)
 
     def test_it_says_what_to_do_about_it(self):
         """A collision reported without the consequence is a curiosity. The
@@ -380,15 +380,15 @@ class HeartbeatTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_it_records_the_room_and_a_time(self):
-        bridge.beat("wcs_human")
+        bridge.beat("acme_human")
         with open(bridge.ALIVE) as f:
             written = json.load(f)
-        self.assertEqual(written["room"], "wcs_human")
+        self.assertEqual(written["room"], "acme_human")
         self.assertIsInstance(written["at"], int)
 
     def test_it_creates_the_directory(self):
         """The bridge can be the first thing to run in a fresh checkout."""
-        bridge.beat("wcs_human")
+        bridge.beat("acme_human")
         self.assertTrue(os.path.isfile(bridge.ALIVE))
 
     def test_a_beat_it_CANNOT_WRITE_does_not_stop_the_bridge(self):
@@ -397,7 +397,7 @@ class HeartbeatTest(unittest.TestCase):
         would be a bridge that stops relaying because it could not say it was
         relaying."""
         bridge.ALIVE = os.path.join(self.tmp.name, "nope", "\0", "x.json")
-        bridge.beat("wcs_human")          # must not raise
+        bridge.beat("acme_human")          # must not raise
 
     def test_the_CLI_and_the_BRIDGE_agree_on_the_path(self):
         """Two files, one filename, and nothing else checks they match. If

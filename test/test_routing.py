@@ -232,7 +232,7 @@ class SayChecksTheExitCodeTest(unittest.TestCase):
     server that went away — reported success. The caller counted it, the
     cursor moved past it, and nothing anywhere looked wrong.
 
-    wcs relayed the framing from the gents owner and it is the right one: an
+    acme relayed the framing from the gents owner and it is the right one: an
     effector that silently no-ops yields FALSE CONFIDENCE rather than zero
     output. The count going UP is why nobody saw it.
     """

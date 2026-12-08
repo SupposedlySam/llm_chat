@@ -727,7 +727,7 @@ class PendingTest(ServerTest):
             self.pending("stranger")
 
     def test_a_member_who_LEFT_is_refused_not_counted(self):
-        """Reported from SRCode, 2026-11-12: `pending wcs_owner --as
+        """Reported from SRCode, 2026-11-12: `pending acme_owner --as
         gravity-brew-owner` answered 9 for a room it had left, because `leave`
         keeps the row (done) and the stale cursor counted the whole room as
         unread. A number is what made it look true."""
