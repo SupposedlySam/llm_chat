@@ -2243,6 +2243,18 @@ MUTATIONS = [
      "other session's waker in a shared checkout, so only the session that "
      "most recently ended a turn can be woken"),
 
+    ("a waker also holds its INBOX'S lock", "bin/llm-chat-wake",
+     "    return [PID_PATH] + ([inbox_pid_path(sock)] if sock else [])",
+     "    return [PID_PATH]",
+     "two copies of the waker serving one session each find their own "
+     "wake.pid and both keep listening (measured 2026-12-08)"),
+
+    ("the inbox lock is keyed by the inbox", "bin/llm-chat-wake",
+     "    tag = hashlib.sha256(os.path.realpath(sock).encode()).hexdigest()[:16]",
+     '    tag = "inbox"',
+     "every session on the machine shares one lock, and each new listener "
+     "SIGTERMs every other session's"),
+
     ("doctor reads THIS SESSION'S waker files", "bin/llm_chat",
      "    return os.path.join(state_dir(project), name)",
      '    return os.path.join(project, ".llm_chat", name)',

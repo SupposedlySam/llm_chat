@@ -385,6 +385,51 @@ class InboxTest(unittest.TestCase):
         os.remove(self.box.path)
         self.assertTrue(self.mod.inbox_orphaned(box))
 
+    # ---- one listener per inbox, whichever copy started it
+
+    def inbox_lock(self):
+        path = self.mod.inbox_pid_path(self.box.path)
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        return path
+
+    def test_a_listener_NAMED_ONLY_by_the_inbox_lock_is_superseded(self):
+        """Measured 2026-12-08: one session ran two listeners, its project's
+        own copy and another repo's vendored one. Their wake.pid files were at
+        different paths, so each believed it was the only one. The inbox lock
+        is keyed by the inbox, which every copy shares."""
+        self.with_inbox()
+        lock = self.inbox_lock()
+        self.assertTrue(self.mod.claim_pidfile())
+        self.assertFalse(self.mod.superseded())
+        with open(lock, "w") as f:
+            f.write(str(os.getpid() + 1))
+        self.assertTrue(self.mod.superseded())
+
+    def test_claiming_stops_a_listener_held_by_ANOTHER_copy(self):
+        """The holder is named only in the inbox lock, as a copy whose
+        wake.pid lives somewhere else would be."""
+        import subprocess
+        self.with_inbox()
+        lock = self.inbox_lock()
+        other = subprocess.Popen([sys.executable, "-c",
+                                  "import time; time.sleep(30)"])
+        self.addCleanup(lambda: _kill_quietly(other.pid))
+        with open(lock, "w") as f:
+            f.write(str(other.pid))
+        self.mod.BELL_HANDOVER_SEC = 0.2
+        self.assertTrue(self.mod.claim_pidfile())
+        self.assertEqual(other.wait(timeout=5), -15)
+        with open(lock) as f:
+            self.assertEqual(f.read().strip(), str(os.getpid()))
+
+    def test_two_INBOXES_do_not_share_a_lock(self):
+        """Two sessions in one checkout each keep their own listener (#48)."""
+        self.assertNotEqual(self.mod.inbox_pid_path("/tmp/cc-socks/1.sock"),
+                            self.mod.inbox_pid_path("/tmp/cc-socks/2.sock"))
+
+    def test_without_an_inbox_only_wake_pid_is_claimed(self):
+        self.assertEqual(self.mod.pid_paths(), [self.mod.PID_PATH])
+
 
 def _kill_quietly(pid):
     try:

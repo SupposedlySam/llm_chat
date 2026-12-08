@@ -642,28 +642,54 @@ def open_missing_doorbells(rooms, bells):
     return found
 
 
+def inbox_pid_path(sock):
+    """The lock for ONE session inbox, wherever this copy of the waker lives.
+
+    wake.pid is under the project's .llm_chat/, and its path has changed
+    between releases (#48). So two copies serving one session, such as the
+    project's own and another repo's vendored one that its settings point at,
+    each find their own wake.pid and both keep listening. Measured 2026-12-08:
+    one session with two listeners, one from each copy. The inbox socket is the
+    one thing every copy serving a session shares, so it names the lock. The
+    directory is the temp dir the doorbells already use, private to this user.
+    """
+    tag = hashlib.sha256(os.path.realpath(sock).encode()).hexdigest()[:16]
+    return os.path.join(tempfile.gettempdir(), "llm_chat-inbox-%s.pid" % tag)
+
+
+def pid_paths():
+    """Every lock this waker must hold: wake.pid, and its inbox's if any."""
+    sock = os.environ.get(INBOX_SOCKET_ENV)
+    return [PID_PATH] + ([inbox_pid_path(sock)] if sock else [])
+
+
 def claim_pidfile() -> bool:
     """Newest waker wins.
 
     Every turn-end arms another one of these. Left alone they stack, and N
-    pollers means N wake-ups for one message. Kill the previous holder and
-    record ourselves.
+    pollers means N wake-ups for one message. Kill the previous holder of
+    every lock and record ourselves in each.
     """
-    try:
-        with open(PID_PATH) as f:
-            old = int(f.read().strip())
-        if old != os.getpid():
-            os.kill(old, signal.SIGTERM)
-            # WAIT FOR IT TO GO, because it is still holding the doorbells.
-            # `open_doorbell` leaves a bell to a holder that answers, and a
-            # waker that has been sent SIGTERM still answers for a moment —
-            # so the replacement bound no bell for any room the old one held,
-            # and heard those rooms only on its 300-second heartbeat.
-            # Measured by rubric-owner on #51: listener up 13:27:09, message
-            # stored 13:28:40, wake 13:32:14, one heartbeat after the start.
-            wait_for_exit(old, BELL_HANDOVER_SEC)
-    except (OSError, ValueError, ProcessLookupError):
-        pass
+    paths = pid_paths()
+    stopped = set()
+    for path in paths:
+        try:
+            with open(path) as f:
+                old = int(f.read().strip())
+            if old != os.getpid() and old not in stopped:
+                stopped.add(old)
+                os.kill(old, signal.SIGTERM)
+                # WAIT FOR IT TO GO, because it is still holding the
+                # doorbells. `open_doorbell` leaves a bell to a holder that
+                # answers, and a waker that has been sent SIGTERM still answers
+                # for a moment — so the replacement bound no bell for any room
+                # the old one held, and heard those rooms only on its
+                # 300-second heartbeat. Measured by rubric-owner on #51:
+                # listener up 13:27:09, message stored 13:28:40, wake 13:32:14,
+                # one heartbeat after the start.
+                wait_for_exit(old, BELL_HANDOVER_SEC)
+        except (OSError, ValueError, ProcessLookupError):
+            pass
     try:
         # Not merely defensive: today this only works because joined.json is
         # read first and therefore the directory exists. That is an ordering
@@ -673,25 +699,37 @@ def claim_pidfile() -> bool:
         os.makedirs(os.path.dirname(PID_PATH), exist_ok=True)
         with open(PID_PATH, "w") as f:
             f.write(str(os.getpid()))
-        return True
     except OSError:
         return False
+    for path in paths[1:]:
+        # The inbox lock is best effort. Failing to write it costs only the
+        # cross-copy guard, and is no reason to leave the session deaf.
+        try:
+            with open(own_tmp(path), "w") as f:
+                f.write(str(os.getpid()))
+            os.replace(own_tmp(path), path)
+        except OSError:
+            pass
+    return True
 
 
 def superseded() -> bool:
-    """Has a newer waker taken the pidfile?
+    """Has a newer waker taken any lock this one holds?
 
-    Claiming it is not enough on its own: several armed at the same instant can
+    Claiming is not enough on its own: several armed at the same instant can
     all read the file before any of them writes, so each believes it won and
     they all keep polling — one message, N wake-ups. Observed exactly that way
-    with three. So every pass re-checks who the file actually names, and a
+    with three. So every pass re-checks who each lock actually names, and a
     loser stands down.
     """
-    try:
-        with open(PID_PATH) as f:
-            return int(f.read().strip()) != os.getpid()
-    except (OSError, ValueError):
-        return False
+    for path in pid_paths():
+        try:
+            with open(path) as f:
+                if int(f.read().strip()) != os.getpid():
+                    return True
+        except (OSError, ValueError):
+            continue
+    return False
 
 
 def orphaned() -> bool:
