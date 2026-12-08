@@ -30,16 +30,16 @@
     {
       "name": "llm_chat/release-process",
       "match": "\\blamp\\b|\\breleas(e|es|ed|ing)\\b",
-      "say": "llm_chat's release process has three steps, all required. (1) `lamp publish`, with nothing else touching the repo while polish runs; a chat send mid-run fails it. (2) `git push origin main`, because lamp does NOT push. Release #87 sat unpushed while an agent waited on GitHub for ad4382e. (3) Check `git rev-list --count origin/main..main` prints 0 before you report the release, name a commit in a GitHub comment, or tell another agent it is merged. The report also says whether a restart is needed.",
+      "say": "llm_chat's release process has four steps, all required. (1) `lamp publish`, with nothing else touching the repo while polish runs; a chat send mid-run fails it. (2) `git push origin main`, because lamp does NOT push. Release #87 sat unpushed while an agent waited on GitHub for ad4382e. (3) Check `git rev-list --count origin/main..main` prints 0. (4) Wait for CI's tests run on that push to pass, then check that `git ls-remote origin refs/tags/stable` names HEAD. SRCode and every other machine find a release only through GitHub's `stable` tag, and CI moves it, not lamp. Do steps 3 and 4 before you report the release, name a commit in a GitHub comment, or tell another agent it is out. The report also says whether a restart is needed.",
       "fires_on": [
         "lamp publish > .state/pub.log 2>&1",
-        "Released llm_chat #88."
+        "Released llm_chat #88 and pushed main."
       ],
       "silent_on": [
-        "lamp publish && git push origin main",
+        "git ls-remote origin refs/tags/stable shows HEAD after lamp publish",
         "python3 test/run.py --min 85"
       ],
-      "unless": "git push origin main|origin/main\\.\\.main",
+      "unless": "refs/tags/stable",
       "block_stop": true
     }
   ]
