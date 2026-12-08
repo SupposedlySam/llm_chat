@@ -130,8 +130,9 @@ can read it. The hub keeps one public key per machine, under that machine's name
 A key belongs to the machine and its person, not to any one agent.
 
 The bridge publishes this machine's key from `age.json` in the llm_chat store
-(`$LLM_CHAT_STORE`, or `~/.local/share/llm_chat`). The file holds only the public half,
-as `{"public": "age1…"}`. Without the file the bridge says nothing and publishes nothing.
+(`$LLM_CHAT_STORE`, or `~/.local/share/llm_chat`), which `llm_chat secret key` writes. The
+file holds only the public half, as `{"public": "age1…"}`, and the name of the Keychain item
+holding the private half. Without the file the bridge says nothing and publishes nothing.
 It publishes the key when it starts, and again within 30 seconds of the key changing. If
 the hub refuses the key, the bridge says so once in its log and keeps retrying.
 

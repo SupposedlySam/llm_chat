@@ -562,7 +562,10 @@ class CliCorrespondenceTest(McpTestCase):
     # restrict confines ANOTHER project, and is called by an orchestrator's
     # program at spawn and gc. A tool every model sees mid-turn is the wrong
     # shape for a verb whose whole point is limiting what models may do.
-    NOT_EXPOSED = {"restart-server", "restrict"}
+    # secret moves secret material, and a tool call's arguments and result
+    # are the model's context and transcript: the one place it must not go.
+    # It reads from a hidden prompt or a pipe, which only a shell has.
+    NOT_EXPOSED = {"restart-server", "restrict", "secret"}
 
     def setUp(self):
         super().setUp()

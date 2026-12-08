@@ -717,6 +717,178 @@ MUTATIONS = [
      '                  "bridge": self.reader,',
      "the CLI cannot tell its own namespace from the record"),
 
+    # THE SECRET HANDOFF. Each one is a way the secret, or the trust around
+    # it, goes somewhere it must not.
+    ("a Keychain name is matched WHOLE", "bin/llm_chat",
+     "    if not isinstance(value, str) or not KEYCHAIN_NAME_OK.fullmatch(value):",
+     "    if not isinstance(value, str) or not KEYCHAIN_NAME_OK.match(value):",
+     "an item name with a space or a newline reaches the `security -i` "
+     "command line, where it splits into words and runs as another command"),
+    ("an account that needs quoting is not used", "bin/llm_chat",
+     "        self.account = (account if KEYCHAIN_NAME_OK.fullmatch(account)\n"
+     "                        else \"llm_chat\")",
+     "        self.account = (account)",
+     "a $USER with a space in it splits the `security -i` command line"),
+    ("`has` is false for a missing item", "bin/llm_chat",
+     '        return self.run(["security", "find-generic-password", "-s", item],\n'
+     "                        capture_output=True).returncode == 0",
+     '        return self.run(["security", "find-generic-password", "-s", item],\n'
+     "                        capture_output=True).returncode == 0 or True",
+     "`secret open` refuses every new item as already existing"),
+    ("the Keychain's newline is not part of the key", "bin/llm_chat",
+     '        return done.stdout.rstrip(b"\\r\\n") if done.returncode == 0 else None',
+     '        return done.stdout if done.returncode == 0 else None',
+     "this machine's identity reaches age with a newline age does not expect"),
+    ("a Keychain write overwrites only when told to", "bin/llm_chat",
+     '            "-U " if replace else "", self.account, item, secret.hex())',
+     '            "-U ", self.account, item, secret.hex())',
+     "`secret open` silently replaces an item the user already had"),
+    ("a value too long for `security -i` is refused before running",
+     "bin/llm_chat",
+     "        if len(command) > SECURITY_LINE_MAX:",
+     "        if False:",
+     "an oversized secret is cut off by `security -i` and fails with no "
+     "reason given"),
+    ("`security -i` output is discarded", "bin/llm_chat",
+     "                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)",
+     "                        )",
+     "anything `security` echoes back, the command with the secret's hex "
+     "included, lands on the terminal"),
+    ("a Keychain refusal is a refusal", "bin/llm_chat",
+     "        if done.returncode != 0:\n            raise SystemExit(\n"
+     "                f\"the Keychain refused",
+     "        if False:\n            raise SystemExit(\n"
+     "                f\"the Keychain refused",
+     "`secret open` reports bytes stored when nothing was"),
+    ("a missing age is named", "bin/llm_chat",
+     "            if not self.which(tool):",
+     "            if False:",
+     "a machine without age fails with a bare FileNotFoundError"),
+    ("the identity pipe is closed afterwards", "bin/llm_chat",
+     "        finally:\n            os.close(read_end)\n",
+     "        finally:\n            pass\n",
+     "every key lookup leaks an fd that a later child could inherit"),
+    ("age-keygen gets the identity's fd", "bin/llm_chat",
+     '            ["age-keygen", "-y", path], capture_output=True, pass_fds=fds))',
+     '            ["age-keygen", "-y", path], capture_output=True))',
+     "the child cannot open /dev/fd/N, so `secret key` can never adopt a key"),
+    ("a generated key is exactly one key line", "bin/llm_chat",
+     "        if done.returncode != 0 or len(lines) != 1:",
+     "        if done.returncode != 0 or not lines:",
+     "unexpected age-keygen output is stored as the key"),
+    ("only an age public key counts as one", "bin/llm_chat",
+     "        if done.returncode != 0 or not AGE_KEY_OK.fullmatch(public):",
+     "        if done.returncode != 0 or not public:",
+     "a Keychain item holding anything at all is adopted as this machine's "
+     "key, and its garbage published"),
+    ("a lock names each recipient with -r", "bin/llm_chat",
+     '            args += ["-r", public]',
+     "            args += [public]",
+     "age reads the keys as input files and nothing is locked"),
+    ("a failed unlock is None, not partial output", "bin/llm_chat",
+     "        return done.stdout if done.returncode == 0 else None",
+     "        return done.stdout",
+     "a message for another machine stores age's partial output as the "
+     "secret"),
+    ("an empty item never replaces a recorded key", "bin/llm_chat",
+     "        if secret is None and had:",
+     "        if False:",
+     "`secret key --item new` makes a second key and strands everything "
+     "sent to the first"),
+    ("an item holding a different key is refused", "bin/llm_chat",
+     "        if had and had != public:",
+     "        if False:",
+     "the recorded key silently changes, and every machine that pinned it "
+     "refuses to send here"),
+    ("an unchanged key is not rewritten", "bin/llm_chat",
+     '        if had == public and recorded.get("keychain") == item:',
+     "        if False:",
+     "`secret key` reports `adopted` every time it runs"),
+    ("this machine's own prefix is local", "bin/llm_chat",
+     "        if prefix is not None and prefix != self.namespace:",
+     "        if prefix is not None:",
+     "`--to acme.owner` from acme is refused as an unknown machine"),
+    ("a published key is checked before it is used", "bin/llm_chat",
+     "        public = self.keys.get(ns)\n"
+     "        return public if isinstance(public, str) \\\n"
+     "            and AGE_KEY_OK.fullmatch(public) else None",
+     "        public = self.keys.get(ns)\n        return public",
+     "whatever the hub serves as a key reaches age's argv"),
+    ("a local name needs this machine's key", "bin/llm_chat",
+     "        if not self.own_public:",
+     "        if False:",
+     "a local send runs age with no recipient and fails without saying why"),
+    ("a different key from the pinned one is a change", "bin/llm_chat",
+     '        return "ok" if pinned == key else "changed"',
+     '        return "ok"',
+     "a hub that swaps a machine's key gets the next secret"),
+    ("a pin is never overwritten", "bin/llm_chat",
+     "        if ns not in pins:",
+     "        if True:",
+     "re-pinning after the first send would accept a swapped key"),
+    ("trust says what it replaced", "bin/llm_chat",
+     "        pins[ns] = key\n        write_json_atomic(self.path, pins)\n"
+     "        return was",
+     "        pins[ns] = key\n        write_json_atomic(self.path, pins)\n"
+     "        return None",
+     "`secret trust` hides which key it stopped trusting"),
+    ("a terminal gets the hidden prompt", "bin/llm_chat",
+     "        if self.stdin.isatty():",
+     "        if False:",
+     "a typed secret is echoed on the screen as it is read"),
+    ("the terminal's newline is not the secret's", "bin/llm_chat",
+     '        value = value.rstrip(b"\\r\\n")',
+     "        value = value",
+     "a token sent with `echo | say --secret` arrives with a newline and "
+     "fails to authenticate"),
+    ("an oversized secret is refused at send time", "bin/llm_chat",
+     "        if len(value) > SECRET_MAX_BYTES:",
+     "        if False:",
+     "a secret the receiver cannot store is sent anyway, and refused only "
+     "on the other machine"),
+    ("a changed key is refused", "bin/llm_chat",
+     '                if verdict == "changed":',
+     "                if False:",
+     "a hub that swaps a machine's key gets the next secret"),
+    ("the secret is read only after every check", "bin/llm_chat",
+     "        self.age.need()\n        recipients, new = {}, {}",
+     "        self.age.need()\n        self.source.read(\", \".join(names))\n"
+     "        recipients, new = {}, {}",
+     "someone types a secret, and then is told it cannot be sent"),
+    ("a pin is written only after the send", "bin/llm_chat",
+     '                if verdict == "new":\n'
+     "                    new[machine] = public",
+     '                if verdict == "new":\n'
+     "                    self.pins.pin(machine, public)\n"
+     "                    new[machine] = public",
+     "a refused send still pins the key it would have used"),
+    ("an existing item is refused before decrypting", "bin/llm_chat",
+     "        if not replace and self.keychain.has(item):",
+     "        if False:",
+     "the secret is decrypted, then has nowhere to go but the error path"),
+    ("open refuses without this machine's key", "bin/llm_chat",
+     "        if not identity:\n            raise SystemExit(f\"this machine has no key (Keychain",
+     "        if False:\n            raise SystemExit(f\"this machine has no key (Keychain",
+     "age is run with an empty identity and the reason is lost"),
+    ("say --secret takes no text argument", "bin/llm_chat",
+     "    if args.text is not None:\n        raise SystemExit(\"--secret takes",
+     "    if False:\n        raise SystemExit(\"--secret takes",
+     "a secret typed on the command line is silently ignored, and sits in "
+     "shell history"),
+    ("say --secret never reads a file", "bin/llm_chat",
+     '    if args.file not in (None, "-"):',
+     "    if False:",
+     "`--file` is silently ignored and stdin sent instead"),
+    ("trust refuses a machine with no key", "bin/llm_chat",
+     "    if not public:\n        raise SystemExit(f\"this bridge has no key",
+     "    if False:\n        raise SystemExit(f\"this bridge has no key",
+     "`secret trust` pins None for a machine it has never seen"),
+    ("the pins are recorded after a send", "bin/llm_chat",
+     "        for note in (sent() if sent else ()):",
+     "        for note in ():",
+     "every send to a machine is its first, so a swapped key is never "
+     "noticed"),
+
     ("speaking in a room you left rejoins you", "bin/llm_chat",
      'rejoined = bool(me.get("done"))',
      'rejoined = False',
@@ -3015,6 +3187,41 @@ NOT_SWEPT = {
         "back",
     "bin/llm-chat-bridge:key_path": "a path; asserted equal to the CLI's "
         "store base, with and without LLM_CHAT_STORE",
+    "bin/llm_chat:machine_key_path": "a path; asserted equal to the "
+        "bridge's key_path, with and without LLM_CHAT_STORE",
+    "bin/llm_chat:pinned_keys_path": "a path; asserted beside the machine "
+        "stores in PinsTest",
+    "bin/llm_chat:write_json_atomic": "plumbing: every age.json and "
+        "known-keys.json assertion reads what it wrote",
+    "bin/llm_chat:all": "a read of known-keys.json; swept through check, pin "
+        "and trust",
+    "bin/llm_chat:record": "two reads: MachineKey's of age.json, swept "
+        "through ensure, and SecretSender's pin step, swept through the "
+        "pin-only-after-the-send mutation",
+    "bin/llm_chat:public": "the same fullmatch guard as remote_key, which is "
+        "swept; asserted directly for a malformed record",
+    "bin/llm_chat:item": "a default; asserted directly by identity_reads_"
+        "the_recorded_item",
+    "bin/llm_chat:identity": "a Keychain read; swept through the opener's "
+        "no-key refusal",
+    "bin/llm_chat:load": "KeyDirectory.load: a file read, run by every "
+        "wired send and trust test",
+    "bin/llm_chat:secret_parts": "construction only",
+    # ONE NAME, THREE CLASSES. `candidates` keys on the function name, so
+    # has/get/put resolve to whichever Keychain method `ast.walk` meets last
+    # (MemoryKeychain's, the test double). MacKeychain's are swept above —
+    # missing-item, newline, -U, line length, DEVNULL, refusal — and the
+    # double's are asserted directly in MemoryKeychainTest.
+    "bin/llm_chat:has": "MacKeychain.has is swept; see the note above",
+    "bin/llm_chat:get": "MacKeychain.get is swept; see the note above",
+    "bin/llm_chat:put": "MacKeychain.put is swept; see the note above",
+    "bin/llm_chat:do_secret_key": "prints ensure's result, which is swept; "
+        "the wording is asserted through main()",
+    "bin/llm_chat:do_secret_open": "prints the opener's byte count; asserted "
+        "exactly through main()",
+    "bin/llm_chat:message_for_open": "asserted directly for the hub, --file "
+        "and a missing message. Neutering the missing-message refusal "
+        "raises IndexError, which measures only that the program stops",
     # Asserted directly, so a mutation would be redundant rather than absent:
     # these have tests that fail the moment their behaviour changes.
     "bin/llm_chat:sdk_version": "asserted directly: a real SDK root and a "

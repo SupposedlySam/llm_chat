@@ -527,6 +527,554 @@ def proven_live(live):
             if any(checkable(s) for s in sessions)}
 
 
+# ── secrets across a bridged room ────────────────────────────────────────────
+#
+# WHY THIS IS BUILT IN. A secret pasted into a bridged room reaches the hub and
+# every agent the room wakes, in full. Locking it with age by hand was always
+# possible, and the hand-made path is the one that gets skipped in a hurry. So
+# `say --secret` does the locking and `secret open` puts the result straight
+# into the Keychain: the plaintext is never in a message, a transcript, a
+# command line or stdout.
+#
+# A KEY BELONGS TO A MACHINE AND ITS PERSON, not to a room member: whatever is
+# sent to `bob.owner` opens for any agent on Bob's Mac. That is the honest
+# boundary anyway, since every agent there can already read that Keychain.
+#
+# One type per reason to change: where a secret is kept (Keychain), the age
+# process (Age), this machine's own key (MachineKey), where other machines'
+# keys come from (KeyDirectory), which of them we trust (Pins), how the secret
+# is typed in (SecretInput), and the two flows that compose them
+# (SecretSender, SecretOpener).
+SECRET_KEY_ITEM = "llm-chat-age-key"
+# THE KEYCHAIN SETS THIS, not taste. `security -i` reads at most 4095
+# characters per command line, and the value travels as hex, two characters a
+# byte. Bisected on macOS 26 (2026-12-08): about 2013 bytes stored whole with
+# short names, and one more was refused. The command also carries the account
+# and the item name, each up to 128 characters here, which takes ~300 of the
+# 4095; 1800 bytes is 3600 hex characters and still leaves room for both.
+SECURITY_LINE_MAX = 4095
+SECRET_MAX_BYTES = 1800
+# FULLMATCH, never match: `$` also matches before a trailing newline.
+AGE_KEY_OK = re.compile(r"age1[02-9ac-hj-np-z]{58}")
+AGE_ARMOR = re.compile(r"-----BEGIN AGE ENCRYPTED FILE-----\n.*?\n"
+                       r"-----END AGE ENCRYPTED FILE-----", re.S)
+KEYCHAIN_NAME_OK = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]{0,127}")
+
+
+def keychain_name(value, what="Keychain item"):
+    """`value`, or a refusal. Names go into a `security -i` command line, so
+    only characters that need no quoting are allowed."""
+    if not isinstance(value, str) or not KEYCHAIN_NAME_OK.fullmatch(value):
+        raise SystemExit(f"{what} {value!r}: use letters, digits and . _ @ -")
+    return value
+
+
+def machine_key_path():
+    """This machine's age PUBLIC key, and which Keychain item holds the
+    private half. Beside the machine stores, because a key belongs to the
+    Mac, not to a port or a repo. The bridge's `key_path` reads the same
+    file; a test holds the two together."""
+    return os.path.join(os.path.dirname(machine_store(0)), "age.json")
+
+
+def pinned_keys_path():
+    """The key this machine first saw for each other machine (`Pins`)."""
+    return os.path.join(os.path.dirname(machine_store(0)), "known-keys.json")
+
+
+def write_json_atomic(path, record):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
+    with os.fdopen(fd, "w") as f:
+        json.dump(record, f, indent=1)
+    os.replace(tmp, path)
+
+
+class Keychain:
+    """Where a secret is kept. Values are bytes."""
+
+    def has(self, item):
+        raise NotImplementedError
+
+    def get(self, item):
+        """The value, or None when there is no such item."""
+        raise NotImplementedError
+
+    def put(self, item, secret, replace=False):
+        """Store `secret`; refuse (SystemExit) if `item` exists and not
+        `replace`, or if the store refuses."""
+        raise NotImplementedError
+
+
+class MacKeychain(Keychain):
+    """The login Keychain, through `security`.
+
+    NEVER ON A COMMAND LINE. `security add-generic-password -w <secret>` puts
+    the secret in argv, readable by any process on the machine while the
+    command runs. `security -i` reads its command from stdin instead, and
+    `-X` takes the password as hex, so there is nothing to quote. Its output
+    is discarded, not shown: it is the one place an echo could appear.
+    """
+
+    def __init__(self, run=subprocess.run, account=None):
+        self.run = run
+        account = account or os.environ.get("USER") or "llm_chat"
+        self.account = (account if KEYCHAIN_NAME_OK.fullmatch(account)
+                        else "llm_chat")
+
+    def has(self, item):
+        keychain_name(item)
+        return self.run(["security", "find-generic-password", "-s", item],
+                        capture_output=True).returncode == 0
+
+    def get(self, item):
+        """Only for printable values (this machine's age key): `security -w`
+        prints anything else as hex."""
+        keychain_name(item)
+        done = self.run(["security", "find-generic-password", "-s", item,
+                         "-w"], capture_output=True)
+        return done.stdout.rstrip(b"\r\n") if done.returncode == 0 else None
+
+    def put(self, item, secret, replace=False):
+        keychain_name(item)
+        command = "add-generic-password %s-a %s -s %s -X %s\n" % (
+            "-U " if replace else "", self.account, item, secret.hex())
+        if len(command) > SECURITY_LINE_MAX:
+            raise SystemExit(
+                f"{len(secret)} bytes is too long for the Keychain command "
+                f"line (`security -i` reads {SECURITY_LINE_MAX} characters, "
+                f"and the value goes as hex); nothing was stored")
+        done = self.run(["security", "-i"], input=command.encode(),
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if done.returncode != 0:
+            raise SystemExit(
+                f"the Keychain refused item {item} (security exit "
+                f"{done.returncode}%s); nothing was stored"
+                % ("" if replace else ", and it may already exist"))
+
+
+class MemoryKeychain(Keychain):
+    """For tests: a dict."""
+
+    def __init__(self, items=None):
+        self.items = dict(items or {})
+
+    def has(self, item):
+        return item in self.items
+
+    def get(self, item):
+        return self.items.get(item)
+
+    def put(self, item, secret, replace=False):
+        if item in self.items and not replace:
+            raise SystemExit(f"Keychain item {item} already exists")
+        self.items[item] = bytes(secret)
+
+
+class Age:
+    """The `age` and `age-keygen` processes.
+
+    AN IDENTITY ONLY EVER TRAVELS THROUGH A PIPE: written into one end, and
+    the read end handed to the child as `/dev/fd/N`. Never argv, where every
+    process can read it, and never a temp file, which outlives a crash.
+    """
+
+    def __init__(self, run=subprocess.run, which=shutil.which):
+        self.run, self.which = run, which
+
+    def need(self):
+        for tool in ("age", "age-keygen"):
+            if not self.which(tool):
+                raise SystemExit(f"{tool} is not installed: brew install age")
+
+    def _with_identity(self, identity, call):
+        read_end, write_end = os.pipe()
+        try:
+            os.write(write_end, identity.encode() + b"\n")
+            os.close(write_end)
+            write_end = None
+            return call("/dev/fd/%d" % read_end, (read_end,))
+        finally:
+            os.close(read_end)
+            if write_end is not None:
+                os.close(write_end)
+
+    def generate(self):
+        """A new identity (`AGE-SECRET-KEY-…`), held only in memory."""
+        done = self.run(["age-keygen"], capture_output=True)
+        lines = [line for line in done.stdout.decode(errors="replace")
+                 .splitlines() if line.startswith("AGE-SECRET-KEY-")]
+        if done.returncode != 0 or len(lines) != 1:
+            raise SystemExit("age-keygen did not produce a key")
+        return lines[0]
+
+    def public_of(self, identity):
+        done = self._with_identity(identity, lambda path, fds: self.run(
+            ["age-keygen", "-y", path], capture_output=True, pass_fds=fds))
+        public = done.stdout.decode(errors="replace").strip()
+        if done.returncode != 0 or not AGE_KEY_OK.fullmatch(public):
+            raise SystemExit("that Keychain item does not hold an age key")
+        return public
+
+    def lock(self, plaintext, recipients):
+        args = ["age", "--armor"]
+        for public in recipients:
+            args += ["-r", public]
+        done = self.run(args, input=plaintext, capture_output=True)
+        if done.returncode != 0:
+            raise SystemExit("age could not lock it: "
+                             + done.stderr.decode(errors="replace").strip())
+        return done.stdout.decode().strip()
+
+    def unlock(self, armor, identity):
+        """The plaintext, or None when this identity cannot open it."""
+        done = self._with_identity(identity, lambda path, fds: self.run(
+            ["age", "-d", "-i", path], input=armor.encode(),
+            capture_output=True, pass_fds=fds))
+        return done.stdout if done.returncode == 0 else None
+
+
+class MachineKey:
+    """This machine's age key: the private half in the Keychain, the public
+    half in `age.json` for the bridge to publish.
+
+    NEVER REPLACED. Anything already sent to the old key would stop opening,
+    and the people who pinned it would be told it changed. A machine that
+    really needs a new key deletes age.json by hand, knowingly.
+    """
+
+    def __init__(self, keychain, age, path=None):
+        self.keychain, self.age = keychain, age
+        self.path = path or machine_key_path()
+
+    def record(self):
+        return _read_json(self.path) or {}
+
+    def public(self):
+        public = self.record().get("public")
+        return public if isinstance(public, str) \
+            and AGE_KEY_OK.fullmatch(public) else None
+
+    def item(self):
+        return self.record().get("keychain") or SECRET_KEY_ITEM
+
+    def identity(self):
+        """The private key, as text, or None when the item is missing."""
+        secret = self.keychain.get(keychain_name(self.item()))
+        return secret.decode(errors="replace").strip() if secret else None
+
+    def ensure(self, item=None):
+        """(public, item, how): `how` is made, adopted or kept."""
+        recorded = self.record()
+        had = recorded.get("public")
+        item = keychain_name(item or recorded.get("keychain")
+                             or SECRET_KEY_ITEM)
+        secret = self.keychain.get(item)
+        if secret is None and had:
+            raise SystemExit(
+                f"REFUSED: this machine already has a key ({had}), and "
+                f"Keychain item {item} is empty.\n  Making a new one would "
+                f"replace it, and nothing sent to the old one would open.\n"
+                f"  Recorded in {self.path}")
+        if secret is None:
+            identity, how = self.age.generate(), "made"
+            # Only the key line: a Keychain password with a newline in it
+            # comes back from `security -w` as hex, which age cannot read.
+            self.keychain.put(item, identity.encode(), replace=False)
+        else:
+            identity, how = secret.decode(errors="replace").strip(), "adopted"
+        public = self.age.public_of(identity)
+        if had and had != public:
+            raise SystemExit(
+                f"REFUSED: Keychain item {item} holds a different key "
+                f"({public}) from this machine's ({had}).\n  Replacing it "
+                f"would strand everything sent to the old one.")
+        if had == public and recorded.get("keychain") == item:
+            how = "kept"
+        else:
+            write_json_atomic(self.path, {"public": public, "keychain": item})
+        return public, item, how
+
+
+class KeyDirectory:
+    """Who a `--to` name's secret is locked to, from the bridge's presence
+    record (`namespace`, and `keys` for every OTHER machine) and this
+    machine's own key.
+
+    A NAME IS REMOTE ONLY WHEN ITS PREFIX IS A KNOWN MACHINE. Local names may
+    contain dots too, so `a.b` is `b` on machine `a` only if `a` published a
+    key (or is this machine); otherwise it is refused, naming both readings,
+    rather than guessed.
+    """
+
+    def __init__(self, record, own_public):
+        record = record if isinstance(record, dict) else {}
+        self.namespace = record.get("namespace")
+        keys = record.get("keys")
+        self.keys = keys if isinstance(keys, dict) else {}
+        self.own_public = own_public
+
+    @classmethod
+    def load(cls, server, machine_key):
+        return cls(_read_json(remote_presence_path(server)),
+                   machine_key.public())
+
+    def remote_key(self, ns):
+        public = self.keys.get(ns)
+        return public if isinstance(public, str) \
+            and AGE_KEY_OK.fullmatch(public) else None
+
+    def resolve(self, name):
+        """(machine, public key, remote?) for one `--to` name."""
+        prefix = name.split(".", 1)[0] if "." in name else None
+        if prefix is not None and prefix != self.namespace:
+            public = self.remote_key(prefix)
+            if public:
+                return prefix, public, True
+            raise SystemExit(
+                f"no key for {name}: no machine {prefix!r} has published one "
+                f"to this bridge.\n  If {name} is on another machine, its "
+                f"person runs `llm_chat secret key` there with its bridge "
+                f"running;\n  this machine's bridge picks it up within "
+                f"{REMOTE_FRESH_SEC // 4}s. A dotted name on THIS machine "
+                f"cannot be told apart, so it is refused.")
+        if not self.own_public:
+            raise SystemExit("this machine has no key yet: run "
+                             "`llm_chat secret key` first")
+        return self.namespace or "this machine", self.own_public, False
+
+
+class Pins:
+    """Trust on first use, over `known-keys.json`.
+
+    The keys come from the hub, so whoever controls the hub could swap one.
+    The first key seen for a machine is pinned, and a different one later is
+    refused until `secret trust <ns>`, run after checking with that machine's
+    person. It does not stop a swap before the first send; comparing
+    `secret key` output once, by any other channel, does.
+    """
+
+    def __init__(self, path=None):
+        self.path = path or pinned_keys_path()
+
+    def all(self):
+        return _read_json(self.path) or {}
+
+    def check(self, ns, key):
+        """'ok', 'new' or 'changed'."""
+        pinned = self.all().get(ns)
+        if pinned is None:
+            return "new"
+        return "ok" if pinned == key else "changed"
+
+    def pin(self, ns, key):
+        """Record a NEW pin; never overwrites one (that is `trust`)."""
+        pins = self.all()
+        if ns not in pins:
+            pins[ns] = key
+            write_json_atomic(self.path, pins)
+
+    def trust(self, ns, key):
+        """Accept `key` for `ns`; returns what was pinned before, or None."""
+        pins = self.all()
+        was = pins.get(ns)
+        pins[ns] = key
+        write_json_atomic(self.path, pins)
+        return was
+
+
+class SecretInput:
+    """The secret, from a hidden prompt on a terminal, otherwise stdin. Never
+    an argument: a command line is visible to every process on the machine
+    and lands in shell history."""
+
+    def __init__(self, stdin=None, prompt=None):
+        self.stdin = stdin if stdin is not None else sys.stdin
+        if prompt is None:
+            import getpass
+            prompt = getpass.getpass
+        self.prompt = prompt
+
+    def read(self, label):
+        if self.stdin.isatty():
+            value = self.prompt(f"secret for {label} (not shown): ").encode()
+        else:
+            value = self.stdin.buffer.read(SECRET_MAX_BYTES + 3)
+        # As `$(cat)` would: a trailing newline is the terminal's, not the
+        # secret's, and a token with one appended fails in confusing ways.
+        value = value.rstrip(b"\r\n")
+        if not value:
+            raise SystemExit("nothing to send: the secret was empty")
+        if len(value) > SECRET_MAX_BYTES:
+            raise SystemExit(
+                f"a secret is at most {SECRET_MAX_BYTES} bytes: the "
+                f"receiving machine stores it with `security -i`, whose "
+                f"command line holds {SECURITY_LINE_MAX} characters, and the "
+                f"value goes as hex. Nothing was sent")
+        return value
+
+
+class SecretSender:
+    """`say --secret`: resolve each name to a key, check its pin, read the
+    secret, lock it. Returns the message text and the pins to record once it
+    is sent; the send itself is the ordinary `say` path."""
+
+    def __init__(self, directory, pins, age, source):
+        self.directory, self.pins = directory, pins
+        self.age, self.source = age, source
+
+    def compose(self, channel, names):
+        """(text, new pins). Every refusal comes BEFORE the secret is asked
+        for, so nobody types one in for nothing."""
+        self.age.need()
+        recipients, new = {}, {}
+        for name in names:
+            machine, public, remote = self.directory.resolve(name)
+            if remote:
+                verdict = self.pins.check(machine, public)
+                if verdict == "changed":
+                    raise SystemExit(
+                        f"REFUSED: machine {machine!r} has a different key "
+                        f"from the one pinned here.\n  pinned: "
+                        f"{self.pins.all().get(machine)}\n  now:    {public}\n"
+                        f"  Ask {machine}'s person whether they made a new key "
+                        f"(`llm_chat secret key` prints it). If they did:\n"
+                        f"    llm_chat secret trust {machine}")
+                if verdict == "new":
+                    new[machine] = public
+            recipients[machine] = public
+        plaintext = self.source.read(", ".join(names))
+        armor = self.age.lock(plaintext, sorted(set(recipients.values())))
+        text = (f"🔒 a secret for {', '.join(names)}, locked to the key of "
+                f"{', '.join(sorted(recipients))}. Open it there, straight "
+                f"into the Keychain:\n"
+                f"    llm_chat secret open {channel} <this message's seq> "
+                f"--keychain <item>\n{armor}")
+        return text, new
+
+    def record(self, new):
+        """After the send: pin each first-seen key, and say so."""
+        notes = []
+        for machine, public in sorted(new.items()):
+            self.pins.pin(machine, public)
+            notes.append(f"first secret to {machine}: pinned its key "
+                         f"{public}.\n  Check it matches what `llm_chat "
+                         f"secret key` prints on that machine.")
+        return notes
+
+
+class SecretOpener:
+    """`secret open`: one message's armored block, decrypted straight into a
+    Keychain item. Reports only the byte count."""
+
+    def __init__(self, keychain, age, machine_key):
+        self.keychain, self.age, self.machine_key = keychain, age, machine_key
+
+    def open(self, text, where, item, replace=False):
+        self.age.need()
+        keychain_name(item)
+        block = AGE_ARMOR.search(text or "")
+        if not block:
+            raise SystemExit(f"{where} holds no locked secret")
+        # BEFORE decrypting: a refusal after it would leave the plaintext with
+        # nowhere to go, and the only safe place for it is the Keychain.
+        if not replace and self.keychain.has(item):
+            raise SystemExit(f"Keychain item {item} already exists; pass "
+                             f"--replace to overwrite it")
+        identity = self.machine_key.identity()
+        if not identity:
+            raise SystemExit(f"this machine has no key (Keychain item "
+                             f"{self.machine_key.item()}): run "
+                             f"`llm_chat secret key`")
+        plaintext = self.age.unlock(block.group(0), identity)
+        if plaintext is None:
+            raise SystemExit(f"{where} is not locked to this machine's key; "
+                             f"nothing was stored")
+        self.keychain.put(item, plaintext, replace)
+        return len(plaintext)
+
+
+def secret_parts(keychain=None, age=None):
+    keychain = keychain or MacKeychain()
+    age = age or Age()
+    return keychain, age, MachineKey(keychain, age)
+
+
+def do_secret_key(item=None):
+    keychain, age, key = secret_parts()
+    age.need()
+    public, item, how = key.ensure(item)
+    told = {"made": "made", "adopted": "adopted from the Keychain",
+            "kept": "unchanged"}[how]
+    print(f"this machine's key ({told}): {public}\n"
+          f"  private half: Keychain item {item}, never written to disk\n"
+          f"  public half: {key.path}\n"
+          f"  a running bridge publishes it to the hub within "
+          f"{REMOTE_FRESH_SEC // 4}s; other machines can then send secrets "
+          f"here")
+    return 0
+
+
+def do_secret_trust(server, ns):
+    _, _, key = secret_parts()
+    public = KeyDirectory.load(server, key).remote_key(ns)
+    if not public:
+        raise SystemExit(f"this bridge has no key for machine {ns!r}")
+    was = Pins().trust(ns, public)
+    if was == public:
+        print(f"machine {ns}: already trusting {public}")
+    else:
+        print(f"machine {ns}: now trusting {public}"
+              + (f" (was {was})" if was else ""))
+    return 0
+
+
+def secret_say_text(server, args):
+    """`say --secret`'s message text and the sender that pins on success."""
+    if args.text is not None:
+        raise SystemExit("--secret takes no message text: the secret is read "
+                         "from a hidden prompt, or stdin, never the command "
+                         "line")
+    if args.file not in (None, "-"):
+        raise SystemExit("--secret reads the secret from a prompt or stdin "
+                         "(`--file -`), never from a file")
+    if args.to_all or args.to_none or not args.to:
+        raise SystemExit("--secret needs --to: a secret is locked to the "
+                         "machines of the names it is for, so --to-all and "
+                         "--to-none mean nothing here")
+    names = [n.strip() for n in args.to.split(",") if n.strip()]
+    keychain, age, key = secret_parts()
+    sender = SecretSender(KeyDirectory.load(server, key), Pins(), age,
+                          SecretInput())
+    text, new = sender.compose(args.channel, names)
+    return text, lambda: sender.record(new)
+
+
+def message_for_open(server, channel, seq, source):
+    """(text, where) for `secret open`."""
+    if source is not None:
+        if source == "-":
+            return sys.stdin.read(), "the input"
+        with open(source) as f:
+            return f.read(), source
+    if channel is None or seq is None:
+        raise SystemExit("give a channel and seq, or --file")
+    found = rows(server, "messages", and_(eq("channel", channel),
+                                          eq("seq", seq)))
+    if not found:
+        raise SystemExit(f"#{channel} has no message {seq}")
+    return found[0].get("text") or "", f"#{channel} seq {seq}"
+
+
+def do_secret_open(server, channel, seq, item, replace=False, source=None):
+    keychain, age, key = secret_parts()
+    text, where = message_for_open(server, channel, seq, source)
+    size = SecretOpener(keychain, age, key).open(text, where, item, replace)
+    print(f"stored {size} bytes in {item}; read it with: security "
+          f"find-generic-password -s {item} -w")
+    return 0
+
+
 def ide_window(project=None):
     """The VSCode window this project is open in, or None.
 
@@ -8137,7 +8685,34 @@ def build_parser():
                    help="send a message `say` held as loop-shaped (exit 6). "
                         "The code is printed with the refusal and is valid "
                         "for this exact text, once, for 15 minutes")
+    p.add_argument("--secret", action="store_true",
+                   help="send a SECRET, locked with age to the machine of each "
+                        "--to name, so only that machine can open it (`secret "
+                        "open`). It is read from a hidden prompt, or stdin; "
+                        "never from the command line. Needs --to")
     p.add_argument("--as", dest="identity")
+
+    p = sub.add_parser("secret", help="this machine's key, and locked secrets")
+    verbs = p.add_subparsers(dest="secret_cmd", required=True,
+                             parser_class=Parser)
+    q = verbs.add_parser("key", help="make or adopt this machine's age key; "
+                                     "the private half stays in the Keychain")
+    q.add_argument("--item", help="the Keychain item holding (or to hold) "
+                                  "the key; default %s" % SECRET_KEY_ITEM)
+    q = verbs.add_parser("open", help="decrypt a locked secret straight into "
+                                      "a Keychain item; it is never printed")
+    q.add_argument("channel", nargs="?")
+    q.add_argument("seq", nargs="?", type=int)
+    q.add_argument("--keychain", required=True, dest="item",
+                   help="the Keychain item to store it in")
+    q.add_argument("--replace", action="store_true",
+                   help="overwrite the item if it already exists")
+    q.add_argument("--file", dest="file",
+                   help="read the message from a file, or `-` for stdin, "
+                        "instead of the hub")
+    q = verbs.add_parser("trust", help="accept a machine's changed key, after "
+                                       "checking with its person")
+    q.add_argument("ns")
 
     p = sub.add_parser("sync", help="pick up broadcast rooms opened or "
                                     "converted since you identified")
@@ -8455,6 +9030,13 @@ def main() -> int:
                     closed_only=args.closed_only, counts=args.counts,
                     live=args.live)
         return 0
+    if args.cmd == "secret":
+        if args.secret_cmd == "key":
+            return do_secret_key(args.item)
+        if args.secret_cmd == "trust":
+            return do_secret_trust(server, args.ns)
+        return do_secret_open(server, args.channel, args.seq, args.item,
+                              args.replace, args.file)
     if args.cmd == "invite":
         chan = get_channel(server, args.channel)
         if chan is None:
@@ -8480,7 +9062,11 @@ def main() -> int:
     if args.cmd == "leave" and getattr(args, "identity", None) is None:
         refuse_inherited_if_held(args.channel, identity, "leave")
     if args.cmd == "say":
-        args.text = message_text(args)
+        sent = None
+        if args.secret:
+            args.text, sent = secret_say_text(server, args)
+        else:
+            args.text = message_text(args)
         rejoined = do_say(server, args.channel, identity, args.text,
                audience_for(args.to, args.to_all, args.to_none), args.thread,
                # NO `--as` MEANS NOBODY TYPED THIS NAME. It came from whichever
@@ -8502,6 +9088,9 @@ def main() -> int:
             chan = get_channel(server, args.channel) or {}
             remember(args.channel, identity, server,
                      broadcast=bool(chan.get("broadcast")))
+        # PINNED ONLY ONCE IT IS SENT: a refused send trusted nothing.
+        for note in (sent() if sent else ()):
+            print(note)
     elif args.cmd == "read":
         do_read(server, args.channel, identity, args.peek, args.all_messages,
                 args.as_json, args.since_seq)
