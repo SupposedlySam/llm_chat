@@ -47,3 +47,7 @@ waker-owner
 waker-decisions.jsonl
 crawler-waker-state.json
 crawler-waker-owner
+
+# body-files.json: showrunner runtime state (absolute paths to brief files) that its
+# install.sh does not yet ignore; reported to showrunner's owner 2026-12-08.
+body-files.json
