@@ -447,6 +447,14 @@ is `silent`: that is what an allow looks like and equally what a guard no longer
 like, so the run counts them and says so. And a decision that cannot be PARSED is `unreadable`,
 never silent — a hook whose verdict came back truncated has judged, and only the reading failed.
 
+## Exit codes
+
+`0` success · `1` a finding or a crash · `2` ONLY a hook blocking the harness (Claude Code reads a
+hook's exit 2 as BLOCK) · `3` a gate refused · `64` a usage error (an unknown verb or option,
+sysexits' EX_USAGE). Usage is never 2: a hook registered for a verb this copy does not have would
+otherwise block every prompt in the tree (#153). It exits 64 and does nothing, and `game_loop hooks`
+and `status` say so by name.
+
 ## Other verbs
 
 Forgot a verb's name or its flags? `game_loop guide` lists every verb with what it is for, when to
@@ -466,6 +474,10 @@ list anywhere else. Hook verbs are never in it.
 ./.game_loop/bin/game_loop mandate --park --reason ".." --next ".."                  # the human called a break;
 #   --next is the step to pick back up on resume. A park clears nothing — status keeps showing the
 #   mandate OPEN, and only `mandate --resume` ends it.
+./.game_loop/bin/game_loop hooks                                                      # can THIS copy run every game_loop
+#   hook in .claude/settings*.json? Names each registration whose verb this bin/ lacks (file, event,
+#   verb) and exits 1; a settings file that does not parse is NOT READ and also exits 1. `status` and
+#   install.sh print the same finding.
 ./.game_loop/bin/game_loop owned [--porcelain]                                       # the files this harness owns
 #   --porcelain emits the set as JSON, for tooling rather than for reading.
 ./.game_loop/bin/game_loop self [--pin <ref>]                                        # run the harness from a

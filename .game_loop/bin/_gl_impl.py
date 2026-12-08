@@ -640,7 +640,15 @@ def logline(rec):
         f.write(json.dumps({**stamp, **rec}) + "\n")
 
 
-REFUSED_EXIT = 3   # a GATE said no. 2 stays what argparse and unhandled errors produce (#91)
+REFUSED_EXIT = 3   # a GATE said no (#91)
+# A USAGE ERROR IS 64, sysexits' EX_USAGE, and never 2 (#153). It was argparse's default 2, and Claude
+# Code reads exit 2 from a hook as BLOCK. So a hook registered for a verb this copy does not have — a
+# registration from a newer game_loop than the bin/ beside it — blocked every prompt, every tool call
+# and every turn end, in every session in the tree, and the prompt that would have fixed it was one
+# of the ones dropped. A hook that cannot parse its own command line has decided nothing, and must not
+# be read as having refused. 64 is still distinct from a refusal (3), a crash (1) and success (0),
+# which is what #91 asked of it; `game_loop hooks` names the registration that caused it.
+USAGE_EXIT = 64
 REFUSED_TAIL = "GAMELOOP ✗ REFUSED — nothing was recorded."
 
 
@@ -650,14 +658,14 @@ class _Parser(argparse.ArgumentParser):
     Its own error() writes usage, then the message, to stderr only. The 400-char prose refusal is a
     parser error with a long explanation, so `2>&1 | tail -2` showed two lines of advice and a
     plain `| tail` showed nothing: flyby-owner's mandate and four checkpoints were all refused and
-    each read as recorded (2026-10-13). Same exit code as before, 2."""
+    each read as recorded (2026-10-13). Exits USAGE_EXIT, never 2: see there (#153)."""
 
     def error(self, message):
         body = "%s\n%s: error: %s\n%s\n" % (self.format_usage().rstrip(), self.prog, message,
                                             REFUSED_TAIL)
         sys.stdout.write(body)
         sys.stderr.write(body)
-        sys.exit(2)
+        sys.exit(USAGE_EXIT)
 
 
 def die(msg, code=REFUSED_EXIT):
@@ -14884,6 +14892,29 @@ def cmd_worktree(s, a):
     sys.exit(WORKTREE_EXIT.get(d["status"], 2))
 
 
+def cmd_hooks(s, a):
+    """Can this copy run every game_loop hook registered here? (#153). Exit 1 when it cannot.
+
+    1, not 2 and not 3: a finding, read by install.sh after it merges hooks and by anyone checking
+    by hand. It is not a gate refusing anything, and it must never be a hook's block.
+    """
+    read, unreadable, cmds = settings_hook_commands(REPO_ROOT)
+    gaps, _ = hook_verb_gaps(REPO_ROOT)
+    if not read and not unreadable:
+        out("hooks: no .claude/settings.json or settings.local.json here — nothing is registered.")
+        return
+    lines = hook_verb_lines(REPO_ROOT)
+    if lines:
+        out(*lines[1:])
+    else:
+        out(f"hooks: all {len(cmds)} game_loop hook registration(s) in "
+            f"{', '.join('.claude/' + n for n in read)} name a verb this copy runs.")
+    if unreadable:
+        out("  NOT READ: " + ", ".join(unreadable) + " — what it registers was not checked.")
+    if gaps or unreadable:
+        sys.exit(1)
+
+
 def cmd_owned(s, a):
     """Publish the owned-file set, so nothing outside game_loop has to hardcode it (#30)."""
     if a.porcelain:
@@ -15103,6 +15134,88 @@ def config_paths_report():
     return lines
 
 
+def settings_hook_commands(repo_root):
+    """Every game_loop hook command in .claude/settings*.json: (read, unreadable, [(file, event, cmd)]).
+
+    One walk of the two files, shared by `hook_wiring` (is it pinned?) and `hook_verb_gaps` (can
+    this copy run it?), so the two never disagree about which commands are registered. A file that
+    exists but does not parse is `unreadable`, never an empty list: nobody looked is not "no hooks".
+    """
+    read, unreadable, cmds = [], [], []
+    for name in ("settings.json", "settings.local.json"):
+        p = os.path.join(repo_root, ".claude", name)
+        if not os.path.exists(p):
+            continue
+        try:
+            with open(p, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as e:
+            unreadable.append(f"{name} ({e.__class__.__name__})")
+            continue
+        read.append(name)
+        hooks = data.get("hooks") if isinstance(data, dict) else None
+        if not isinstance(hooks, dict):
+            continue
+        for event, groups in hooks.items():
+            for g in groups if isinstance(groups, list) else []:
+                for hk in (g.get("hooks") or []) if isinstance(g, dict) else []:
+                    c = hk.get("command") if isinstance(hk, dict) else None
+                    if isinstance(c, str) and ".game_loop" in c:
+                        cmds.append((name, event, c))
+    return read, unreadable, cmds
+
+
+# `.../bin/game_loop <verb>`, in every shape a registration takes: the plain template
+# ("$CLAUDE_PROJECT_DIR"/.game_loop/bin/game_loop stopgate) and the pinned one
+# (exec "$d"/bin/game_loop stopgate). A quote may close the path before the verb.
+_HOOK_VERB_RE = re.compile(r"""bin/game_loop["']?\s+([A-Za-z][\w-]*)""")
+
+
+def game_loop_verbs():
+    """The verbs THIS copy's parser accepts — read from the parser that parses, never a list."""
+    sp = next(x for x in build_parser()._actions if isinstance(x, argparse._SubParsersAction))
+    return set(sp.choices)
+
+
+def hook_verb_gaps(repo_root, known=None):
+    """Hook registrations naming a game_loop verb this copy does not have (#153).
+
+    Returns (gaps, unreadable): gaps is [(file, event, verb)]. Such a registration comes from a newer
+    game_loop than the bin/ beside it (an installer's templates, a hand edit, a settings file shared
+    between trees). Before USAGE_EXIT it exited 2, which Claude Code reads as BLOCK, and every
+    prompt in the tree was dropped. It no longer blocks, and this is what still makes it LOUD,
+    because a hook that silently does nothing is the other half of the same defect.
+    """
+    known = game_loop_verbs() if known is None else known
+    _read, unreadable, cmds = settings_hook_commands(repo_root)
+    gaps = []
+    for name, event, c in cmds:
+        for verb in _HOOK_VERB_RE.findall(c):
+            if verb not in known and (name, event, verb) not in gaps:
+                gaps.append((name, event, verb))
+    return gaps, unreadable
+
+
+def hook_verb_lines(repo_root):
+    """`status`'s report of hook_verb_gaps: nothing when every registration runs, else loud."""
+    try:
+        gaps, unreadable = hook_verb_gaps(repo_root)
+    except Exception as e:  # noqa: BLE001 — a report must never cost the session its status
+        return ["", f"⚠ hook verbs: COULD NOT CHECK ({e.__class__.__name__}: {e})."]
+    lines = []
+    if gaps:
+        lines += ["", f"⚠ HOOKS THIS COPY CANNOT RUN — {len(gaps)} registration(s) name a verb "
+                  f"this game_loop ({(running_version() or 'version unknown')[:8]}) does not have. Each one does NOTHING on "
+                  "every call:"]
+        lines += [f"    .claude/{f}  {event}  → game_loop {verb}" for f, event, verb in gaps]
+        lines += ["  They were written for a different game_loop than .game_loop/bin/, usually a "
+                  "newer one. Install the version that wrote them, or remove those entries. "
+                  "`game_loop hooks` re-checks."]
+    if unreadable and gaps:
+        lines.append("  (not read: " + ", ".join(unreadable) + ")")
+    return lines
+
+
 def hook_wiring(repo_root):
     """Which hook commands in .claude/settings*.json actually prefer the pinned checkout.
 
@@ -15118,38 +15231,14 @@ def hook_wiring(repo_root):
     settings at all, and must not be reported as "unwired" — one means the guards are off, the
     other means nobody looked.
     """
-    out_ = {"state": "unknown", "read": [], "unreadable": [], "pinned": [], "plain": [],
+    read, unreadable, cmds = settings_hook_commands(repo_root)
+    out_ = {"state": "unknown", "read": read, "unreadable": unreadable, "pinned": [], "plain": [],
             "files_with_hooks": []}
-    for name in ("settings.json", "settings.local.json"):
-        p = os.path.join(repo_root, ".claude", name)
-        if not os.path.exists(p):
-            continue
-        try:
-            with open(p, encoding="utf-8") as fh:
-                data = json.load(fh)
-        except (OSError, ValueError) as e:
-            out_["unreadable"].append(f"{name} ({e.__class__.__name__})")
-            continue
-        out_["read"].append(name)
-        cmds = []
-        hooks = data.get("hooks") if isinstance(data, dict) else None
-        if isinstance(hooks, dict):
-            for event, groups in hooks.items():
-                if not isinstance(groups, list):
-                    continue
-                for g in groups:
-                    if not isinstance(g, dict):
-                        continue
-                    for hk in (g.get("hooks") or []):
-                        if not isinstance(hk, dict):
-                            continue
-                        c = hk.get("command")
-                        if isinstance(c, str) and ".game_loop" in c:
-                            cmds.append((event, c))
-        if cmds:
+    for name in read:
+        if any(f == name for f, _e, _c in cmds):
             out_["files_with_hooks"].append(name)
-        for event, c in cmds:
-            (out_["pinned"] if PINNED_DIRNAME in c else out_["plain"]).append((event, c))
+    for _f, event, c in cmds:
+        (out_["pinned"] if PINNED_DIRNAME in c else out_["plain"]).append((event, c))
     if not out_["read"]:
         return out_
     if out_["pinned"] and not out_["plain"]:
@@ -15639,6 +15728,10 @@ def cmd_status(s, a):
     if (_retired := retire_predecessor()):
         out(*_retired)
     out(render_banner(s))
+    # RIGHT UNDER THE BANNER, because it explains everything else going quiet (#153): a hook this
+    # copy cannot run does nothing, and silent on every call is how its absence would read.
+    if (_hv := hook_verb_lines(REPO_ROOT)):
+        out(*_hv)
     if (_m := model_report(s)):
         out(*_m)
     if (n := retro_nudge(s)):
@@ -16787,6 +16880,10 @@ VERB_GUIDE = {
                "When the human must see something now and is not watching the session. --test "
                "checks the channel.",
                "game_loop notify --test"),
+    "hooks": ("Check every game_loop hook registration names a verb this copy has.",
+              "After an install or upgrade, or when a session's prompts vanish: a registration "
+              "newer than .game_loop/bin/ does nothing on every call.",
+              "game_loop hooks"),
     "owned": ("Print the user-owned file set (the harness's own files), for tools.",
               "When a tool needs to know which files are game_loop's rather than the project's.",
               "game_loop owned --porcelain"),
@@ -16877,7 +16974,7 @@ VERB_AUDIENCE = {
     "mandate": "lead", "confidence": "lead", "successor": "lead", "threads": "lead",
     "attribute": "lead", "contribute": "lead", "doorbell": "lead", "notify": "lead",
     "watchdog": "lead", "model": "lead", "self": "lead", "guardtest": "lead", "kinds": "lead",
-    "owned": "lead", "limitprobe": "lead", "remind": "worker",
+    "owned": "lead", "hooks": "lead", "limitprobe": "lead", "remind": "worker",
     "stopgate": "hook", "limitgate": "hook", "crongate": "hook", "statusline": "hook",
     "sessionstart": "hook", "readcheck": "hook", "stopcheck": "hook", "remindhook": "hook",
 }
@@ -17204,6 +17301,8 @@ def build_parser():
     nf.add_argument("--test", action="store_true", help="send a test page to verify the channel")
     nf.add_argument("--thread", help="reply in the thread of this message ts, not at top level")
 
+    sub.add_parser("hooks")  # can this copy run every hook registered here? (#153)
+
     ow = sub.add_parser("owned")  # the user-owned file set, published so nobody re-lists it (#30)
     ow.add_argument("--porcelain", action="store_true", help="emit the set as JSON, for tools")
 
@@ -17352,7 +17451,7 @@ def main():
      "notify": cmd_notify,
      "pin": cmd_pin, "effector": cmd_effector, "fix": cmd_fix,
      "checkpoint": cmd_checkpoint, "authorize": cmd_authorize, "notify": cmd_notify,
-     "pin": cmd_pin, "effector": cmd_effector, "fix": cmd_fix, "owned": cmd_owned,
+     "pin": cmd_pin, "effector": cmd_effector, "fix": cmd_fix, "owned": cmd_owned, "hooks": cmd_hooks,
      "mutate": cmd_mutate, "worktree": cmd_worktree, "watchdog": cmd_watchdog, "self": cmd_self,
      "confidence": cmd_confidence,
      "instrument": cmd_instrument, "measure": cmd_measure,
