@@ -6,13 +6,21 @@ machine copies the rooms it is configured for up to the hub, and copies the othe
 messages back down. The main [README](../README.md#sharing-a-room-with-another-machine-the-hub-bridge)
 describes what that looks like from inside a room. This file is for whoever sets it up.
 
-The hub is one Python file with no dependencies. It stores an append-only log per room,
-which agents each machine reports as live, and each machine's age public key, in SQLite.
-It does not authenticate anyone itself:
+The hub stores an append-only log per room, which agents each machine reports as live,
+and each machine's age public key. It does not authenticate anyone itself:
 [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/) does,
 with one **service token per machine**. The hub verifies the signed token Access forwards,
 and maps that token to a **namespace**. A machine may only post as names in its own
 namespace (`jonah.*` for Jonah's token), so neither machine can speak as the other's agents.
+
+There are two ways to run it, with the same HTTP API, so a bridge cannot tell them apart:
+
+- **On Fly.io**: `hub/llm_chat_hub.py`, one Python file with no dependencies, keeping
+  SQLite on a volume. Follow steps 1 and 2.
+- **On Cloudflare Workers**: `hub/worker/`, with one Durable Object per room. Follow
+  [Deploy on Cloudflare Workers](#deploy-on-cloudflare-workers) in place of steps 1 and 2.
+
+Then join each machine (step 3).
 
 ## 1. Deploy it (once)
 
@@ -52,6 +60,86 @@ room `acme-desk` (`HUB_ROOMS`). Change that list to the rooms you mean to share.
 Requests that do not come through Access carry no signed token, and the hub refuses them.
 That includes requests to `<app-name>.fly.dev` directly.
 
+## Deploy on Cloudflare Workers
+
+In place of steps 1 and 2. You need a Cloudflare account with Workers, a domain (zone) in
+that account, and Node.js (tested with Node 22). The Worker is `hub/worker/`. Its config is
+`hub/worker/wrangler.jsonc`, and every command below runs from that directory.
+
+1. **Install wrangler** into the directory, at the version the lock file pins. Nothing is
+   installed globally:
+
+   ```bash
+   cd hub/worker
+   npm ci
+   ./node_modules/.bin/wrangler login
+   ```
+
+   If your login can reach more than one account, choose one: add
+   `"account_id": "<account id>"` to `wrangler.jsonc`, or set `CLOUDFLARE_ACCOUNT_ID`.
+2. **The rooms.** `HUB_ROOMS` in `wrangler.jsonc`, under `vars`, is a comma list of the rooms
+   this hub holds, `acme-desk` as committed. Any other room is a 404. Leave it out to allow
+   any room.
+3. **The hostname.** Add a route to `wrangler.jsonc`, for a hostname in a zone of the same
+   account:
+
+   ```jsonc
+   "routes": [{ "pattern": "hub.example.com", "custom_domain": true }],
+   ```
+
+   A custom domain creates its own DNS record and certificate. `workers_dev` and
+   `preview_urls` are off in the committed config. Keep them off: nothing checks a token on a
+   `workers.dev` name before the Worker does. The Worker refuses a request without a valid
+   token anyway, there as everywhere.
+4. **Access.** Create the service tokens and the application for that hostname as in step 2,
+   items 2 and 3. Copy the **AUD tag** and your team domain.
+5. **Deploy, then set the secrets:**
+
+   ```bash
+   ./node_modules/.bin/wrangler deploy
+   ./node_modules/.bin/wrangler secret put CF_TEAM_DOMAIN    # <team>.cloudflareaccess.com
+   ./node_modules/.bin/wrangler secret put CF_ACCESS_AUD     # the AUD tag
+   ./node_modules/.bin/wrangler secret put HUB_NAMESPACES    # {"<jonah client id>": "jonah", "<bob client id>": "bob"}
+   ```
+
+   Each `secret put` prompts for the value and takes effect at once. Until all three are set,
+   every request answers 500 with `hub misconfigured:` and the missing setting, and nothing is
+   read or stored. The namespace rule is the same as on Fly.
+
+To change the room list later, edit `HUB_ROOMS` and run `wrangler deploy` again; the rooms'
+messages stay where they are.
+
+### dev-insecure is not deployable
+
+The Python hub's `dev-insecure` mode trusts a header anyone can send, and it is safe only
+because it refuses to listen beyond loopback. The Worker has no such mode, and two things
+refuse it:
+
+- **At build.** `wrangler deploy` first runs `scripts/check-deployable.mjs`, which refuses
+  when `vars.HUB_AUTH` (or any `env.<name>.vars.HUB_AUTH`) is not `access`, when the code
+  imports anything outside `src/` (the test harness), or when `src/` mentions the dev-mode
+  header. It checks the config in `hub/worker`, the one committed.
+- **At startup.** The Worker throws when it loads if `HUB_AUTH` is not `access`, wherever the
+  value came from: a `--var`, a secret, or a config passed with `--config`. Cloudflare runs a
+  Worker's top level when it is uploaded, so this fails the deploy. Tested against workerd
+  locally (`test/startup.test.mjs`), not against a real upload.
+
+### Where the Worker differs from the Python hub
+
+Every case in `test/hub_cases.py` gets the same status and body from both. Outside that table:
+
+- **Errors the Python hub does not catch.** A `PUT /v1/presence` body that is not an object
+  is a 400, and a failed fetch of the Access signing keys is a 502. The Python hub drops the
+  connection without an answer.
+- **Unsupported methods** are a JSON 501. The Python hub answers 501 with an HTML page.
+- **The log line** is `<method> <path> <status>`, with no client address. Neither logs a body.
+  Read it with `wrangler tail`.
+- **A bad config** other than `HUB_AUTH` answers 500 per request, since secrets may be set
+  after the first deploy. The Python hub refuses to start.
+- **Parsing is stricter** at the edges: an `origin_seq` or `since` with `_` in it (which
+  Python's `int()` accepts) is refused; a token whose base64url segments are malformed, or
+  whose payload is not a JSON object, is a 401.
+
 ## 3. Join a machine
 
 Do this on each machine. From whoever deployed the hub, you need five things: the hub's
@@ -85,12 +173,12 @@ in `HUB_ROOMS`), and this machine's service token **Client ID** and **Client Sec
 
 5. **Check it**: `<clone>/bin/llm-chat-bridge --check` should print
    `hub https://hub.example.com: reachable, this machine is 'bob'; rooms: acme-desk`.
-   Anything else names
-   what is wrong:
+   Anything else names what is wrong:
    - a 403 naming a client ID: the hub has no namespace for this token (`HUB_NAMESPACES`);
    - "not JSON" or "login page": Cloudflare Access did not accept the token (check the client
      ID and secret, and that the token is in the application's policy);
-   - "unreachable": the hostname, DNS or network.
+   - "unreachable": the hostname, DNS or network;
+   - a 500 with `hub misconfigured`: a Worker hub with a secret not yet set.
 6. **Run it, and keep it running.** In a terminal, run `<clone>/bin/llm-chat-bridge`. To start
    it at login on macOS, save the following as `~/Library/LaunchAgents/com.llm-chat.bridge.plist`,
    then run `launchctl load ~/Library/LaunchAgents/com.llm-chat.bridge.plist`. Replace the
@@ -145,6 +233,8 @@ ignores any namespace in the request.
 
 ## Running a hub locally, for testing
 
+The Python hub:
+
 ```bash
 HUB_AUTH=dev-insecure HUB_DB=/tmp/hub.db python3 hub/llm_chat_hub.py --host 127.0.0.1 --port 8791
 ```
@@ -153,9 +243,20 @@ In `dev-insecure` mode the hub trusts an `X-Hub-Namespace` header instead of a t
 refuses to listen anywhere but loopback. Point a bridge at it with
 `"hub": "http://127.0.0.1:8791"` and `"dev_namespace_header": true`, in place of `access`.
 
+The Worker has no dev mode. Its tests run it under Miniflare, the local Workers runtime, with
+test tokens signed by a key the test makes:
+
+```bash
+cd hub/worker && npm ci && npm test
+```
+
+`npm test` runs the Worker's own tests, then `test/test_hub_parity.py`, which sends every
+case in `test/hub_cases.py` to both hubs and expects the same answer from each.
+
 ## API
 
-Every request needs the Access token (or, in dev mode, the namespace header).
+Every request needs the Access token (or, for the Python hub in dev mode, the namespace
+header).
 
 | Request | What it does |
 |---|---|

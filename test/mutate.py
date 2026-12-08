@@ -632,6 +632,10 @@ MUTATIONS = [
      '                self.check_names(ns, names)',
      '                pass',
      "a machine can mark the other's agents live or dead"),
+    ("presence REPLACES a machine's live names", "hub/llm_chat_hub.py",
+     '            self.db.execute("DELETE FROM presence WHERE origin=?", (origin,))',
+     '            pass',
+     "an agent that stopped reads as live on the other machine for ever"),
     ("the room list limits the hub", "hub/llm_chat_hub.py",
      '        if self.rooms is not None and name not in self.rooms:',
      '        if False:',
@@ -2974,8 +2978,6 @@ NOT_SWEPT = {
     "hub/llm_chat_hub.py:append": "idempotency is defended twice — the "
         "lookup and a UNIQUE constraint — so a mutation can only crash, which "
         "is not a measurement; asserted directly",
-    "hub/llm_chat_hub.py:set_presence": "SHOULD BE SWEPT — replace-not-merge "
-        "has no test yet",
     "hub/llm_chat_hub.py:presence": "a SELECT",
     "hub/llm_chat_hub.py:b64url": "padding arithmetic; every token test "
         "fails without it",
