@@ -1632,19 +1632,85 @@ class EveryTriggerIsCLASSIFIEDTest(unittest.TestCase):
         gone = [name for name in EXPECTED if name not in self.shipped()]
         self.assertEqual(gone, [], "classified triggers that no longer exist")
 
+    SHOWRUNNER_GATE = "showrunner-stop-gate"
+
+    @classmethod
+    def written_by_showrunner(cls, text):
+        """True when a game_loop registry holds ONLY showrunner's stop gate.
+
+        In a Crawler worktree showrunner writes `.game_loop/triggers.json`
+        itself, with one entry: its stop gate for the leaf. That file is not
+        this repo's registry, and reading it as one reported every game-loop
+        trigger as unwired in every Crawler worktree, every time.
+
+        NARROW ON PURPOSE. Every entry, under every event, must be the
+        showrunner gate. A registry holding this repo's triggers plus a
+        showrunner entry is this repo's registry and is still checked. Strings
+        in an event's list are comments (the `//` key), not entries. A file
+        that does not parse is not recognized, so it is still checked and
+        fails where it can be seen.
+        """
+        try:
+            events = json.loads(text)
+        except ValueError:
+            return False
+        if not isinstance(events, dict):
+            return False
+        entries = [entry for listed in events.values()
+                   if isinstance(listed, list)
+                   for entry in listed if not isinstance(entry, str)]
+        return bool(entries) and all(
+            isinstance(entry, dict) and entry.get("name") == cls.SHOWRUNNER_GATE
+            for entry in entries)
+
+    def test_a_SHOWRUNNER_ONLY_registry_is_recognized(self):
+        """The file showrunner writes into a Crawler worktree, as it writes
+        it: one stop event, one entry, its gate."""
+        written = json.dumps({"stop": [{
+            "command": "/x/showrunner stop-gate --leaf some-leaf",
+            "name": "showrunner-stop-gate"}]})
+        self.assertTrue(self.written_by_showrunner(written))
+
+    def test_THIS_REPOS_registry_with_a_showrunner_entry_is_still_checked(self):
+        """The rule must not widen into "any registry that mentions
+        showrunner": this repo's own registry, with the gate added beside its
+        triggers, is the one whose wiring the check exists for."""
+        mixed = json.dumps({
+            "//": ["a comment, not an entry"],
+            "harden": [{"name": "learnings-digest", "command": "x"}],
+            "stop": [{"name": "showrunner-stop-gate", "command": "y"}]})
+        self.assertFalse(self.written_by_showrunner(mixed))
+
+    def test_an_EMPTY_or_UNREADABLE_registry_is_not_showrunners(self):
+        """Nothing to recognize means nothing is excused: these stay checked,
+        and fail where someone can see them."""
+        for text in ("{}", '{"//": ["only a comment"]}', "not json", "[]",
+                     '{"stop": ["showrunner-stop-gate"]}'):
+            with self.subTest(text=text):
+                self.assertFalse(self.written_by_showrunner(text))
+
     def test_where_a_REGISTRY_IS_VISIBLE_the_wiring_is_checked(self):
         """The other half, and it SKIPS OUT LOUD rather than passing quietly.
 
         On this machine both registries exist and every hook is verified
         present. On a cold clone neither does, and the honest report is that
         registration went unchecked — not a green tick over a question nobody
-        asked.
+        asked. In a Crawler worktree the game_loop file is showrunner's, not
+        this repo's, so that half is unchecked too, and is said to be.
         """
         registries = {name: text for name, text in self.registries()}
         local = registries.get(".claude/settings.local.json")
         loop = registries.get(".game_loop/triggers.json")
+        showrunners = loop is not None and self.written_by_showrunner(loop)
+        if showrunners:
+            loop = None
+        unchecked = ("the game-loop half is unchecked: .game_loop/triggers.json "
+                     "holds only showrunner's stop gate, so it is a Crawler "
+                     "worktree's file, not this repo's registry. WHERE each "
+                     "trigger belongs is still enforced above.")
         if local is None and loop is None:
-            self.skipTest("neither registry is visible — both are gitignored, "
+            self.skipTest(unchecked if showrunners else
+                          "neither registry is visible — both are gitignored, "
                           "so registration cannot be checked from this "
                           "checkout. WHERE each trigger belongs is still "
                           "enforced above.")
@@ -1656,6 +1722,8 @@ class EveryTriggerIsCLASSIFIEDTest(unittest.TestCase):
                 self.assertIn(name, text,
                               "%s is classified %s and is not in that "
                               "registry" % (name, where))
+        if showrunners:
+            self.skipTest("the claude-hook half was checked; " + unchecked)
 
 
 if __name__ == "__main__":
