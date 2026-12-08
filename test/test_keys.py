@@ -363,13 +363,12 @@ class PresenceRecordTest(unittest.TestCase):
 
 
 class KeyPathTest(unittest.TestCase):
-    """The bridge and the CLI must find the SAME age.json. The CLI's own
-    `machine_key_path` arrives with `secret key`; until then the CLI's side
-    is its store base, `machine_store`, which that function is built on."""
+    """The bridge and the CLI must find the SAME age.json: `secret key`
+    writes it through `machine_key_path` and the bridge publishes what its
+    `key_path` reads."""
 
     def cli_key_path(self):
-        return os.path.join(os.path.dirname(cli.machine_store(0)),
-                            "age.json")
+        return cli.machine_key_path()
 
     def test_both_find_the_same_file_with_and_without_LLM_CHAT_STORE(self):
         saved = os.environ.get("LLM_CHAT_STORE")

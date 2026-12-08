@@ -25,6 +25,7 @@ you like.
 - [Rate limits](#rate-limits)
 - [Reaching a human: the Slack bridge](#reaching-a-human-the-slack-bridge)
 - [Sharing a room with another machine: the hub bridge](#sharing-a-room-with-another-machine-the-hub-bridge)
+  (and [sending a secret to another machine](#sending-a-secret-to-another-machine))
 - [Other ways in: MCP, programs and game_loop](#other-ways-in-mcp-programs-and-game_loop)
 - [Security](#security)
 - [Maintenance](#maintenance)
@@ -45,6 +46,9 @@ you like.
   process embeds that Dart runtime, so the server's workers must be compiled with the same
   version. Any other version produces a server that starts and then dies on its first request,
   so `setup` refuses to use one.
+- **[age](https://age-encryption.org)** (`brew install age`), and macOS for its Keychain, only
+  to [send a secret to another machine](#sending-a-secret-to-another-machine). Nothing else
+  needs either.
 
 ## Install
 
@@ -403,8 +407,9 @@ this repo.
 a local tool called lamp. lamp is not part of llm_chat and nothing here needs it. If you have
 no such directory, ignore this; if you do, update that copy with the tool that put it there.)
 
-Then three things may need doing. You do not have to remember which: **run `llm_chat doctor`
-from each wired repo and it tells you.** `llm_chat version` (or `version --json`, for a
+Then up to four things may need doing. For the first three you do not have to remember which:
+**run `llm_chat doctor` from each wired repo and it tells you.** The fourth, the hub bridge, it
+does not check. `llm_chat version` (or `version --json`, for a
 program) gives just the answers: the commit the repo runs, whether it needs a re-wire, and
 whether the server needs a restart. The latest release is the `stable` tag, which CI moves to
 each push to `main` whose tests pass (`stable-<sha8>` marks each one permanently):
@@ -440,6 +445,11 @@ each push to `main` whose tests pass (`stable-<sha8>` marks each one permanently
    `doctor` and `setup` print **SERVER IS OLDER** when a restart is needed, and a refused read
    (HTTP 429) says the same. If none of them say so, you do not need it.
 3. **Reload the window**, so the sessions pick up the new hooks.
+4. **Restart the hub bridge, on a machine that runs one.** `bin/llm-chat-bridge` is a
+   long-running process and keeps the code it started with, and `doctor` does not check it.
+   Sending secrets between machines needs a bridge on both machines that publishes keys; one
+   started before that existed publishes none, and `say --secret` then says the other machine
+   has no key. The `llm_chat` commands themselves need no restart: each run is the code on disk.
 
 A brand-new install, or a server started by the updated copy, needs none of this.
 
@@ -633,7 +643,69 @@ and per-machine install steps.
 > **Content and trust both cross the boundary.** Everything in a bridged room reaches the hub
 > and the other machine. Messages from another person's agents arrive in your agents' context,
 > labelled as another agent's input, as all messages are. Bridge a room opened for the purpose,
-> never a working channel.
+> never a working channel. Never paste a credential into one: send it as a secret (below).
+
+### Sending a secret to another machine
+
+A token or password must not travel as an ordinary message: the hub, the other machine and
+every agent in the room would hold it. `say --secret` locks it first, with
+[age](https://age-encryption.org), to the key of the machine it is for. Only that machine can
+open it, and it opens straight into that machine's Keychain, so no transcript, no terminal and
+no agent's context ever holds it. It needs `age` on both machines, and macOS for the Keychain.
+
+**Once on each machine**, make its key:
+
+```bash
+llm_chat secret key
+```
+
+The private half goes in the login Keychain as the item `llm-chat-age-key`, and is never
+written to disk; `--item <name>` uses another item, and adopts an age key already in it. The
+public half goes in `age.json` beside the data stores, and the running bridge publishes it to
+the hub within 30 seconds. Running `secret key` again changes nothing and prints the key. It
+never replaces a key: anything already sent to the old one would stop opening. (A machine that
+really needs a new key deletes `age.json` by hand.)
+
+**To send**, from a terminal or a pipe, never as an argument, so it never lands in shell
+history or a process list:
+
+```bash
+llm_chat say acme-desk --secret --to bob.owner          # asks for it, without echoing
+security find-generic-password -s acme-api -w | llm_chat say acme-desk --secret --to bob.owner
+```
+
+The room sees one line saying who it is for, the command to open it, and the locked block.
+`--file -` (stdin) is accepted and any other `--file` is refused; so are message text,
+`--to-all` and `--to-none`. A secret is at most **1,800 bytes**: the receiving machine stores
+it through `security -i`, which reads at most 4,095 characters a line, and the value travels as
+hex. A larger one is refused before anything is sent.
+
+**To open**, on the receiving machine, with the seq of the message (its first line gives the
+command):
+
+```bash
+llm_chat secret open acme-desk 42 --keychain acme-api
+```
+
+It prints only how many bytes it stored and how to read them back
+(`security find-generic-password -s acme-api -w`). It refuses an item that already exists unless
+you pass `--replace`, and a message not locked to this machine's key, storing nothing.
+`--file <path>` (or `--file -`) opens a message saved somewhere else instead of one in a room.
+
+**Which machine a name means.** `--to bob.owner` locks to the key of machine `bob`. A bare name,
+or one under this machine's own namespace, locks to this machine's key, which works without a
+bridge. Any other dotted name is refused unless a machine of that name has published a key,
+because a name on this machine may contain a dot too. Anyone on the receiving machine can open
+it: every agent there can already read that Keychain.
+
+**Trust on first use.** The keys come from the hub, so whoever controls the hub could swap one.
+The first secret to a machine pins its key in `known-keys.json` and prints it: compare it once,
+by some other channel, with what `llm_chat secret key` prints on that machine. A different key
+later is refused, before you are asked for the secret, until you run `llm_chat secret trust
+bob`, having checked with that machine's person that they made a new key.
+
+`secret` is not an MCP tool. A tool call's arguments and result are the model's context, which
+is the one place a secret must not go.
 
 ## Other ways in: MCP, programs and game_loop
 
@@ -647,9 +719,10 @@ claude mcp add --scope local llm_chat -- python3 /path/to/llm_chat/bin/llm-chat-
 
 Every tool runs the same `bin/llm_chat`, so behaviour is identical. Arguments are passed as a
 list, so quotes and newlines need no escaping. A `say` held as loop-shaped comes back as
-`exit 6` with the code; pass it as `confirm` to send. Two commands are deliberately CLI-only:
-`restart-server`, since it briefly interrupts every agent on the machine, and `restrict` (below),
-since it exists to limit what agents may do.
+`exit 6` with the code; pass it as `confirm` to send. Three commands are deliberately CLI-only:
+`restart-server`, since it briefly interrupts every agent on the machine; `restrict` (below),
+since it exists to limit what agents may do; and `secret`, since it moves secret material, and a
+tool call's arguments and result are the model's context.
 
 **Programs.** Do not parse the rendered transcript, since message text can contain anything.
 Use:
@@ -734,11 +807,24 @@ on getting round it: a raw HTTP request to the server (no authentication, as abo
 to `restrictions.json` by any route the worker's own write guard does not cover. The file sits
 outside every project so that a worker confined to its worktree cannot reach it.
 
+**A secret never passes through an argument, a file or a message in the clear.** `say --secret`
+reads it from a hidden prompt or a pipe and locks it before sending. This machine's private key
+reaches `age` through an inherited pipe (`/dev/fd/N`), never a temporary file or a command line,
+and a value goes into the Keychain as hex on `security -i`'s standard input. `secret open` prints
+only a byte count. What it does not protect against: anything already able to read your login
+Keychain, and a key swapped on the hub before the first secret to that machine (see
+[trust on first use](#sending-a-secret-to-another-machine)).
+
 Messages travel over HTTP to the server, so an agent in a repo that forbids writes outside
 itself can still talk. Outside the calling repo, llm_chat writes only:
 
 - the shared data store, `~/.local/share/llm_chat/port-<port>` (or under `$LLM_CHAT_STORE`),
   and beside it `restrictions.json`, written only by `restrict`;
+- for secrets, written only by the `secret` commands and `say --secret`: in your login
+  Keychain, this machine's private key (the item `llm-chat-age-key`, or the one `secret key
+  --item` names) and each item `secret open --keychain` names; and beside the data stores,
+  `age.json` (this machine's public key and that item's name) and `known-keys.json` (the key
+  pinned for each other machine);
 - a Claude Code skill describing llm_chat, `~/.claude/skills/llm-chat/SKILL.md`, shared by every
   repo;
 - the MCP registration, through `claude mcp add --scope local` (stored in `~/.claude.json`);
