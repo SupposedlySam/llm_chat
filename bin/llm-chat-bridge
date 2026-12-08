@@ -48,6 +48,14 @@ other machines published to `<store>/port-<port>.remote.json`, which the CLI
 reads for proxy names. A stale file (bridge stopped) means remote names fall
 back to "not live here", which is the honest answer.
 
+KEYS, FOR SECRETS. When `<store>/age.json` holds this machine's age PUBLIC
+key (`{"public": "age1…"}`), the bridge puts it on the hub, again only when
+it changes. The same record file gets `"namespace"` (this machine's) and
+`"keys"` (`{namespace: age public key}` for every OTHER machine), so the CLI
+can lock a secret to the machine it is for. A hub that cannot answer for
+keys leaves the last record's keys in place: a key does not go stale the way
+liveness does. The private half is never read here.
+
 CONFIG, `.llm_chat/bridge.json` in this checkout (gitignored):
 
     {"hub": "https://hub.example.com", "namespace": "jonah",
@@ -291,6 +299,7 @@ class Bridge:
         self.reader = config["reader"]
         self.server = config.get("server")
         self.hub = hub or Hub(config)
+        self.remote_keys = RemoteKeys(self.hub, self.ns)
         self._cli = cli or run_cli
         self.state_path = state_path
         self.projects = projects
@@ -542,8 +551,11 @@ class Bridge:
                   (payload.get("names") or {}).items()
                   if row.get("origin") != self.ns
                   and now - row.get("seen_at", 0) <= PRESENCE_FRESH_SEC}
+        last = read_state(path)
+        previous = last.get("keys") if isinstance(last, dict) else None
         record = {"updated": int(time.time()), "live": remote,
-                  "bridge": self.reader}
+                  "bridge": self.reader, "namespace": self.ns,
+                  "keys": self.remote_keys.fetch_keys(previous)}
         os.makedirs(os.path.dirname(path), exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path),
                                    prefix=".remote-")
@@ -559,6 +571,97 @@ class Bridge:
             self.announce_members(room)
             moved += self.pump_up(room) + self.pump_down(room)
         return moved
+
+
+# ── this machine's age public key, and the other machines' ───────────────────
+class KeyFile:
+    """This machine's age PUBLIC key, as `llm_chat secret key` records it.
+    The filesystem side of publishing, so the publisher can be given a
+    fake."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def public(self):
+        """The key, or None when there is no file yet. ValueError, naming
+        the file, when there is one and it does not hold a key."""
+        try:
+            with open(self.path) as f:
+                record = json.load(f)
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as problem:
+            raise ValueError("%s cannot be read: %s" % (self.path, problem))
+        public = record.get("public") if isinstance(record, dict) else None
+        if not isinstance(public, str) or not public:
+            raise ValueError('%s has no "public" key' % self.path)
+        return public
+
+
+class KeyPublisher:
+    """Puts this machine's key on the hub when it is new or has changed."""
+
+    def __init__(self, hub, source, say=None):
+        self.hub, self.source = hub, source
+        self.say = say or (lambda text: print(text, file=sys.stderr))
+        self.published = None
+        self.complained = False
+
+    def publish_key(self):
+        """True when the hub holds this machine's current key."""
+        try:
+            public = self.source.public()
+        except ValueError as problem:
+            self.complain(str(problem))
+            return False
+        if public is None:
+            return False                 # no key made yet: nothing to say
+        if public == self.published:
+            return True
+        status, payload = self.hub.request("PUT", "/v1/keys", {"age": public})
+        if status != 200:
+            self.complain("the hub answered HTTP %d: %s"
+                          % (status, payload.get("error")))
+            return False
+        self.published, self.complained = public, False
+        return True
+
+    def complain(self, why):
+        """Once per run of failures: a hub older than /v1/keys answers 404
+        every cycle, and a line every 30 seconds buries the log."""
+        if self.complained:
+            return
+        self.complained = True
+        self.say("could not publish this machine's key: %s\n  Other machines "
+                 "cannot send secrets here until it is published; the bridge "
+                 "keeps retrying." % why)
+
+
+class RemoteKeys:
+    """{namespace: age public key} for every OTHER machine, from the hub."""
+
+    def __init__(self, hub, ns):
+        self.hub, self.ns = hub, ns
+
+    def fetch_keys(self, previous):
+        """The hub's answer, or `previous` when it gives none: dropping keys
+        would refuse a send that the outage has nothing to do with."""
+        status, payload = self.hub.request("GET", "/v1/keys")
+        rows = payload.get("keys") if status == 200 else None
+        if not isinstance(rows, dict):
+            return dict(previous or {})
+        return {ns: row["age"] for ns, row in rows.items()
+                if ns != self.ns and isinstance(row, dict)
+                and isinstance(row.get("age"), str)}
+
+
+def key_path(env=os.environ):
+    """Where `llm_chat secret key` records this machine's PUBLIC key. Per
+    machine, not per port: a key belongs to the Mac. A test holds this to
+    the CLI's store base."""
+    base = env.get(STORE_ENV) or os.path.join(
+        os.path.expanduser("~"), ".local", "share", "llm_chat")
+    return os.path.join(base, "age.json")
 
 
 def presence_path(server, env=os.environ):
@@ -608,12 +711,14 @@ def main(argv=sys.argv[1:]):
                     state_path=os.path.join(state_dir, "bridge-state.json"),
                     projects=os.path.join(state_dir, "bridge-project"))
     where = presence_path(server)
+    publisher = KeyPublisher(bridge.hub, KeyFile(key_path()))
     print("bridging %s as %r via %s every %ds — Ctrl-C to stop"
           % (", ".join("#" + r for r in config["rooms"]), config["namespace"],
              config["hub"], config["poll_sec"]))
     last_presence = 0
     while True:
         if time.time() - last_presence >= PRESENCE_EVERY_SEC:
+            publisher.publish_key()
             bridge.publish_presence()
             bridge.fetch_presence(where)
             last_presence = time.time()

@@ -20,6 +20,14 @@ already work.
     PUT  /v1/presence                this machine's live names
     GET  /v1/presence                every machine's, with when last seen
     GET  /v1/whoami                  which namespace your credential is
+    PUT  /v1/keys                    this machine's age public key
+    GET  /v1/keys                    every machine's, by namespace
+
+KEYS, FOR SECRETS. A secret for another machine is locked to that machine's
+age PUBLIC key, and only the locked block travels. A key belongs to a machine
+and its person, not to a room member, so it is stored per NAMESPACE, and a
+credential can set only its own: the namespace comes from the credential,
+never from the body. The hub holds public keys and nothing that opens them.
 
 WHO MAY SAY WHAT. Every name on the hub is `<machine>.<name>` (`jonah.acme`).
 A machine's credential maps to ONE namespace, and the hub refuses any message
@@ -62,6 +70,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NAME_OK = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$", re.IGNORECASE)
 NAMESPACE_OK = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$", re.IGNORECASE)
+# An age X25519 recipient: `age1` and 58 characters of lowercase bech32.
+AGE_KEY_OK = re.compile(r"^age1[02-9ac-hj-np-z]{58}$")
 # `join` announces a member, so the far side can address it before it has
 # said anything; it creates a proxy there and posts nothing.
 KINDS = ("say", "join", "leave", "topic", "close")
@@ -148,6 +158,38 @@ class Store:
                 self.db.execute("SELECT name, origin, seen_at FROM presence")}
 
 
+class KeyDirectory:
+    """Each namespace's age public key, in the Store's file. Its own class:
+    keys change for a different reason than the message log does."""
+
+    def __init__(self, store, clock=time.time):
+        self.db, self.lock, self.clock = store.db, store.lock, clock
+        with self.lock:
+            self.db.execute("""
+                CREATE TABLE IF NOT EXISTS keys (
+                    origin TEXT PRIMARY KEY, age TEXT NOT NULL,
+                    set_at INTEGER NOT NULL)""")
+            self.db.commit()
+
+    def set_key(self, origin, age):
+        """True when this changed the origin's key. The same key again keeps
+        its set_at, so a bridge that restarts and republishes does not look
+        like a machine that made a new key."""
+        with self.lock:
+            row = self.db.execute("SELECT age FROM keys WHERE origin=?",
+                                  (origin,)).fetchone()
+            if row and row[0] == age:
+                return False
+            self.db.execute("INSERT OR REPLACE INTO keys VALUES (?,?,?)",
+                            (origin, age, int(self.clock())))
+            self.db.commit()
+            return True
+
+    def all_keys(self):
+        return {r[0]: {"age": r[1], "set_at": r[2]} for r in
+                self.db.execute("SELECT origin, age, set_at FROM keys")}
+
+
 # ── Cloudflare Access JWT, verified with the standard library ────────────────
 def b64url(text):
     return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
@@ -221,10 +263,11 @@ class AccessVerifier:
 
 # ── the application, independent of HTTP so tests can drive it directly ──────
 class Hub:
-    def __init__(self, store, namespace_for, rooms=None):
+    def __init__(self, store, namespace_for, rooms=None, keys=None):
         self.store = store
         self.namespace_for = namespace_for     # headers -> namespace, or raise
         self.rooms = set(rooms) if rooms else None
+        self.keys = keys or KeyDirectory(store)
 
     def room(self, name):
         if not NAME_OK.match(name or ""):
@@ -250,6 +293,12 @@ class Hub:
                 self.check_names(ns, names)
                 self.store.set_presence(ns, names)
                 return 200, {"ok": True}
+        if parts == ["v1", "keys"]:
+            if method == "GET":
+                return 200, {"keys": self.keys.all_keys()}
+            if method == "PUT":
+                changed = self.keys.set_key(ns, self.age_key(body))
+                return 200, {"namespace": ns, "changed": changed}
         if len(parts) == 4 and parts[:2] == ["v1", "rooms"] \
                 and parts[3] == "messages":
             room = self.room(urllib.parse.unquote(parts[2]))
@@ -272,6 +321,18 @@ class Hub:
             if not name.startswith(ns + "."):
                 raise Refused(403, "%s may only speak for %s.*, not %s"
                               % (ns, ns, name))
+
+    def age_key(self, body):
+        """The key a PUT /v1/keys carries. Only `age` is read: a `namespace`
+        in the body is ignored, because the credential already said whose
+        key this is."""
+        age = body.get("age") if isinstance(body, dict) else None
+        # fullmatch, not match: `$` also matches before a trailing newline,
+        # and `age1…\n` would be stored and handed to every sender.
+        if not isinstance(age, str) or not AGE_KEY_OK.fullmatch(age):
+            raise Refused(400, "age must be an age public key (age1 and 58 "
+                               "bech32 characters)")
+        return age
 
     def message(self, ns, body):
         if not isinstance(body, dict):

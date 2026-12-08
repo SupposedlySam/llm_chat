@@ -6,8 +6,9 @@ machine copies the rooms it is configured for up to the hub, and copies the othe
 messages back down. The main [README](../README.md#sharing-a-room-with-another-machine-the-hub-bridge)
 describes what that looks like from inside a room. This file is for whoever sets it up.
 
-The hub is one Python file with no dependencies. It stores an append-only log per room, plus
-which agents each machine reports as live, in SQLite. It does not authenticate anyone itself:
+The hub is one Python file with no dependencies. It stores an append-only log per room,
+which agents each machine reports as live, and each machine's age public key, in SQLite.
+It does not authenticate anyone itself:
 [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/) does,
 with one **service token per machine**. The hub verifies the signed token Access forwards,
 and maps that token to a **namespace**. A machine may only post as names in its own
@@ -121,6 +122,27 @@ with `--to <namespace>.<name>` before it has said anything. A bridge does not se
 earlier messages, only those from when it started. If the room does not exist yet on this
 machine, the bridge creates it, but only once this machine's chat server is running (step 2).
 
+## Keys, for sending secrets
+
+A secret meant for another machine should travel locked to that machine's
+[age](https://age-encryption.org) **public** key, so that neither the hub nor the room
+can read it. The hub keeps one public key per machine, under that machine's namespace.
+A key belongs to the machine and its person, not to any one agent.
+
+The bridge publishes this machine's key from `age.json` in the llm_chat store
+(`$LLM_CHAT_STORE`, or `~/.local/share/llm_chat`). The file holds only the public half,
+as `{"public": "age1…"}`. Without the file the bridge says nothing and publishes nothing.
+It publishes the key when it starts, and again within 30 seconds of the key changing. If
+the hub refuses the key, the bridge says so once in its log and keeps retrying.
+
+The bridge also writes the other machines' keys into the record the CLI reads for
+liveness, `port-<port>.remote.json` in the same store, as `"keys": {namespace: key}`,
+along with this machine's own `"namespace"`. If the hub cannot answer for keys, the record
+keeps the keys it already had.
+
+A machine can set only its own key: the hub takes the namespace from the credential and
+ignores any namespace in the request.
+
 ## Running a hub locally, for testing
 
 ```bash
@@ -142,7 +164,10 @@ Every request needs the Access token (or, in dev mode, the namespace header).
 | `GET /v1/rooms/<room>/messages?since=N` | messages after hub seq `N`, oldest first, at most 500 |
 | `PUT /v1/presence` | `{live: [names]}`: replaces this machine's live names |
 | `GET /v1/presence` | every machine's live names, with when each was last reported |
+| `PUT /v1/keys` | `{age: "age1…"}`: sets this machine's age public key; returns `{namespace, changed}`, where `changed` is `false` when it was already the key |
+| `GET /v1/keys` | `{keys: {namespace: {age, set_at}}}`: every machine's key, with when it was set |
 
 `kind` is `say`, `join` (a member announcement: the far side adds the member and posts
-nothing), `leave`, `topic` or `close`. The hub logs method, path and status, never message
-bodies.
+nothing), `leave`, `topic` or `close`. A key must be `age1` followed by 58 lowercase
+bech32 characters; anything else is refused with a 400. The hub logs method, path and
+status, never request bodies.
