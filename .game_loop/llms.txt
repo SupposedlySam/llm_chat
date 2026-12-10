@@ -520,6 +520,13 @@ list anywhere else. Hook verbs are never in it.
 #   A notes difference (LEDGER.md, config.local.json) never hides a drifted script: that is still 1.
 #   For config.local.json, `local_override.keys` names each differing key and, for a list, the
 #   entries only_here / only_there, so a tool can excuse exactly the entry it wrote.
+./.game_loop/bin/game_loop limits record --source <host> [--five-hour <0-100> --five-hour-resets <epoch>]
+#   [--seven-day <0-100> --seven-day-resets <epoch>] [--heard-at <epoch>] [--json]   # hand in a usage
+#   reading your host heard itself, e.g. a stream-json run's rate_limit_event (utilization x 100,
+#   resetsAt). The supported door to limits.json: never write the file. Newest heard wins, lower or
+#   higher; a window you do not name is kept; bad input exits 64 and stores nothing. The statusline
+#   REPLAYS the figures Claude Code last held, so repeating itself never overrides your reading, and
+#   `status` names each window's source. Call it when your frame and `status` disagree.
 ./.game_loop/bin/game_loop limitprobe [--force] [--interval-only]                    # read the usage
 #   windows by SPAWNING a short session, on a host that renders no statusline (so limits.json never
 #   arrives on its own), reading the rate_limit_event a headless run prints. Off unless the project

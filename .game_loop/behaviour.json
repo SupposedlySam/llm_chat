@@ -1010,6 +1010,15 @@
       "change": "A gh api call is now judged by the method gh SENDS: fields (-f/-F) or an --input body with no --method is a POST, any method but GET/HEAD/OPTIONS is a write (a method in a variable included), and -XPOST/--method=PATCH spellings are read. For graphql the query decides: a mutation, or a query the door cannot read (@file, --input, a $VAR, a runtime field), is a write. -X GET with fields stays a read. The refusal says how the method was read.",
       "consequence": "`gh api <endpoint> -f key=value` with no -X, which passed as a read before, is now refused without a grant, and an authorize grant for `gh api` is spent by it. A gh_standing_writes \"api\" grant covers it as the POST it is. A graphql query read from a file or variable now needs a grant even when it only reads; inline the query to keep it free.",
       "why_it_qualifies": "commands that passed are now refused. Found while verifying #152: gh api --help (2.102.0) says the method is POST whenever parameters are added, so comments went out through gh api -f with no grant."
+    },
+    {
+      "seq": 109,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "limit gate + watchdog park: how limits.json merges readings",
+      "change": "A usage reading no longer merges as max(new, held) within a window instance: a newer reading replaces an older one, lower or higher. The statusline is treated as a REPLAYING source: repeating the figure it gave before is not news, so it cannot override a reading another source took since; a changed statusline figure still wins. A payload with no rate_limits (a session before its first response) keeps the snapshot's windows instead of emptying them, and does not move captured_at. A reading back under the threshold clears crossed_at. New: `game_loop limits record --source <host> ...` hands in a reading the host heard itself; `status` names each window's source.",
+      "consequence": "The limit gate can now OPEN inside a window instance when a lower reading arrives (from the statusline, the probe or `limits record`), where before it stayed closed until the reset. A new session's statusline no longer blanks the shared snapshot, so a stale-age warning may now appear where the windows used to vanish. A host writing limits.json directly instead of using `limits record` writes a window with no source and no heard time, so any reading from any writer replaces it, a replayed statusline figure included.",
+      "why_it_qualifies": "the same snapshot that kept the gate closed now lets it open. Reported in #154: limits.json held weekly 96% while a rate_limit_event from the same account said 3%, and `limitprobe --force` could not correct it because the merge kept the maximum."
     }
   ],
   "schema": 1

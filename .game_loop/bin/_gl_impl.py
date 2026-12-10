@@ -2117,6 +2117,28 @@ def limits_status_lines(snap, lim, now_epoch):
     to decide on. Reported 2026-11-05: a desktop-app session's status showed 5h 11% and weekly 88%
     while the app showed 2% and 84%, and nothing said the line was days old; the capture time was
     stored and never printed."""
+    src = limits_sources_line(snap, now_epoch)
+    return [*_limits_reading_lines(snap, lim, now_epoch), *([src] if src else [])]
+
+
+def limits_sources_line(snap, now_epoch):
+    """Which writer each figure came from, and when it was heard (#155), or None for a snapshot
+    that predates provenance. Named because two writers can disagree, and a figure whose source
+    cannot be told apart is the one nobody can check."""
+    parts = []
+    for name in LIMIT_WINDOWS:
+        w = ((snap or {}).get("windows") or {}).get(name) or {}
+        if not w.get("source"):
+            continue
+        try:
+            when = f" {_fmt_age(max(0.0, now_epoch - float(w['heard_at'])))} ago"
+        except (TypeError, ValueError, KeyError):
+            when = ""
+        parts.append(f"{WINDOW_LABELS[name]} from {w['source']}{when}")
+    return ("  heard: " + " · ".join(parts)) if parts else None
+
+
+def _limits_reading_lines(snap, lim, now_epoch):
     age = snapshot_age(snap, now_epoch)
     if age is None:
         return ["limits: " + lim + "  (capture time unknown, so the gates do not act on it)"]
@@ -2188,36 +2210,115 @@ def record_context_window(cw):
         pass                         # a recording that fails must never cost the reading
 
 
-def absorb_rate_limits(rate_limits, lc, now_epoch):
-    """Fold a rate_limits reading into the account-scoped snapshot; return the windows.
+# WHO SAID IT, AND WHETHER IT IS NEWS (#154, #155). A reading carries its source, and a source is
+# one of two kinds:
+#
+#   LIVE      — every reading is a fresh measurement: the probe reads a headless run's
+#               rate_limit_event, and `limits record` takes a host's own frame. Newest heard wins.
+#   REPLAYING — the statusline. Claude Code hands the statusline command the figures it last
+#               held, and re-renders them on every refresh, so the tap hears the same reading over
+#               and over. Measured in #154: the payload kept seven_day at 96% in every NEW session
+#               while a rate_limit_event from the same account, minutes earlier, said 3%.
+#
+# A replaying source repeating itself is therefore not news. It confirms a window it set itself;
+# it never overrides a reading another source took since. When the payload CHANGES it is news
+# again and wins like any other. Without this rule, removing the old MAX would not have fixed
+# #154: a corrected 3% would be overwritten by the replayed 96% on the next refresh, a second later.
+#
+# THE MAX IS GONE. The merge used to keep max(new, held) within a window instance, on the premise
+# that usage only rises inside a window. It does not: allowance multipliers and plan changes
+# rescale the figure both ways (2026-11-05). The max made a stale high reading permanent — wbot's
+# `limitprobe --force` read the live 3% and the snapshot still said 96%.
+LIVE_LIMIT_SOURCES = ("limitprobe",)
+REPLAYING_LIMIT_SOURCES = ("statusline",)
+LIMIT_WINDOWS = ("five_hour", "seven_day")
 
-    EXTRACTED SO THE TAP AND THE PROBE CANNOT DRIFT. Both produce the same snapshot from the same
-    field, and both must carry crossing history forward, page exactly once per window instance, and
-    take the MAX against a previous reading of the same instance. Two copies of that would be two
-    chances to get paging wrong, and the second copy would be the one nobody re-read — which is the
-    shape this repo keeps paying for. The tap calls it on every statusline refresh; `limitprobe`
-    calls it with a reading fetched from a spawned session, on hosts that render no statusline.
+
+def fold_window(held, last_from_source, used, resets, source, heard_at):
+    """Decide what ONE reading does to ONE window. Pure; returns (verdict, record or None).
+
+    verdicts:  applied    — the reading replaces the held one
+               confirmed  — a replaying source repeated the reading it set itself: heard_at moves
+               repeat     — a replaying source repeated itself over another source's newer reading
+               older      — heard before the reading already held for this window instance
+               superseded — names a window instance that has already rolled over
+
+    `held` is the snapshot's record for the window; `last_from_source` is what this same source
+    last reported for it (kept for replaying sources only). Crossing state is carried, not decided
+    here: absorb_rate_limits runs the threshold logic on whatever this returns.
     """
+    rec = {"used_percentage": used, "resets_at": resets, "crossed_at": None, "notified": False,
+           "source": source, "heard_at": heard_at}
+    held = held or {}
+    try:
+        held_resets = float(held.get("resets_at"))
+    except (TypeError, ValueError):
+        return "applied", rec                       # nothing usable held: any reading is news
+    if resets < held_resets:
+        return "superseded", None
+    if resets > held_resets:
+        return "applied", rec                       # a new window instance: its history starts here
+    rec["crossed_at"], rec["notified"] = held.get("crossed_at"), held.get("notified", False)
+    lf = last_from_source or {}
+    if (source in REPLAYING_LIMIT_SOURCES and lf.get("resets_at") == resets
+            and lf.get("used_percentage") == used):
+        if held.get("source") in (None, source):    # its own reading (None: a pre-#154 snapshot)
+            return "confirmed", dict(held, source=source, heard_at=heard_at)
+        return "repeat", None
+    try:
+        if heard_at < float(held.get("heard_at")):
+            return "older", None
+    except (TypeError, ValueError):
+        pass                                        # a held reading with no heard time is older
+    return "applied", rec
+
+
+def absorb_rate_limits(rate_limits, lc, now_epoch, source="statusline", heard_at=None):
+    """Fold a rate_limits reading into the account-scoped snapshot; return (windows, verdicts).
+
+    EXTRACTED SO EVERY WRITER SHARES ONE MERGE. The tap, the probe and `limits record` produce the
+    same snapshot from the same shape, and all must carry crossing history forward, page exactly
+    once per window instance, and resolve two sources disagreeing (see LIVE_LIMIT_SOURCES). Copies
+    of that would be chances to get paging wrong, and the second copy would be the one nobody
+    re-read, which is the shape this repo keeps paying for.
+
+    A WINDOW THE READING DOES NOT NAME IS KEPT, never blanked (#155). A statusline payload carries
+    no rate_limits until a session's first response, so every new session's first refreshes used
+    to empty the snapshot the whole account shares. Absent is no reading, not an empty one.
+
+    captured_at moves only when a window was applied or confirmed, so a refresh that said nothing
+    new cannot make an old figure look fresh to the gates that judge it by age.
+    """
+    heard_at = now_epoch if heard_at is None else heard_at
     with limits_lock():
-        prev = ((load_limits() or {}).get("windows") or {})
-        windows = {}
-        for name in ("five_hour", "seven_day"):
+        snap = load_limits() or {}
+        prev = snap.get("windows") or {}
+        last_by = snap.get("last_by_source") or {}
+        windows = {k: v for k, v in prev.items() if k in LIMIT_WINDOWS}
+        verdicts = {}
+        heard_any = False
+        for name in LIMIT_WINDOWS:
             w = ((rate_limits or {}).get(name) or {})
             try:
                 used = float(w["used_percentage"])
                 resets = float(w["resets_at"])
             except (TypeError, ValueError, KeyError):
                 continue
-            rec = {"used_percentage": used, "resets_at": resets, "crossed_at": None, "notified": False}
-            p = prev.get(name) or {}
-            if p.get("resets_at") == resets:  # same window instance — carry crossing history forward
-                rec["crossed_at"], rec["notified"] = p.get("crossed_at"), p.get("notified", False)
-                rec["used_percentage"] = max(used, float(p.get("used_percentage") or 0))
-            if rec["used_percentage"] >= float(lc["threshold_pct"]) and resets > now_epoch:
+            verdict, rec = fold_window(prev.get(name), (last_by.get(source) or {}).get(name),
+                                       used, resets, source, heard_at)
+            verdicts[name] = verdict
+            if source in REPLAYING_LIMIT_SOURCES:
+                last_by.setdefault(source, {})[name] = {"used_percentage": used, "resets_at": resets}
+            if rec is None:
+                continue
+            heard_any = True
+            threshold = float(lc["threshold_pct"])
+            if rec["used_percentage"] >= threshold and resets > now_epoch:
                 if not rec["crossed_at"]:
                     rec["crossed_at"] = now_epoch
                     logline({"kind": "limit_threshold", "window": name, "used_percentage": used,
-                             "resets_at": resets, "threshold_pct": lc["threshold_pct"]})
+                             "resets_at": resets, "threshold_pct": lc["threshold_pct"],
+                             "source": source})
                 if not rec["notified"]:
                     # One page per window instance, sent whether or not it lands — retrying a failed
                     # page on every statusline tick would spam the log without reaching anyone new.
@@ -2227,12 +2328,24 @@ def absorb_rate_limits(rate_limits, lc, now_epoch):
                                     f"⏳ the {WINDOW_LABELS[name]} usage window is at {used:.0f}% "
                                     f"(resets {_fmt_reset(resets)}). The limitgate now requires each "
                                     f"session to write its handoff before other work continues.")
+            elif rec["used_percentage"] < threshold:
+                # A reading back under the line clears the crossing, so a later re-cross is stamped
+                # when it happens. `notified` stays: one page per window instance, as before.
+                rec["crossed_at"] = None
             windows[name] = rec
+        snap.update({"session": SESSION, "windows": windows})
+        if last_by:
+            snap["last_by_source"] = last_by
+        if heard_any:
+            try:
+                snap["captured_at"] = max(float(snap.get("captured_at") or 0), heard_at)
+            except (TypeError, ValueError):
+                snap["captured_at"] = heard_at
         try:
-            save_limits({"captured_at": now_epoch, "session": SESSION, "windows": windows})
+            save_limits(snap)
         except OSError:
             pass
-    return windows
+    return windows, verdicts
 
 def cmd_statusline(s, a, payload):
     """The statusline tap: snapshot rate_limits to limits.json, render one row, page on crossing.
@@ -2248,7 +2361,7 @@ def cmd_statusline(s, a, payload):
     # refresh the same account-scoped snapshot, and crossed_at/notified must be consumed exactly
     # once between them. (The page itself is sent under the lock too — brief, bounded by the send
     # timeout, and it is what makes "paged ONCE" true account-wide rather than per-session.)
-    windows = absorb_rate_limits(payload.get("rate_limits"), lc, now_epoch)
+    windows, _ = absorb_rate_limits(payload.get("rate_limits"), lc, now_epoch, source="statusline")
     model = ((payload.get("model") or {}).get("display_name")) or ""
     try:
         ctx = f"ctx {float((payload.get('context_window') or {}).get('used_percentage')):.0f}%"
@@ -4859,17 +4972,107 @@ def cmd_limitprobe(s, a):
     rl, cw = probe_reading(rl)
     record_context_window(cw)
     now_epoch = time.time()
-    windows = absorb_rate_limits(rl, limits_cfg(), now_epoch)
+    windows, verdicts = absorb_rate_limits(rl, limits_cfg(), now_epoch, source="limitprobe")
     logline({"kind": "limit_probe", "outcome": "ok",
              "windows": {k: v.get("used_percentage") for k, v in (windows or {}).items()},
+             "verdicts": verdicts,
              # RECORDED, NOT JUDGED: whether a fresh render carries a usable count is a question the
              # first real reading answers, not one this line should pretend to have settled.
              "context_window_keys": sorted(cw) if isinstance(cw, dict) else None})
     nxt = next_probe_after({"windows": windows}, now_epoch, pc)
     out("✓ usage read by spawning a session — the snapshot is live on this host now.",
-        "  " + (limits_summary({"windows": windows}) or "no windows in the reading"),
+        "  " + ((limits_summary({"windows": windows}) if verdicts else None)
+                or "no windows in the reading"),
         f"  next probe worth spending on in ~{nxt // 60} min (scaled to the fullest window;",
         "  a window about to reset is not urgent however full it is).")
+
+
+# How far ahead of this clock a --heard-at may sit before it is read as a mistake rather than skew.
+LIMIT_HEARD_AT_SKEW_SEC = 300
+LIMIT_SOURCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+LIMIT_VERDICT_TEXT = {
+    "applied": "applied",
+    "confirmed": "applied (the same reading the snapshot already held)",
+    "repeat": "not applied: a replay of a reading another source has since corrected",
+    "older": "not applied: the snapshot holds a reading heard after this one",
+    "superseded": "not applied: that window instance has already rolled over",
+}
+
+
+def _limit_number(flag, raw, lo=None, hi=None):
+    """One figure from the command line, or a refusal. Never a 0 standing in for "unreadable"."""
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        die(f"{flag} {raw!r} is not a number, so nothing was recorded.", USAGE_EXIT)
+    if v != v or v in (float("inf"), float("-inf")):
+        die(f"{flag} {raw!r} is not a finite number, so nothing was recorded.", USAGE_EXIT)
+    if (lo is not None and v < lo) or (hi is not None and v > hi):
+        die(f"{flag} {raw!r} is outside {lo:g}-{hi:g}, so nothing was recorded.", USAGE_EXIT)
+    return v
+
+
+def limits_record_reading(a, now_epoch):
+    """Parse `limits record`'s flags into (rate_limits, heard_at), refusing anything unusable.
+
+    THE WHOLE READING OR NOTHING. One bad figure refuses the call before anything is written: a
+    half-recorded reading is a second, quieter defect, and the host is told exactly which flag.
+    """
+    src = a.source or ""
+    if not LIMIT_SOURCE_RE.match(src):
+        die(f"--source {src!r} must be a short name (letters, digits, . _ -), so `status` can say "
+            "which writer the figure came from.", USAGE_EXIT)
+    if src in LIVE_LIMIT_SOURCES + REPLAYING_LIMIT_SOURCES:
+        die(f"--source {src!r} is the name of game_loop's own writer. Name the host that heard "
+            "the reading, so the snapshot never credits a figure to a writer that did not take it.",
+            USAGE_EXIT)
+    rl = {}
+    for name, flag in (("five_hour", "--five-hour"), ("seven_day", "--seven-day")):
+        used, resets = getattr(a, name), getattr(a, name + "_resets")
+        if used is None and resets is None:
+            continue
+        if used is None or resets is None:
+            die(f"{flag} and {flag}-resets go together: a figure without its window instance (or "
+                "the reverse) cannot be placed, so nothing was recorded.", USAGE_EXIT)
+        rl[name] = {"used_percentage": _limit_number(flag, used, 0, 100),
+                    "resets_at": _limit_number(flag + "-resets", resets, 1, None)}
+    if not rl:
+        die("name at least one window: --five-hour with --five-hour-resets, or --seven-day with "
+            "--seven-day-resets.", USAGE_EXIT)
+    heard_at = now_epoch
+    if a.heard_at is not None:
+        heard_at = _limit_number("--heard-at", a.heard_at, 1, None)
+        if heard_at > now_epoch + LIMIT_HEARD_AT_SKEW_SEC:
+            die(f"--heard-at {a.heard_at} is {heard_at - now_epoch:.0f}s in the future. A reading "
+                "cannot be heard before it happens, and a future time would outrank every real one.",
+                USAGE_EXIT)
+    return rl, heard_at
+
+
+def cmd_limits(s, a):
+    """`limits record`: take a usage reading a host heard itself, e.g. a stream-json rate_limit_event.
+
+    WHY A VERB AND NOT THE FILE (#155). limits.json is this tool's private format, and its merge is
+    where paging, crossing and source precedence live. A host writing the file directly would skip
+    all three and couple itself to a shape that changes. This verb is the supported door.
+    """
+    now_epoch = time.time()
+    rl, heard_at = limits_record_reading(a, now_epoch)
+    windows, verdicts = absorb_rate_limits(rl, limits_cfg(), now_epoch, source=a.source,
+                                           heard_at=heard_at)
+    logline({"kind": "limit_record", "source": a.source, "heard_at": heard_at,
+             "reading": {k: v["used_percentage"] for k, v in rl.items()}, "verdicts": verdicts})
+    if a.json:
+        print(json.dumps({"source": a.source, "heard_at": heard_at, "verdicts": verdicts,
+                          "windows": windows}, sort_keys=True))
+        return
+    lines = [f"limits record — from {a.source}:"]
+    for name in LIMIT_WINDOWS:
+        if name in verdicts:
+            lines.append(f"  {WINDOW_LABELS[name]} {rl[name]['used_percentage']:.0f}%: "
+                         f"{LIMIT_VERDICT_TEXT.get(verdicts[name], verdicts[name])}")
+    lines.append("  now: " + (limits_summary({"windows": windows}) or "no windows"))
+    out(*lines)
 
 
 def cmd_notify(s, a):
@@ -16932,6 +17135,10 @@ VERB_GUIDE = {
     "limitprobe": ("Fetch a usage reading by spawning a session, where no statusline can report it.",
                    "Only on a host with no statusline; it costs about 24k input tokens a run.",
                    "game_loop limitprobe --interval-only"),
+    "limits": ("Record a usage reading a host heard itself, so limits.json follows the freshest one.",
+               "When a host drives Claude Code with stream-json and its rate_limit_event disagrees "
+               "with `status`'s limits line. A replayed statusline figure cannot override it.",
+               "game_loop limits record --source myhost --seven-day 3 --seven-day-resets 1796911200"),
     "threads": ("Which handover chain is which: every handoff hop, joined into chains.",
                 "When several handoffs exist and you need the one for this task.",
                 "game_loop threads --json"),
@@ -16974,7 +17181,7 @@ VERB_AUDIENCE = {
     "mandate": "lead", "confidence": "lead", "successor": "lead", "threads": "lead",
     "attribute": "lead", "contribute": "lead", "doorbell": "lead", "notify": "lead",
     "watchdog": "lead", "model": "lead", "self": "lead", "guardtest": "lead", "kinds": "lead",
-    "owned": "lead", "hooks": "lead", "limitprobe": "lead", "remind": "worker",
+    "owned": "lead", "hooks": "lead", "limitprobe": "lead", "limits": "lead", "remind": "worker",
     "stopgate": "hook", "limitgate": "hook", "crongate": "hook", "statusline": "hook",
     "sessionstart": "hook", "readcheck": "hook", "stopcheck": "hook", "remindhook": "hook",
 }
@@ -17372,6 +17579,22 @@ def build_parser():
     lp.add_argument("--force", action="store_true",
                     help="run it even though limits.probe.enabled is false — it costs ~24k input "
                          "tokens, so the default is off")
+    # ONE PARSER LEVEL, like `remind`: the #96 prose check walks exactly one level of verbs.
+    lm = sub.add_parser("limits")
+    lm.add_argument("action", choices=["record"],
+                    help="record: take a usage reading a host heard itself")
+    lm.add_argument("--source", help="who heard it (your host's name). Shown by `status` beside the "
+                                     "figure; required")
+    lm.add_argument("--five-hour", dest="five_hour", help="used percentage, 0-100")
+    lm.add_argument("--five-hour-resets", dest="five_hour_resets",
+                    help="that window's reset time, epoch seconds (names the window instance)")
+    lm.add_argument("--seven-day", dest="seven_day", help="used percentage, 0-100")
+    lm.add_argument("--seven-day-resets", dest="seven_day_resets",
+                    help="that window's reset time, epoch seconds (names the window instance)")
+    lm.add_argument("--heard-at", dest="heard_at",
+                    help="epoch seconds the host heard it (default: now). The newest heard wins")
+    lm.add_argument("--json", action="store_true",
+                    help="print the verdicts and the resulting windows as JSON, for the host")
     th = sub.add_parser("threads")
     th.add_argument("--json", action="store_true",
                     help="emit the chains as JSON — the form a viewer or another harness reads")
@@ -17455,7 +17678,7 @@ def main():
      "mutate": cmd_mutate, "worktree": cmd_worktree, "watchdog": cmd_watchdog, "self": cmd_self,
      "confidence": cmd_confidence,
      "instrument": cmd_instrument, "measure": cmd_measure,
-     "limitprobe": cmd_limitprobe, "model": cmd_model,
+     "limitprobe": cmd_limitprobe, "limits": cmd_limits, "model": cmd_model,
      "successor": cmd_successor, "threads": cmd_threads, "contribute": cmd_contribute,
      "doorbell": cmd_doorbell, "guardtest": cmd_guardtest,
      "kinds": cmd_kinds, "remind": cmd_remind}[a.cmd](s, a)
