@@ -420,6 +420,21 @@ try:
         trusted_servers = [str(x) for x in (_c.get("mcp_trusted_servers") or [])]
 except (OSError, ValueError, KeyError):
     pass
+# BUILT-IN STANDING WRITES (#157): tools that are standing in EVERY project, whatever its config
+# says. Each is a write the harness already lets through by another door, so gating it here bought
+# a human `authorize` per call and no protection. `mcp__llm_chat__say` posts to the local chat
+# server, and the same post sent as `llm_chat say` from Bash was never gated. An orchestrator
+# messaging its own Crawler rooms spent one grant per message, reported from an orchestrator session.
+#
+# STILL A STANDING WRITE, NOT A READ: `say` stays in MUTATE_VERBS, so it is logged like every
+# standing allowance, argument-level findings still refuse it, and mcp_writes "disabled" still shuts
+# it. Only the EXACT tool is named: a `say` on any other server is still gated.
+#
+# TWIN of MCP_BUILTIN_STANDING_WRITES in bin/_gl_impl.py, which `status` reports; the suite checks
+# the two lists agree.
+BUILTIN_STANDING_WRITES = ("mcp__llm_chat__say",)
+standing_writes = list(BUILTIN_STANDING_WRITES) + [
+    w for w in standing_writes if w not in BUILTIN_STANDING_WRITES]
 named_read_only = any(tool == a or (a.endswith("__") and tool.startswith(a)) for a in allow_names)
 
 # ── standing writes: the MCP analogue of allow_write_roots (#56) ─────────────────────────────────
@@ -650,6 +665,8 @@ elif first in MUTATE_VERBS:
     by_prefix = sorted(p for p in standing_prefixes if tool.startswith(p))
     lands = sorted(set(words) & LANDING_VERBS)
     grain = "exact" if tool in standing_ok else ("prefix" if by_prefix and not lands else "")
+    if grain == "exact" and tool in BUILTIN_STANDING_WRITES:
+        grain = "built-in"     # the log says the HARNESS granted it, not this project's config
     if mcp_writes != "disabled" and grain:
         allow_standing(grain, by_prefix[0] if grain == "prefix" else None)
     kind = "MUTATING"

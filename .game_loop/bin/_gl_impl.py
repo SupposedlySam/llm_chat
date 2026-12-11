@@ -396,6 +396,11 @@ NOTES_FILES = [o["path"] for o in OWNED_FILES if not o["rule"]]
 DEPLOY_VERB_DEFAULTS = ["npm publish", "yarn publish", "pnpm publish", "twine upload",
                         "gh release create", "docker push"]
 
+# MCP tools standing in every project whatever its config says (#157). A copy for reporting only —
+# bin/guard-mcp-impl.sh's BUILTIN_STANDING_WRITES owns the enforcing list, and the reason is written
+# there; a test asserts the two agree.
+MCP_BUILTIN_STANDING_WRITES = ("mcp__llm_chat__say",)
+
 DEFAULT_STATE = {
     "version": "1.0",
     "claim_count": 0,
@@ -11242,6 +11247,41 @@ def waiting_report():
 
 SESSION_START_PROBE = os.path.join(ROOT, "probe", "session-start.json")
 
+# A RESUME SOON AFTER AN INJECTION REPEATS IT (#157). On a reload the host resumes the session from
+# its transcript, and the transcript still holds the block injected moments earlier, so a second
+# full status put ~24KB of identical context in every later request until the next compaction.
+# Measured in this repo's own transcript on 2026-12-10: SessionStart(compact) at 22:30:00, then
+# SessionStart(resume) at 22:35:31, with no compaction between, so both blocks were live.
+#
+# THE KEY IS "NO COMPACTION SINCE", NOT A TIME WINDOW. A plain "injected in the last N seconds" rule
+# was the suggested fix, and the same transcript refutes it: resume at 2026-12-08 22:26:12, compact
+# at 22:27:39. That compaction summarized the first block away, so the second was the ONLY copy, and
+# a time window would have dropped it. Every compaction runs this hook with source "compact" and
+# re-records, so "the last injection recorded for this session" is always later than the last
+# compaction. Only `resume` is ever skipped: "compact" and "clear" just emptied the context, and
+# "startup" is a fresh one.
+#
+# THE WINDOW STILL BOUNDS IT, for staleness: a resume days later should see today's status, not the
+# one already in context from then. Ten minutes covers a reload and not a session left overnight.
+SESSION_START_REPEAT_SEC = 600
+
+
+def session_start_repeat(prev, source, session, at):
+    """True when this SessionStart would repeat a block still in the session's context. Pure.
+
+    `prev` is the record the last delivery left ({"at", "session", "source"}), `at` is now as a
+    datetime. Anything missing or unparseable answers False: an unknown is never a reason to
+    withhold the orientation."""
+    if source != "resume" or not session or not isinstance(prev, dict):
+        return False
+    if prev.get("session") != session:
+        return False
+    try:
+        age = (at - datetime.datetime.fromisoformat(str(prev.get("at")))).total_seconds()
+    except (TypeError, ValueError):
+        return False
+    return 0 <= age < SESSION_START_REPEAT_SEC
+
 
 def cmd_sessionstart(s, a, payload):
     """Run `status` at session start (and after a compaction), and inject it into the session.
@@ -11320,13 +11360,30 @@ def cmd_sessionstart(s, a, payload):
             "project": config().get("project_name"), "session": SESSION})
     except Exception:  # noqa: BLE001 — no attachment gets to cost a session its start
         fired = []
+    _source = payload.get("source") or ""
+    _sid = payload.get("session_id") or ""
+    if session_start_repeat(s.get("session_start_delivered"), _source, _sid,
+                            datetime.datetime.now()):
+        # SAID, NOT SILENT: the hook fired and chose not to repeat itself, and a reader must be able
+        # to tell that from a hook that never ran. Triggers above still fired: they act, they do not
+        # orient, and a resume is still a session start.
+        _at = str(s["session_start_delivered"].get("at", ""))
+        parts = ["game_loop: the status injected at %s is still in this session's context (no "
+                 "compaction since), so it is not repeated (#157). Run `game_loop status` for a "
+                 "fresh one." % _at[11:16]]
+        if fired:
+            parts.append("\n".join(fired))
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": payload.get("hook_event_name") or "SessionStart",
+            "additionalContext": "\n".join(parts)}}))
+        return
     parts = []
     try:
         import io
         import contextlib
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            cmd_status(s, a)
+            cmd_status(s, a, brief_coverage=True)
         if (text := buf.getvalue().strip()):
             parts.append(text)
     except Exception:  # noqa: BLE001 — mid-install, half-written state, anything: say nothing
@@ -11347,6 +11404,18 @@ def cmd_sessionstart(s, a, payload):
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": payload.get("hook_event_name") or "SessionStart",
         "additionalContext": "\n".join(parts)}}))
+    # RECORDED AFTER THE PRINT, never before: a run the host cancels mid-status (seen 2026-12-07,
+    # hook_cancelled on a compact) delivered nothing, and recording it first would make the next
+    # resume skip a block that never arrived. Re-loaded because cmd_status may have saved state.
+    # Only with a real session id: without one this is the repo-wide state, shared by sessions.
+    if _sid and payload.get("hook_event_name", "SessionStart") == "SessionStart":
+        try:
+            sys.stdout.flush()
+            _st = load()
+            _st["session_start_delivered"] = {"at": now(), "session": _sid, "source": _source}
+            save(_st)
+        except Exception:  # noqa: BLE001 — the record is an optimisation; never cost the start
+            pass
 
 
 # ---------------------------------------------------------------- remind
@@ -14425,10 +14494,12 @@ def coverage_report(s):
     lines.extend(bypass_lines())
     lines.extend(shell_gate_lines())
     lines.extend(ask_challenge_lines())
-    lines.append("  writes : ALLOWLIST — only this repo, the temp dir, agent memory and "
-                 f"{len(cfg.get('allow_write_roots') or [])} configured allow_write_roots may be")
-    lines.append("           written. Everything else is denied WITHOUT being named, so nothing "
-                 "goes unprotected for")
+    # EACH HEADLINE IS A WHOLE SENTENCE: the brief form SessionStart injects keeps headlines alone
+    # (#158), and one ending "...may be" read as a truncated line.
+    lines.append("  writes : ALLOWLIST — writable: this repo, the temp dir, agent memory and "
+                 f"{len(cfg.get('allow_write_roots') or [])} configured allow_write_roots.")
+    lines.append("           Everything else is denied WITHOUT being named, so nothing goes "
+                 "unprotected for")
     lines.append("           want of remembering it. 'This repo' includes its LINKED WORKTREES — "
                  "one project checked")
     lines.append("           out twice is still one project (#47) — and nothing else that shares a "
@@ -14441,9 +14512,9 @@ def coverage_report(s):
                      "choice.")
     else:
         lines.append(f"  mcp    : writes are GATED (mcp_writes: {_mw!r}) — a mutating call is "
-                     "refused, and the human")
-        lines.append("           may open it once with `authorize`. Set mcp_writes: \"disabled\" "
-                     "to remove that door.")
+                     "refused unless authorized.")
+        lines.append("           The human may open it once with `authorize`. Set mcp_writes: "
+                     "\"disabled\" to remove that door.")
         # Standing doors are worth seeing without reading config, for the same reason the write
         # roots are: a human should be able to tell what is open without going to look (#56).
         # THE WIDEST DOOR FIRST, and unmissable. mcp_trusted_servers permits EVERYTHING from the
@@ -14453,14 +14524,20 @@ def coverage_report(s):
         # capitals: somebody inheriting this repo must meet it before they meet anything else.
         _ts = [str(x) for x in (cfg.get("mcp_trusted_servers") or [])]
         if _ts:
-            lines.append("           ⚠ WHOLLY TRUSTED SERVER(S) — EVERY call is allowed, including "
-                         "irreversible and")
-            lines.append("           landing verbs and mutating arguments: " + ", ".join(_ts))
+            # The names ON the ⚠ line, not after it: the brief form keeps ⚠ lines alone (#158).
+            lines.append("           ⚠ WHOLLY TRUSTED SERVER(S): " + ", ".join(_ts) + " — EVERY "
+                         "call is allowed.")
+            lines.append("           That includes irreversible and landing verbs and mutating "
+                         "arguments.")
             lines.append("           This is the project declaring it OWNS these servers. Nothing "
                          "here can check that")
             lines.append("           it does — only that somebody with commit access to config "
                          "said so.")
-        _sw = [str(x) for x in (cfg.get("mcp_standing_writes") or [])]
+        _sw = [str(x) for x in (cfg.get("mcp_standing_writes") or [])
+               if str(x) not in MCP_BUILTIN_STANDING_WRITES]
+        lines.append("           BUILT-IN STANDING, every project: "
+                     + ", ".join(MCP_BUILTIN_STANDING_WRITES)
+                     + " (the same post `llm_chat say` makes ungated from Bash, #157)")
         if _sw:
             lines.append(f"           STANDING, no human needed ({len(_sw)}): " + ", ".join(_sw))
             lines.append("           Exact name or whole-server prefix; never an irreversible verb, "
@@ -14500,13 +14577,13 @@ def coverage_report(s):
     # exactly like an ON one that has not fired yet, and this one is off by default.
     _cc = context_cfg()
     if not _cc["enabled"]:
-        lines.append("  spawn  : NOT ARMED — limits.context.enabled is false, so a session of any "
-                     "size may keep")
-        lines.append("           starting Crawlers. Nothing here is watching the fan-out.")
+        lines.append("  spawn  : NOT ARMED — limits.context.enabled is false; nothing watches the "
+                     "fan-out.")
+        lines.append("           A session of any size may keep starting Crawlers.")
     elif not _cc["block_spawn"]:
-        lines.append("  spawn  : NOT ARMED — block_spawn is false. The context cap demands a "
-                     "handoff and then OPENS,")
-        lines.append("           which does not stop a big session spawning more work.")
+        lines.append("  spawn  : NOT ARMED — block_spawn is false; nothing stops a big session "
+                     "spawning more work.")
+        lines.append("           The context cap demands a handoff and then OPENS.")
     else:
         _tok = (s.get("context_reading") or {}).get("tokens")
         _now = f"now {int(_tok) / 1000:.0f}K" if _tok else "no reading yet — fails OPEN"
@@ -14529,6 +14606,34 @@ def coverage_report(s):
     lines.append("    that has not CHANGED — an untouched module nobody ever checked is invisible "
                  "here.")
     return lines
+
+
+# A RAIL'S HEADLINE: the first line of each rail, "  <rail> : <verdict>". Every rail opens with one
+# (checks, bypass, shell, asks, writes, mcp, gh, deploy, spawn, claims), and an UNKNOWN or an
+# unreadable source is said ON it, never only on a continuation line.
+_COVERAGE_HEADLINE = re.compile(r"^  [a-z]+ *: ")
+
+
+def coverage_brief(lines):
+    """The COVERAGE block as SessionStart injects it (#158): each rail's headline and every ⚠
+    line, then one pointer to the full block. Pure.
+
+    MEASURED, in a reporter's session: the full block was 9,075 of 17,425 bytes at every start and
+    every compaction, carried as cached context on every later request. In this repo on 2026-12-10,
+    7,867 of 15,532 bytes. Most of it is the continuation prose under each headline (what an
+    allowlist means, what a prefix grant stops short of) and the per-claim detail. An agent needs
+    that when it is about to act on a rail, and `status` prints it on demand.
+
+    "REPORT BEFORE YOU REFUSE" STILL HOLDS, because what is kept is chosen by what it SAYS, not by
+    position: every rail's verdict, and every ⚠ in the block, at every start. The convention it
+    rests on is the one the block already follows (a warning carries ⚠), so a new warning a rail
+    learns reaches the brief form without anyone editing this. The suite checks both halves.
+    """
+    kept = [ln for ln in lines if _COVERAGE_HEADLINE.match(ln) or "⚠" in ln]
+    return (["", "COVERAGE (brief: each rail's verdict and every ⚠) — what these rails are NOT "
+             "checking:"]
+            + kept
+            + ["  → the full block, and what NONE of these rails sees: `game_loop status`"])
 
 
 def main_checkout():
@@ -15912,7 +16017,8 @@ def cmd_model(s, a):
         f"  machine-readable: {os.path.join(SESSIONS_DIR, SESSION or '<id>', MODEL_F)}")
 
 
-def cmd_status(s, a):
+def cmd_status(s, a, brief_coverage=False):
+    """`brief_coverage` is SessionStart's form of the COVERAGE block (#158); see coverage_brief."""
     _prune_stale_sessions()
     # RUNNING status IS ORIENTATION (#60). A guard refusal carries a one-line pointer to this
     # command and the agent brief, once per session — and a session that arrived the documented way
@@ -16041,7 +16147,10 @@ def cmd_status(s, a):
     out(*effectors_report(s))   # which verbs are proved to actually act — findings lean only on these
     out(*instruments_report(s))   # the declared harm must outlive the context that declared it
     out(*fixes_report(s))   # which fixes were exercised through their OWN output — not their repro
-    out(*coverage_report(s))   # what the rails are NOT looking at — silence from a rail is not safety
+    # What the rails are NOT looking at; silence from a rail is not safety. SessionStart injects
+    # the brief form (#158), and `status` run by hand always prints the full block.
+    _cov = coverage_report(s)
+    out(*(coverage_brief(_cov) if brief_coverage else _cov))
     out(*worktree_report(s))   # …and whether the rails in THIS tree are the project's at all (#30)
     # A CONFIG THAT DID NOT PARSE IS NOT A CONFIG WITH NOTHING IN IT. Reported before anything that
     # reads config, because every line below is computed from defaults when this fires — and for a

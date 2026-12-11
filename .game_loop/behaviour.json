@@ -1019,6 +1019,24 @@
       "change": "A usage reading no longer merges as max(new, held) within a window instance: a newer reading replaces an older one, lower or higher. The statusline is treated as a REPLAYING source: repeating the figure it gave before is not news, so it cannot override a reading another source took since; a changed statusline figure still wins. A payload with no rate_limits (a session before its first response) keeps the snapshot's windows instead of emptying them, and does not move captured_at. A reading back under the threshold clears crossed_at. New: `game_loop limits record --source <host> ...` hands in a reading the host heard itself; `status` names each window's source.",
       "consequence": "The limit gate can now OPEN inside a window instance when a lower reading arrives (from the statusline, the probe or `limits record`), where before it stayed closed until the reset. A new session's statusline no longer blanks the shared snapshot, so a stale-age warning may now appear where the windows used to vanish. A host writing limits.json directly instead of using `limits record` writes a window with no source and no heard time, so any reading from any writer replaces it, a replayed statusline figure included.",
       "why_it_qualifies": "the same snapshot that kept the gate closed now lets it open. Reported in #154: limits.json held weekly 96% while a rate_limit_event from the same account said 3%, and `limitprobe --force` could not correct it because the merge kept the maximum."
+    },
+    {
+      "seq": 110,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "MCP guard + sessionstart",
+      "change": "mcp__llm_chat__say is a built-in standing write in every project: allowed without a grant, logged as standing_mcp_write with grain built-in, still refused on an argument-level finding or under mcp_writes \"disabled\". `status` lists it. A SessionStart with source \"resume\" within ten minutes of the same session's last delivered injection prints one line instead of the full status and tools index; compact, clear and startup always inject in full.",
+      "consequence": "An agent posting to llm_chat through MCP no longer needs `authorize` per message, in every project, without a config change. A session reloaded shortly after a start or compaction no longer carries the status block twice; it carries a pointer to the earlier block, and `game_loop status` gives a fresh one.",
+      "why_it_qualifies": "a call the MCP guard used to refuse is now allowed everywhere, and a hook that always injected status now sometimes does not. Reported in #157 from an orchestrator session."
+    },
+    {
+      "seq": 111,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "sessionstart + status COVERAGE",
+      "change": "The status block SessionStart injects now carries a brief COVERAGE: each rail's headline line and every line with ⚠, then a pointer to `game_loop status`. `status` run by hand prints the full block, unchanged in content. Four headlines were reworded so each is a whole sentence (writes, mcp, spawn x2), and the trusted-server ⚠ line now names the servers itself.",
+      "consequence": "Each session start and compaction carries about 1KB of coverage instead of about 8KB. The continuation prose, the per-claim detail and the 'NONE of this sees' lines are no longer in the injected context; an agent gets them from `game_loop status`. A tool matching the old wording of those four lines will not find it.",
+      "why_it_qualifies": "what every session is told at start changes, and status wording a reader may match on changed. Reported in #158."
     }
   ],
   "schema": 1

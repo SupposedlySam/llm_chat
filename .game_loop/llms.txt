@@ -270,7 +270,8 @@ reduces the damage, it does not remove the class.
   A project may pre-authorise a narrow set in `config.json` (`mcp_standing_writes`; an EXACT name
   there also covers a tool whose verb cannot be classified, a prefix never does), declare whole
   servers it OWNS (`mcp_trusted_servers` — every call allowed, destructive included), or shut the
-  plane off entirely (`mcp_writes: "disabled"`) — see Configure in `README.md`. You cannot set any
+  plane off entirely (`mcp_writes: "disabled"`) — see Configure in `README.md`. One write is
+  standing everywhere: `mcp__llm_chat__say`, because `llm_chat say` from Bash was never gated (#157). You cannot set any
   of them — and that is now a REFUSAL at the write, not a sentence you are asked to honour. They
   are the project's policy, not yours. If a call you need is refused and the server is the project's
   own code, that is a config question for the human, not a reason to retry.
@@ -461,7 +462,10 @@ Forgot a verb's name or its flags? `game_loop guide` lists every verb with what 
 reach for it and an example; `game_loop guide <verb>` narrows to one, and `--json` is the form a tool
 reads. `game_loop guide --index [--role worker|lead]` is one line per verb, and the SessionStart hook
 prints it on every start and after every compaction: the worker list in a linked worktree, the lead
-list anywhere else. Hook verbs are never in it.
+list anywhere else. Hook verbs are never in it. A `resume` within ten minutes of the last injection,
+with no compaction since, gets one line instead, because the block is still in context (#157).
+The injected COVERAGE block is brief: each rail's verdict and every ⚠. `game_loop status` prints
+the full one, including what none of the rails can see (#158).
 
 ```
 ./.game_loop/bin/game_loop trans --tier T0|T1|T2|T3 --milestone ".." --doing ".."   # record a phase transition
