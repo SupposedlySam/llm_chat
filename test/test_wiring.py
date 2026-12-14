@@ -1286,6 +1286,37 @@ class TheSweepWorkflowTest(unittest.TestCase):
         self.assertIn("--state open", self.text)
         self.assertIn("not filing another", self.text)
 
+    # #51: the sweep is a matrix of slices now. Each assertion below is a way
+    # the matrix sweeps part of the table and the night still reads as clean.
+
+    def test_the_MATRIX_and_the_slice_count_AGREE(self):
+        """`slice: [0, 1]` under `SLICES: "3"` sweeps two thirds of the table
+        every night. --verify-slices would catch it on the runner; this
+        catches it at the commit that wrote it."""
+        listed = re.search(r"^\s*slice:\s*\[([\d,\s]+)\]", self.text, re.M)
+        total = re.search(r'^\s*SLICES:\s*"?(\d+)"?', self.text, re.M)
+        self.assertTrue(listed and total, "no slice matrix / SLICES found")
+        slices = [int(s) for s in listed.group(1).split(",")]
+        self.assertEqual(slices, list(range(int(total.group(1)))))
+        self.assertIn('--slice "${{ matrix.slice }}/$SLICES"', self.text)
+
+    def test_one_red_slice_does_not_CANCEL_the_others(self):
+        self.assertIn("fail-fast: false", self.text)
+
+    def test_each_slice_keeps_its_OWN_log(self):
+        """One artifact name for three jobs is three uploads racing for it."""
+        self.assertIn("name: sweep-${{ matrix.slice }}", self.text)
+
+    def test_the_report_CHECKS_COMPLETENESS_and_fails_on_it(self):
+        """Every slice green is not a clean night unless the slices covered
+        the table — the hazard this workflow's header has always named."""
+        self.assertIn("test/mutate.py --verify-slices logs/*/sweep.log",
+                      self.text)
+        self.assertIn("steps.complete.outputs.complete != 'yes'", self.text)
+        report = self.text[self.text.index("  report:"):]
+        self.assertIn("exit 1", report[report.index(
+            "an incomplete run is a FAILED run"):])
+
 
 # WHERE EACH SHIPPED TRIGGER IS SUPPOSED TO BE WIRED, and it is a decision
 # record rather than a list somebody maintains: the test below fails when a

@@ -20,6 +20,7 @@ interrupted run cannot leave the repo mutated.
 """
 import argparse
 import ast
+import collections
 import fcntl
 import json
 import os
@@ -107,6 +108,144 @@ def my_share(mutations):
     if total < 1 or not 0 <= index < total:
         return list(mutations)
     return list(mutations)[index::total]
+
+
+# THE OUTER CUT, for a sweep that no longer fits one machine's timeout (#51).
+#
+# The nightly ran 374 mutations across the two workers a macOS runner gets and
+# was cancelled at 300 minutes with 315 caught and nothing else wrong — it had
+# simply outgrown the job. `--slice K/N` sweeps the Kth of N strided parts, so
+# N runners can each take one; `my_share` then splits that slice across the
+# runner's own workers exactly as before.
+#
+# A FLAG THIS FILE OWNS, NOT AN ENV VAR SET OVER ITS HEAD. Setting SHARD from
+# outside makes a run believe it IS a worker: it sweeps a fraction and reports
+# clean. A slice is the same hazard on purpose — so every slice says exactly
+# which mutations it swept (SWEPT_MARK), and `--verify-slices` refuses unless
+# the slices together swept the whole table.
+SLICE_FLAG = "--slice"
+SWEPT_MARK = "SWEPT-MUTATIONS: "
+
+
+def requested_slice(argv):
+    """`(index, total)` from `--slice K/N`; `(0, 1)` — everything — when absent.
+
+    LOUD ON ANYTHING ELSE. `my_share` falls back to the whole list on a value
+    it cannot read, which is right for a variable only this file sets. A flag
+    a human types is different: `--slice 3/3` falling back to "everything"
+    would turn a three-runner matrix into three full sweeps that each time
+    out — the failure this flag exists to end — and `--slice 1-3` quietly
+    doing the same is worse. So a bad value exits 2 and says why.
+    """
+    values = []
+    for at, arg in enumerate(argv):
+        if arg == SLICE_FLAG:
+            values.append(argv[at + 1] if at + 1 < len(argv) else "")
+        elif arg.startswith(SLICE_FLAG + "="):
+            values.append(arg[len(SLICE_FLAG) + 1:])
+    if not values:
+        return 0, 1
+
+    def refuse(why):
+        sys.stderr.write("mutate.py: %s %s (want K/N with 0 <= K < N, e.g. "
+                         "--slice 0/3)\n" % (SLICE_FLAG, why))
+        raise SystemExit(2)
+
+    if len(values) > 1:
+        refuse("was given %d times" % len(values))
+    found = re.fullmatch(r"(\d+)/(\d+)", values[0])
+    if not found:
+        refuse("%r is not K/N" % values[0])
+    index, total = int(found.group(1)), int(found.group(2))
+    if total < 1 or index >= total:
+        refuse("%r is out of range" % values[0])
+    return index, total
+
+
+def my_slice(mutations, where):
+    """The slice `--slice` names. Strided, like `my_share`, and for the same
+    reason: neighbouring mutations tend to cost alike, so chunking would hand
+    one runner all the slow ones."""
+    index, total = where
+    return list(mutations)[index::total]
+
+
+def swept_record(where, share, names):
+    """The one line a worker prints once its whole share has been swept.
+
+    Printed AFTER the loop, never before it: a worker cancelled halfway prints
+    nothing, so its mutations count as unswept rather than as clean.
+    """
+    return SWEPT_MARK + json.dumps(
+        {"slice": "%d/%d" % where, "shard": share or "", "names": names},
+        sort_keys=True)
+
+
+def verify_slices(paths, mutations=None):
+    """Did the logs at `paths` sweep EVERY mutation in the table exactly once?
+
+    Returns 0 only when they did. This is the check that makes a sliced sweep
+    safe: without it, a slice that never ran — cancelled, its runner lost, its
+    artifact never uploaded, or a matrix that lists 0 and 1 of three — leaves
+    the remaining slices reporting clean about a fraction of the table.
+
+    A log that cannot be read is REPORTED, not skipped: "no record" and "could
+    not look" are different findings, and folding the second into the first
+    is how a missing slice would read as a missing mutation instead.
+    """
+    table = collections.Counter(
+        m[0] for m in (MUTATIONS if mutations is None else mutations))
+    swept = collections.Counter()
+    seen, problems = [], []
+    for path in paths:
+        try:
+            with open(path, errors="replace") as f:
+                lines = f.read().splitlines()
+        except OSError as e:
+            problems.append("could not read %s: %s" % (path, e))
+            continue
+        for line in lines:
+            at = line.find(SWEPT_MARK)
+            if at < 0:
+                continue
+            try:
+                record = json.loads(line[at + len(SWEPT_MARK):])
+                names = record["names"]
+            except (ValueError, KeyError, TypeError):
+                problems.append("unreadable record in %s: %s"
+                                % (path, line[at:][:120]))
+                continue
+            seen.append("slice %s shard %s (%d)" % (
+                record.get("slice", "?"), record.get("shard") or "-",
+                len(names)))
+            swept.update(names)
+    missing = sorted((table - swept).elements())
+    extra = sorted((swept - table).elements())
+    print("slices reporting: %s" % (", ".join(seen) or "NONE"))
+    print("swept %d of %d mutations" % (sum((swept & table).values()),
+                                         sum(table.values())))
+    for problem in problems:
+        print("  ! %s" % problem)
+    if missing:
+        print("NOT SWEPT by any slice (%d) — the run measured part of the "
+              "table, not all of it:" % len(missing))
+        for name in missing[:40]:
+            print("  - %s" % name)
+        if len(missing) > 40:
+            print("  ... and %d more" % (len(missing) - 40))
+    if extra:
+        # Swept twice, or swept under a name the table no longer has. Either
+        # way the slices were not cut from THIS table, so their verdicts are
+        # not a statement about it.
+        print("SWEPT MORE THAN THE TABLE HOLDS (%d) — overlapping slices, or "
+              "a log from a different revision:" % len(extra))
+        for name in extra[:40]:
+            print("  + %s" % name)
+    if missing or extra or problems:
+        print("SLICES INCOMPLETE: do not read this run as clean.")
+        return 1
+    print("Every mutation in the table was swept exactly once.")
+    return 0
 
 
 def worker_count():
@@ -1588,6 +1727,53 @@ MUTATIONS = [
      "what a sweep learned is thrown away. The next sweep runs the full suite "
      "for most mutations and the cache looks like it simply did not work — a "
      "performance bug that reads as the feature being useless"),
+
+    # #51: the sweep outgrew one runner and is now cut into slices across a
+    # CI matrix. Each of these is a way a sliced run sweeps the wrong part of
+    # the table — or the right part — and reports clean about all of it.
+    ("a slice is a PART of the table, not all of it", "test/mutate.py",
+     '    index, total = where\n    return list(mutations)[index::total]\n',
+     '    index, total = where\n    return list(mutations)\n',
+     "every runner in the matrix sweeps the whole table, so the nightly times "
+     "out three times over instead of once — the failure #51 was filed for"),
+
+    ("a bad --slice is REFUSED, never read as a slice", "test/mutate.py",
+     '    if total < 1 or index >= total:\n        refuse(',
+     '    if total < 1:\n        refuse(',
+     "`--slice 3/3` is accepted and sweeps an empty slice; a matrix typo "
+     "drops a third of the table without a word from the flag that took it"),
+
+    ("a MISSING slice fails the completeness check", "test/mutate.py",
+     '    if missing or extra or problems:\n',
+     '    if extra or problems:\n',
+     "a cancelled runner's slice simply goes unswept and the other slices' "
+     "clean verdicts read as a clean nightly — sweeping a fraction and "
+     "reporting clean, the hazard the workflow header has always named"),
+
+    ("OVERLAPPING slices fail the completeness check", "test/mutate.py",
+     '    if missing or extra or problems:\n',
+     '    if missing or problems:\n',
+     "slices cut for a different N, or a log from another revision, pass as "
+     "complete while sweeping some mutations twice and attributing verdicts "
+     "to a table they were not cut from"),
+
+    ("a worker records what IT swept, not the table", "test/mutate.py",
+     '    print(swept_record(where, share, [m[0] for m in mine]))\n',
+     '    print(swept_record(where, share, [m[0] for m in MUTATIONS]))\n',
+     "every worker claims the whole table, so one surviving slice satisfies "
+     "the completeness check by itself and a missing slice is never noticed"),
+
+    ("each slice keeps its OWN killer ledger", "test/mutate.py",
+     '    if index and where[1] > 1:\n',
+     '    if index and where[1] < 1:\n',
+     "two slices run on one machine write the same killers.N.json and replace "
+     "each other's ledger, so what one slice learned is lost to the next sweep"),
+
+    ("only slice ZERO runs the whole-table accounting", "test/mutate.py",
+     '    if slice_index or (share and not share.startswith("0/")):\n',
+     '    if share and not share.startswith("0/"):\n',
+     "every slice prints the whole-table accounting, three identical reports "
+     "of one set and three chances to read a repeat as a confirmation"),
 
     ("the accounting line's terms are DISJOINT", "test/mutate.py",
      '    only_excluded = len(everything & excluded - swept)\n'
@@ -4523,6 +4709,11 @@ def killers_path():
     """
     share = os.environ.get(SHARD)
     index = share.split("/", 1)[0] if share else None
+    # AND ONE PER SLICE. Slice 1's worker 0 is not slice 0's worker 0, and two
+    # slices run side by side on one machine would otherwise share a file.
+    where = requested_slice(sys.argv[1:])
+    if index and where[1] > 1:
+        index = "slice%dof%d.%s" % (where + (index,))
     name = "killers.%s.json" % index if index else "killers.json"
     return os.path.join(killers_dir(), name)
 
@@ -4845,7 +5036,7 @@ def red_suite_refusal(baseline):
     return "\n".join(said)
 
 
-def sweep_exit_code(crashed, survivors, share):
+def sweep_exit_code(crashed, survivors, share, slice_index=0):
     """The sweep's verdict, as a function, because as a branch it never ran.
 
     A CEILING, NOT A PASS. Thirteen mutations were killing their tests by
@@ -4911,7 +5102,9 @@ def sweep_exit_code(crashed, survivors, share):
     # worker owns it. Printed by every shard it would be eight identical
     # reports of the same set, and eight chances to read a repeat as a
     # confirmation.
-    if share and not share.startswith("0/"):
+    # And ONE SLICE: three runners each printing it would be the same repeat
+    # one level further out.
+    if slice_index or (share and not share.startswith("0/")):
         return 0
     return 1 if report_unaccounted() else 0
 
@@ -4924,6 +5117,15 @@ def main():
         ap.add_argument("--new", required=True)
         args = ap.parse_args()
         return probe(args.probe, args.old, args.new)
+    if "--verify-slices" in sys.argv:
+        ap = argparse.ArgumentParser(prog="mutate.py --verify-slices")
+        ap.add_argument("--verify-slices", nargs="+", required=True,
+                        metavar="LOG", help="every slice's sweep log")
+        return verify_slices(ap.parse_args().verify_slices)
+
+    # BEFORE THE COPY, so a bad --slice is refused in a second rather than
+    # after the tree has been copied once per worker.
+    where = requested_slice(sys.argv[1:])
 
     # ISOLATE FIRST. Everything below mutates source files, and until this
     # returns we are standing in a tree five other agents execute.
@@ -4931,12 +5133,20 @@ def main():
         return sweep_in_a_copy()
 
     _lock = sole_sweep()   # held for the life of the process
-    mine = my_share(MUTATIONS)
+    mine = my_share(my_slice(MUTATIONS, where))
     share = os.environ.get(SHARD)
+    # THE LOG SAYS WHICH PART IT MEASURED. A sliced run's banner that read
+    # like a whole one would make a log of a third of the table look like a
+    # report on all of it.
+    cut = []
+    if where[1] > 1:
+        cut.append("slice %d/%d" % where)
+    if share:
+        cut.append("shard %s" % share)
     print("Reverting %d shipped fixes%s; each must turn the suite red BY "
           "FAILING AN\nASSERTION. A crash is not a measurement.\n"
-          % (len(mine), "" if not share else " (shard %s of %d total)"
-             % (share, len(MUTATIONS))))
+          % (len(mine), "" if not cut else " (%s of %d total)"
+             % (", ".join(cut), len(MUTATIONS))))
     # THE CONTROL, taken once. Every verdict below is a diff against it, so a
     # suite that is already red cannot make every mutation look measured.
     #
@@ -5057,7 +5267,11 @@ def main():
     # it owns the accounting would discard seven-eighths of what the run
     # found — and the next sweep would look like the cache had not worked.
     save_killers(ledger)
-    return sweep_exit_code(crashed, survivors, share)
+    # REACHED ONLY BY A WORKER THAT WENT THROUGH ITS WHOLE SHARE. The red-suite
+    # refusal returns before this, and a cancelled worker never gets here —
+    # both leave their mutations out of the record, which is what they are.
+    print(swept_record(where, share, [m[0] for m in mine]))
+    return sweep_exit_code(crashed, survivors, share, where[0])
 
 
 if __name__ == "__main__":
