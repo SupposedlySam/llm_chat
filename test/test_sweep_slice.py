@@ -1,0 +1,327 @@
+"""`mutate.py --slice K/N`, and the check that makes a sliced sweep safe (#51).
+
+The nightly outgrew one runner: 374 mutations across the two workers a macOS
+runner gets, cancelled at 300 minutes with 315 caught and nothing else wrong.
+The fix is N runners each sweeping a slice — and the hazard of that fix is the
+one the workflow header has warned about since before it existed: a run that
+sweeps a fraction and reports clean. So the slices are only half of this;
+`--verify-slices` refusing an incomplete set is the other half, and the half
+these tests lean on hardest.
+"""
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import mutate  # noqa: E402
+
+
+def quietly(fn, *args, **kw):
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        got = fn(*args, **kw)
+    return got, buffer.getvalue()
+
+
+class RequestedSliceTest(unittest.TestCase):
+    def test_absent_means_the_WHOLE_table(self):
+        self.assertEqual(mutate.requested_slice([]), (0, 1))
+        self.assertEqual(mutate.requested_slice(["--other"]), (0, 1))
+
+    def test_both_spellings_are_read(self):
+        self.assertEqual(mutate.requested_slice(["--slice", "1/3"]), (1, 3))
+        self.assertEqual(mutate.requested_slice(["--slice=2/3"]), (2, 3))
+        self.assertEqual(mutate.requested_slice(["--slice", "0/1"]), (0, 1))
+
+    def test_a_BAD_slice_exits_2_and_never_means_everything(self):
+        """`my_share` falls back to the whole list on a value it cannot read.
+        A slice that did that would turn a three-runner matrix into three full
+        sweeps that each time out — the failure this flag exists to end."""
+        for argv in (["--slice", "3/3"], ["--slice", "0/0"],
+                     ["--slice", "1-3"], ["--slice", "-1/3"],
+                     ["--slice", ""], ["--slice"], ["--slice=a/b"],
+                     ["--slice", " 1/3"], ["--slice", "1/3", "--slice", "2/3"]):
+            with self.subTest(argv=argv):
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    with self.assertRaises(SystemExit) as stop:
+                        mutate.requested_slice(argv)
+                self.assertEqual(stop.exception.code, 2)
+                self.assertIn("--slice", err.getvalue())
+
+
+class SlicesPartitionTheTableTest(unittest.TestCase):
+    """Union is the table, and no mutation is in two slices — checked on the
+    REAL table and through the real per-worker split beneath it, at worker
+    counts both this laptop and the CI runner produce."""
+
+    def test_slices_are_DISJOINT_and_their_UNION_is_the_table(self):
+        table = [m[0] for m in mutate.MUTATIONS]
+        for total in (1, 2, 3, 5, len(table) + 2):
+            parts = [[m[0] for m in mutate.my_slice(mutate.MUTATIONS,
+                                                     (k, total))]
+                     for k in range(total)]
+            swept = [name for part in parts for name in part]
+            with self.subTest(total=total):
+                self.assertEqual(sorted(swept), sorted(table))
+                self.assertEqual(len(swept), len(set(swept)))
+
+    def test_a_slice_is_a_STRICT_part_when_cut(self):
+        """The union test alone is satisfied by every slice taking the whole
+        table on a one-slice cut; this is the direction that says it cuts."""
+        whole = len(mutate.MUTATIONS)
+        sizes = [len(mutate.my_slice(mutate.MUTATIONS, (k, 3)))
+                 for k in range(3)]
+        self.assertTrue(all(size < whole for size in sizes), sizes)
+        self.assertLessEqual(max(sizes) - min(sizes), 1, sizes)
+
+    def test_slice_then_shard_still_covers_everything_once(self):
+        saved = os.environ.get(mutate.SHARD)
+        self.addCleanup(lambda: os.environ.__setitem__(mutate.SHARD, saved)
+                        if saved is not None
+                        else os.environ.pop(mutate.SHARD, None))
+        for workers in (1, 2, 8):
+            swept = []
+            for k in range(3):
+                part = mutate.my_slice(mutate.MUTATIONS, (k, 3))
+                for w in range(workers):
+                    os.environ[mutate.SHARD] = "%d/%d" % (w, workers)
+                    swept.extend(m[0] for m in mutate.my_share(part))
+            with self.subTest(workers=workers):
+                self.assertEqual(sorted(swept),
+                                 sorted(m[0] for m in mutate.MUTATIONS))
+
+
+class VerifySlicesTest(unittest.TestCase):
+    """The completeness check. Every failure here is a run that WOULD have
+    read as clean while measuring only part of the table."""
+
+    TABLE = [("m%02d" % i, "f", "a", "b", "why") for i in range(10)]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def log(self, slices, total=3, workers=2, prefix="", extra=()):
+        """A log of the given slices, written the way the workers print."""
+        path = os.path.join(self.tmp.name, "log%d" % len(os.listdir(
+            self.tmp.name)))
+        lines = ["Reverting ... (slice ...)", "  ok m00 caught"]
+        saved = os.environ.get(mutate.SHARD)
+        try:
+            for k in slices:
+                part = mutate.my_slice(self.TABLE, (k, total))
+                for w in range(workers):
+                    share = "%d/%d" % (w, workers)
+                    os.environ[mutate.SHARD] = share
+                    names = [m[0] for m in mutate.my_share(part)]
+                    lines.append(prefix + mutate.swept_record(
+                        (k, total), share, names))
+        finally:
+            if saved is None:
+                os.environ.pop(mutate.SHARD, None)
+            else:
+                os.environ[mutate.SHARD] = saved
+        lines.extend(extra)
+        with open(path, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        return path
+
+    def verify(self, *paths):
+        return quietly(mutate.verify_slices, list(paths), self.TABLE)
+
+    def test_EVERY_slice_present_is_complete(self):
+        code, said = self.verify(self.log([0]), self.log([1]), self.log([2]))
+        self.assertEqual(code, 0, said)
+        self.assertIn("swept 10 of 10", said)
+
+    def test_a_MISSING_slice_is_refused_and_its_mutations_named(self):
+        """The cancelled runner, the lost artifact, the matrix listing two of
+        three: the slices that did run are clean, and that is exactly why the
+        run must not read as clean."""
+        code, said = self.verify(self.log([0]), self.log([2]))
+        self.assertEqual(code, 1)
+        self.assertIn("SLICES INCOMPLETE", said)
+        for name, *_ in mutate.my_slice(self.TABLE, (1, 3)):
+            self.assertIn("  - %s" % name, said)
+
+    def test_a_MISSING_shard_within_a_slice_is_refused(self):
+        """A worker that was cancelled mid-share never prints its record."""
+        path = self.log([0, 1, 2])
+        with open(path) as f:
+            kept = [line for line in f if '"shard": "1/2", "slice": "2/3"'
+                    not in line]
+        with open(path, "w") as f:
+            f.writelines(kept)
+        self.assertEqual(self.verify(path)[0], 1)
+
+    def test_OVERLAPPING_slices_are_refused(self):
+        """Slices cut for a different N, or one log passed twice, sweep some
+        mutations twice — they were not cut from this table."""
+        code, said = self.verify(self.log([0, 1, 2]), self.log([0]))
+        self.assertEqual(code, 1)
+        self.assertIn("SWEPT MORE THAN THE TABLE HOLDS", said)
+
+    def test_a_name_the_table_does_not_have_is_refused(self):
+        stray = mutate.swept_record((0, 1), "", ["not in the table"])
+        code, _ = self.verify(self.log([0, 1, 2], extra=[stray]))
+        self.assertEqual(code, 1)
+
+    def test_an_UNREADABLE_log_is_reported_not_skipped(self):
+        """"Could not look" is not "nothing there"."""
+        gone = os.path.join(self.tmp.name, "never-uploaded.log")
+        code, said = self.verify(self.log([0, 1, 2]), gone)
+        self.assertEqual(code, 1)
+        self.assertIn("could not read", said)
+
+    def test_a_CORRUPT_record_is_refused(self):
+        code, said = self.verify(self.log(
+            [0, 1, 2], extra=[mutate.SWEPT_MARK + "{not json"]))
+        self.assertEqual(code, 1)
+        self.assertIn("unreadable record", said)
+
+    def test_NO_records_at_all_is_refused(self):
+        """A run that refused to sweep — a red suite — prints no record."""
+        path = os.path.join(self.tmp.name, "refused.log")
+        with open(path, "w") as f:
+            f.write("REFUSING TO SWEEP: the suite is already red\n")
+        code, said = self.verify(path)
+        self.assertEqual(code, 1)
+        self.assertIn("slices reporting: NONE", said)
+
+    def test_a_TIMESTAMPED_ci_log_still_parses(self):
+        """A job log prefixes every line; the artifact does not."""
+        code, said = self.verify(self.log([0, 1, 2],
+                                          prefix="2026-12-14T08:06:05Z "))
+        self.assertEqual(code, 0, said)
+
+    def test_the_REAL_table_by_default(self):
+        names = [m[0] for m in mutate.MUTATIONS]
+        path = os.path.join(self.tmp.name, "whole.log")
+        with open(path, "w") as f:
+            f.write(mutate.swept_record((0, 1), "0/1", names) + "\n")
+        self.assertEqual(quietly(mutate.verify_slices, [path])[0], 0)
+
+
+class SliceReachesTheWorkerTest(unittest.TestCase):
+    """The flag has to arrive where the sweeping happens, and the worker has
+    to say what it swept — both through main(), the path the nightly runs."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        os.makedirs(os.path.join(self.tmp.name, "test"))
+        with open(os.path.join(self.tmp.name, "f.py"), "w") as f:
+            f.write("".join("anchor%02d\n" % i for i in range(12)))
+        self.table = [("m%02d" % i, "f.py", "anchor%02d\n" % i, "x\n", "why")
+                      for i in range(12)]
+        patched = {
+            "MUTATIONS": self.table, "ROOT": self.tmp.name,
+            "sole_sweep": lambda: None,
+            "run_suite": lambda: (True, 0, 0, [], ""),
+            "sweep_verdict": lambda *a: ("caught", "measured"),
+            "report_unaccounted": lambda: False,
+        }
+        for name, value in patched.items():
+            self.addCleanup(setattr, mutate, name, getattr(mutate, name))
+            setattr(mutate, name, value)
+        env = {mutate.IN_COPY: "1", mutate.SHARD: "1/2",
+               mutate.LIVE_ROOT: self.tmp.name}
+        for key, value in env.items():
+            saved = os.environ.get(key)
+            self.addCleanup(lambda k=key, v=saved: os.environ.__setitem__(k, v)
+                            if v is not None else os.environ.pop(k, None))
+            os.environ[key] = value
+        self.addCleanup(setattr, sys, "argv", sys.argv)
+
+    def test_a_worker_sweeps_its_slice_of_its_share_and_SAYS_SO(self):
+        sys.argv = ["mutate.py", "--slice", "2/3"]
+        code, said = quietly(mutate.main)
+        self.assertEqual(code, 0, said)
+        expected = [m[0] for m in self.table[2::3][1::2]]
+        self.assertIn("Reverting %d shipped fixes (slice 2/3, shard 1/2 of "
+                      "12 total)" % len(expected), said)
+        records = [json.loads(line[len(mutate.SWEPT_MARK):])
+                   for line in said.splitlines()
+                   if line.startswith(mutate.SWEPT_MARK)]
+        self.assertEqual(records, [{"names": expected, "shard": "1/2",
+                                    "slice": "2/3"}])
+
+    def test_a_REFUSED_sweep_records_nothing(self):
+        """A red baseline measures nothing, so it must not count as swept."""
+        mutate.run_suite = lambda: (False, 1, 0, ["t.C.test_x"], "")
+        sys.argv = ["mutate.py", "--slice", "0/3"]
+        code, said = quietly(mutate.main)
+        self.assertEqual(code, 1)
+        self.assertNotIn(mutate.SWEPT_MARK, said)
+
+    def test_a_BAD_slice_is_refused_before_any_copy_is_made(self):
+        os.environ.pop(mutate.IN_COPY)
+        self.addCleanup(setattr, mutate, "sweep_in_a_copy",
+                        mutate.sweep_in_a_copy)
+        copied = []
+        mutate.sweep_in_a_copy = lambda: copied.append(True) or 0
+        sys.argv = ["mutate.py", "--slice", "3/3"]
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as stop:
+                mutate.main()
+        self.assertEqual(stop.exception.code, 2)
+        self.assertEqual(copied, [])
+
+    def test_the_parent_hands_the_slice_to_every_worker(self):
+        """`sweep_in_a_copy` passes its own argv tail on. Pinned, because a
+        worker that never saw --slice sweeps the whole table and the nightly
+        is back to timing out — three times over."""
+        os.environ.pop(mutate.IN_COPY)
+        spawned = []
+
+        class Fake:
+            @staticmethod
+            def run(argv, **kw):
+                os.makedirs(argv[-1], exist_ok=True)
+                return type("Done", (), {"returncode": 0, "stderr": ""})()
+
+            @staticmethod
+            def Popen(argv, **kw):
+                spawned.append(argv)
+                return type("Child", (), {"wait": lambda self: 0})()
+
+        for name, value in (("subprocess", Fake), ("worker_count", lambda: 2)):
+            self.addCleanup(setattr, mutate, name, getattr(mutate, name))
+            setattr(mutate, name, value)
+        sys.argv = ["mutate.py", "--slice", "1/3"]
+        quietly(mutate.main)
+        self.assertEqual(len(spawned), 2)
+        for argv in spawned:
+            self.assertEqual(argv[-2:], ["--slice", "1/3"])
+
+    def test_only_slice_ZERO_owns_the_accounting(self):
+        seen = []
+        mutate.report_unaccounted = lambda: seen.append(True) or False
+        os.environ[mutate.SHARD] = "0/2"
+        for k in (1, 2, 0):
+            sys.argv = ["mutate.py", "--slice", "%d/3" % k]
+            quietly(mutate.main)
+        self.assertEqual(len(seen), 1,
+                         "the whole-table accounting ran in %d slices"
+                         % len(seen))
+
+    def test_each_slice_keeps_its_OWN_killer_ledger(self):
+        os.environ[mutate.SHARD] = "0/2"
+        paths = set()
+        for k in range(3):
+            sys.argv = ["mutate.py", "--slice", "%d/3" % k]
+            paths.add(os.path.basename(mutate.killers_path()))
+        self.assertEqual(paths, {"killers.slice0of3.0.json",
+                                 "killers.slice1of3.0.json",
+                                 "killers.slice2of3.0.json"})
+        sys.argv = ["mutate.py"]
+        self.assertEqual(os.path.basename(mutate.killers_path()),
+                         "killers.0.json")
+
+
+if __name__ == "__main__":
+    unittest.main()

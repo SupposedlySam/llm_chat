@@ -1,4 +1,4 @@
-# The mutation sweep, moved OFF the interactive path.
+# The mutation sweep, moved OFF the interactive path, and cut into slices so it fits a runner.
 #
 # The sweep reverts fixes this project actually shipped, one at a time, and re-runs the whole
 # suite against each to see which assertions actually notice. It is the only instrument here for
@@ -6,7 +6,7 @@
 # which is the exact false comfort a coverage number invites.
 #
 # It used to run on the commit gate, and verify.yaml justified that with "2.4s, measured". The
-# table has since grown past 230 mutations; each one re-runs a ~90s suite, and even self-sharded
+# table has since grown past 380 mutations; each one re-runs a ~90s suite, and even self-sharded
 # across eight workers it does not finish inside a ten-minute window. It became the single largest
 # cost of touching anything under bin/, test/ or triggers/ — and it gates nothing anybody is
 # waiting on. A gate expensive enough to get worked around is worse than a scheduled job that is
@@ -24,11 +24,32 @@
 # Mac, and a nightly that fails for platform reasons rather than coverage reasons is a nightly
 # people learn to ignore — which costs more than not having one.
 #
-# WHY NO OUTER SHARD MATRIX. mutate.py shards itself, across `min(8, cpus - 1)` workers, each in
-# its own throwaway copy, and it sets LLM_CHAT_SWEEP_SHARD on the workers it spawns. Setting that
-# variable from outside would make the run believe it IS a worker and sweep a fraction while
-# reporting clean — the failure mode game_loop's own sweep workflow calls out. If this outgrows
-# the timeout, the fix is a shard flag mutate.py owns, not an env var set over its head.
+# HOW THE WORK IS CUT, two levels, each owned by mutate.py:
+#
+#   1. SLICES, across this matrix (#51). `mutate.py --slice K/N` sweeps every Nth mutation from K.
+#      One runner stopped being enough: a macOS runner gets two workers, the last single-job pass
+#      took 4h22m, and from Dec 9 every night was cancelled at the 300-minute timeout — still
+#      steadily reporting `caught`, with nothing hung or survived, just not finished. Three slices
+#      put about 128 mutations on each runner, about two hours.
+#   2. SHARDS, inside each runner. mutate.py splits its slice across `min(8, cpus - 1)` workers,
+#      each in its own throwaway copy, and sets LLM_CHAT_SWEEP_SHARD on the workers it spawns.
+#      Never set that variable from here: it would make the run believe it IS a worker and sweep a
+#      fraction while reporting clean — the failure mode game_loop's own sweep workflow calls out.
+#      The slice flag is the outer lever for exactly that reason; it is one mutate.py validates
+#      (a bad K/N exits 2, never "sweep everything") and records.
+#
+# COMPLETENESS IS WHAT A SLICED RUN CAN GET WRONG, so it is checked, not assumed. Slicing
+# reintroduces that same hazard one level out: a slice whose runner was cancelled, lost, or left
+# out of the matrix leaves the others reporting clean about part of the table. So every worker
+# prints a SWEPT-MUTATIONS line naming exactly what it swept, only once it has swept all of it,
+# and the report job runs `mutate.py --verify-slices` over every slice's log: unless the slices
+# together swept the whole table exactly once, the run fails and says which mutations went
+# unmeasured. SLICES below and the matrix list must agree; a mismatch is caught there, and
+# test_wiring checks them against each other at commit time.
+#
+# THE KILLER LEDGER is per slice AND per worker (killers.sliceKofN.W.json), so slices run side by
+# side on one machine do not overwrite each other. On a runner it is thrown away with the runner,
+# which costs time, never correctness.
 name: mutation sweep (nightly)
 
 on:
@@ -50,9 +71,18 @@ concurrency:
 
 jobs:
   sweep:
-    name: sweep
+    name: sweep slice ${{ matrix.slice }}
     runs-on: macos-latest
     timeout-minutes: 300
+    env:
+      # HOW MANY SLICES. Must equal the length of `matrix.slice` below.
+      SLICES: "3"
+    strategy:
+      # Every slice runs to its own end. One red slice cancelling the others would turn one
+      # finding into an incomplete run, and the report would then be about the wrong thing.
+      fail-fast: false
+      matrix:
+        slice: [0, 1, 2]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -66,13 +96,13 @@ jobs:
       - name: run the sweep
         run: |
           set -o pipefail
-          python3 test/mutate.py 2>&1 | tee sweep.log
+          python3 test/mutate.py --slice "${{ matrix.slice }}/$SLICES" 2>&1 | tee sweep.log
 
       - name: keep the log either way
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sweep
+          name: sweep-${{ matrix.slice }}
           path: sweep.log
           retention-days: 14
 
@@ -82,18 +112,38 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
+      # The table the logs are checked against: same commit as the sweep.
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - uses: actions/download-artifact@v4
         with:
           path: logs
+
+      - name: did the slices together sweep the WHOLE table
+        id: complete
+        run: |
+          # The glob is passed even when it matches nothing: --verify-slices then reports the
+          # path as unreadable, which is the honest answer to "there were no logs".
+          if python3 test/mutate.py --verify-slices logs/*/sweep.log > completeness.txt 2>&1; then
+            echo "complete=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "complete=no" >> "$GITHUB_OUTPUT"
+          fi
+          cat completeness.txt
 
       - name: open ONE issue, and only if none is open
         # A nightly that opens an issue every night is a nightly nobody reads. One open issue at a
         # time: while it stands, later failures are visible in this workflow's own run history,
         # and closing it is what re-arms the report.
-        if: needs.sweep.result != 'success'
+        if: needs.sweep.result != 'success' || steps.complete.outputs.complete != 'yes'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          COMPLETE: ${{ steps.complete.outputs.complete }}
         run: |
           set -euo pipefail
           # The label has to exist before it can be filtered on or applied, and a fresh clone has
@@ -123,6 +173,9 @@ jobs:
           # red — nothing had been measured at all, and the one test at fault
           # was named in the log the report did not grep. A reader went looking
           # for an undefended behaviour that did not exist.
+          #
+          # Every slice's log is read together: a finding in any slice is a
+          # finding about the run.
           log=$(cat logs/*/sweep.log 2>/dev/null || true)
 
           if printf '%s' "$log" | grep -q 'DID NOT FINISH'; then
@@ -153,11 +206,18 @@ jobs:
             verdicts=$(printf '%s' "$log" \
               | grep -hE 'SURVIVED|CRASHED|mutation\(s\)|ceiling' \
               | sort -u | head -40)
+          elif [ "$COMPLETE" != "yes" ]; then
+            # A SLICE THAT NEVER FINISHED, named rather than guessed at. A
+            # slice cancelled at its timeout prints no verdict and no record,
+            # so before the completeness check this landed in the UNKNOWN
+            # branch below; now it says which mutations went unmeasured.
+            title="mutation sweep: the slices did not sweep the whole table"
+            lead="At least one slice did not finish — it timed out, its runner was lost, or it is missing from the matrix — so part of the table was never measured. What the other slices report is about the part they swept, not about the whole. The completeness check below names what is missing."
+            verdicts=$(printf '%s' "$log" | tail -20)
           else
             # NAMED AS UNKNOWN rather than folded into whichever branch reads
-            # best. A timeout, a runner failure or a crash before the first
-            # verdict all land here, and none of them is a statement about
-            # coverage.
+            # best. A runner failure or a crash before the first verdict lands
+            # here, and none of them is a statement about coverage.
             title="mutation sweep: the job failed before reaching a verdict"
             lead="The sweep produced no verdict line of any kind, so WHY it failed is not established here — a timeout, a runner failure, or a crash before the first mutation all look like this. Read the run before assuming a coverage finding."
             verdicts=$(printf '%s' "$log" | tail -40)
@@ -179,6 +239,16 @@ jobs:
               echo "(the log was empty or missing — see the run)"
             fi
             echo '```'
+            # ALWAYS, when incomplete — even under a SURVIVED title. A finding
+            # in one slice does not make the other slices' silence clean.
+            if [ "$COMPLETE" != "yes" ]; then
+              echo
+              echo "Not every mutation was swept:"
+              echo
+              echo '```'
+              head -60 completeness.txt 2>/dev/null || echo "(the completeness check left no output)"
+              echo '```'
+            fi
             echo
             echo "Opened by \`.github/workflows/mutation-sweep.yml\`. While this stays open no"
             echo "further issues are filed, so close it once the sweep is clean again."
@@ -188,3 +258,11 @@ jobs:
             --title "$title" \
             --label mutation-sweep \
             --body-file body.md
+
+      - name: an incomplete run is a FAILED run
+        # Last, so the issue above is filed first. Every slice can come back green and this still
+        # fails: green slices that did not cover the table are not a clean night.
+        if: steps.complete.outputs.complete != 'yes'
+        run: |
+          echo "the slices did not sweep the whole table; see the completeness check above."
+          exit 1
