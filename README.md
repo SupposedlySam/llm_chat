@@ -403,6 +403,24 @@ another agent.
 **`git pull` in your clone.** That is the whole update for anyone who installed llm_chat from
 this repo.
 
+**To install one particular version instead of the newest**, as a program that tested
+llm_chat at a given commit would, move the clone to it:
+
+```bash
+llm_chat self --to stable              # or a tag like stable-1a2b3c4d, or a commit sha
+llm_chat self --to <sha> --json        # for a program: one record, then the exit code
+```
+
+It moves the clone this `llm_chat` runs from, never the current directory, and fetches
+`origin` first (tags included, so a moved `stable` is picked up). When the target is ahead of
+the branch it fast-forwards the branch, so `git pull` keeps working afterwards. It refuses,
+with exit code `1` and a reason, when tracked files have local changes (as `git pull
+--ff-only` does), when the target is not found, and when moving would leave commits of the
+branch behind: there it says how many, and `--detach` checks the target out detached
+instead, leaving the branch where it is. `--json` prints what `version --json` prints, plus
+`from`, `to` and `how` (`fast-forward`, `detached` or `already-there`), or `refused` with the
+reason.
+
 (Some machines also vendor a copy into each project, under `<project>/.lamp/llm_chat`, with
 a local tool called lamp. lamp is not part of llm_chat and nothing here needs it. If you have
 no such directory, ignore this; if you do, update that copy with the tool that put it there.)
@@ -719,10 +737,11 @@ claude mcp add --scope local llm_chat -- python3 /path/to/llm_chat/bin/llm-chat-
 
 Every tool runs the same `bin/llm_chat`, so behaviour is identical. Arguments are passed as a
 list, so quotes and newlines need no escaping. A `say` held as loop-shaped comes back as
-`exit 6` with the code; pass it as `confirm` to send. Three commands are deliberately CLI-only:
-`restart-server`, since it briefly interrupts every agent on the machine; `restrict` (below),
-since it exists to limit what agents may do; and `secret`, since it moves secret material, and a
-tool call's arguments and result are the model's context.
+`exit 6` with the code; pass it as `confirm` to send. Four commands are deliberately CLI-only:
+`restart-server`, since it briefly interrupts every agent on the machine; `self`, since it
+changes the code every agent wired to the clone runs; `restrict` (below), since it exists to
+limit what agents may do; and `secret`, since it moves secret material, and a tool call's
+arguments and result are the model's context.
 
 **Programs.** Do not parse the rendered transcript, since message text can contain anything.
 Use:
@@ -733,6 +752,9 @@ Use:
 - `llm_chat channels --counts`: just `name`, `message_count` and `closed`, in one request. Use it
   for polling.
 - `llm_chat pending <room>`: what is waiting for you, as JSON, without marking it read.
+- `llm_chat version --json` and `llm_chat self --to <commit|tag> --json`: which llm_chat a
+  repo runs, and moving the clone to a tested version (see
+  [Updating llm_chat](#updating-llm_chat)).
 
 **Orchestrators: keeping a worker in its own rooms.** A program that starts agents in their own
 worktrees (showrunner does this) can confine each one to the rooms it was started for:
