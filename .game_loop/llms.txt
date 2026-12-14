@@ -277,6 +277,8 @@ reduces the damage, it does not remove the class.
   own code, that is a config question for the human, not a reason to retry.
   Outward `gh` writes from the shell take the same hatch (`authorize --path "gh issue comment"`),
   every one in a command, not the first; a repo you own can stand them in `gh_standing_writes`.
+  `rm -rf` under a mandate takes `authorize --path rm-rf`, or stands inside the directories the
+  human named in `rm_rf_standing_roots` (every target inside one; nothing computed at run time).
 - **Writes outside this repo are denied — by a guard that reads your COMMAND TEXT, not your intent.**
   It sees the Write/Edit/NotebookEdit tools by name, every redirect form in the shell grammar that
   creates or truncates a file, and a NAMED set of write-capable verbs (`rm`, `mv`, `cp`, `tee`, `dd`,

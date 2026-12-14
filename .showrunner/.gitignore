@@ -51,3 +51,8 @@ crawler-waker-owner
 # body-files.json: showrunner runtime state (absolute paths to brief files) that its
 # install.sh does not yet ignore; reported to showrunner's owner 2026-12-08.
 body-files.json
+
+# showrunner runtime state and the tool itself, added by install.sh. Present on a
+# fresh install and topped up on every upgrade, because a rule that only lands when the
+# file is first created never reaches anybody who already had the tool.
+reach-told.json

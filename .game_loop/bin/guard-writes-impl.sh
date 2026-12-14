@@ -233,7 +233,8 @@ CONFIG_MERGED='{}'   # set BEFORE the computation: the line below exports the wh
 CONFIG_MERGED=$(CONFIG_F="$CONFIG_F" python3 -c '
 import io, json, os
 UNION_KEYS = {"read_roots", "allow_write_roots", "deploy_verbs", "generated_globs",
-              "mcp_read_only_tools", "mcp_standing_writes", "mcp_trusted_servers"}
+              "mcp_read_only_tools", "mcp_standing_writes", "mcp_trusted_servers",
+              "rm_rf_standing_roots"}
 
 
 def merge(base, over):
@@ -1147,56 +1148,57 @@ print("yes" if m.get("active") and m.get("text") and not m.get("parked") else ""
         # probing the eleven spellings rather than by reading my own pattern — it passed the four
         # I had in mind and failed the fifth. Matched against scan_cmd, so a commit message that
         # merely WRITES ABOUT rm -rf is not a command that runs one.
-        _gl_rmrf=$(SCAN="$scan_cmd" python3 -c '
-import os, shlex, sys
-scan = os.environ["SCAN"]
-# TOKENISE FIRST, THEN SPLIT (#83). Splitting on shell operators BEFORE tokenising tears a quoted
-# string apart: a grep whose SEARCH PATTERN contains the verb, with alternation bars in it, split
-# into pieces and left the verb sitting in command position — so a READ-ONLY grep for this very
-# guard was refused. The first thing anyone does with a new guard is grep for it. guard-sdb.sh
-# already carries this lesson in its header: writing ABOUT a verb is not running it.
-#
-# It reproduced on me while I was FIXING it: the patch command carrying this comment was itself
-# refused, because a heredoc fed to an interpreter is kept for scanning and rightly so.
+        # THE READER LIVES IN _gl_impl (rmrf_door), with the reasons it reads as it does, where the
+        # unit tests and the mutation sweep can reach it: tokenise first and split second (#83), both
+        # flags in any spelling, and each target judged against `rm_rf_standing_roots`. Empty output
+        # means no recursive+force delete is in this command at all.
+        _gl_rmrf=$(CMD="$scan_cmd" CONFIG_MERGED="$CONFIG_MERGED" CODE_DIR="$CODE_DIR" \
+                   GAMELOOP_DIR="$GAMELOOP_DIR" REPO_REAL="$REPO_REAL" python3 -B - "$payload" <<'PY' 2>/dev/null
+import json, os, sys
+sys.path.insert(0, os.path.join(os.environ["CODE_DIR"], "bin"))
+import _gl_impl as gl
 try:
-    lex = shlex.shlex(scan, posix=True, punctuation_chars=True)
-    lex.whitespace_split = True
-    toks = list(lex)
+    cfg = json.loads(os.environ.get("CONFIG_MERGED") or "{}")
 except ValueError:
-    sys.exit(0)          # unbalanced quotes: say nothing rather than guess at a command
-OPS = {";", "&", "&&", "|", "||", "(", ")"}
-PREFIX = {"sudo", "env", "time", "nohup", "command", "exec"}
-at_start, i, hit = True, 0, ""
-while i < len(toks):
-    t = toks[i]
-    if t in OPS:
-        at_start = True
-        i += 1
-        continue
-    if at_start and os.path.basename(t) in PREFIX:
-        i += 1
-        continue
-    if at_start and os.path.basename(t) == "rm":
-        rec = force = False
-        j = i + 1
-        while j < len(toks) and toks[j] not in OPS:
-            o = toks[j]
-            if o.startswith("--"):
-                rec = rec or o == "--recursive"
-                force = force or o == "--force"
-            elif o.startswith("-") and len(o) > 1:
-                rec = rec or "r" in o or "R" in o
-                force = force or "f" in o
-            j += 1
-        if rec and force:
-            hit = "yes"
-        i = j
-        continue
-    at_start = False
-    i += 1
-if hit:
-    sys.stdout.write(hit)
-' 2>/dev/null)
+    cfg = {}
+try:
+    cwd = json.loads(sys.argv[1]).get("cwd") or os.environ["REPO_REAL"]
+except (ValueError, AttributeError):
+    cwd = os.environ["REPO_REAL"]
+home = os.environ["GAMELOOP_DIR"]
+door = gl.rmrf_door(os.environ.get("CMD", ""), cwd, cfg, os.path.dirname(home), home)
+if door["deletes"]:
+    print(json.dumps(door))
+PY
+)
+        _gl_rmrf_standing=""
+        if [ -n "$_gl_rmrf" ]; then
+          _gl_rmrf_standing=$(GL_DOOR="$_gl_rmrf" python3 -c 'import json,os
+print("yes" if json.loads(os.environ["GL_DOOR"])["standing"] else "")' 2>/dev/null)
+        fi
+        if [ -n "$_gl_rmrf_standing" ]; then
+          # STANDING DELETES ARE LOGGED LIKE A SPEND, as standing_gh_write is: "allowed by standing
+          # policy" and "never ran" must stay distinguishable afterwards, and the record names each
+          # target and the root that covered it, so an audit can review the policy, not only count it.
+          GL_DOOR="$_gl_rmrf" GAMELOOP_DIR="$GAMELOOP_DIR" SID="$SID" CMD="$scan_cmd" python3 -c '
+import datetime, json, os, sys
+d = json.loads(os.environ["GL_DOOR"])
+rec = {"t": datetime.datetime.now().isoformat(timespec="seconds")}
+if os.environ.get("SID"):
+    rec["sid"] = os.environ["SID"][:8]
+rec.update({"kind": "standing_rmrf", "command": os.environ.get("CMD", "")[:200],
+            "targets": [{"path": t["path"], "root": t["root"]}
+                        for x in d["deletes"] for t in x["targets"]]})
+try:
+    with open(os.path.join(os.environ["GAMELOOP_DIR"], "log.jsonl"), "a") as f:
+        f.write(json.dumps(rec) + "\n")
+except OSError:
+    pass
+for x in d["deletes"]:
+    for t in x["targets"]:
+        sys.stderr.write("rm -rf: %s allowed by rm_rf_standing_roots (%s)\n" % (t["path"], t["root"]))'
+          _gl_rmrf=""
+        fi
         _gl_rmrf_auth=""
         if [ -n "$_gl_rmrf" ]; then
           _gl_rmrf_auth=$(consume_named_hatch "rm-rf" "rm-rf" "authorized_rmrf" "$scan_cmd")
@@ -1206,7 +1208,24 @@ if hit:
                     "$(printf '%s\n' "$_gl_rmrf_auth" | sed -n '2p')" \
                     "$(printf '%s\n' "$_gl_rmrf_auth" | sed -n '3p')")"
         elif [ -n "$_gl_rmrf" ]; then
+          _gl_rmrf_report=$(GL_DOOR="$_gl_rmrf" python3 -c '
+import json, os
+d = json.loads(os.environ["GL_DOOR"])
+for x in d["deletes"]:
+    if not x["targets"]:
+        print("  NOT COVERED (no target named)")
+    for t in x["targets"]:
+        if t["root"]:
+            print("  covered     %s (rm_rf_standing_roots: %s)" % (t["path"], t["root"]))
+        else:
+            print("  NOT COVERED %s (%s)" % (t["path"], t["why"]))
+if d["policy_errors"]:
+    print("")
+    print("rm_rf_standing_roots IS SET AND REFUSED WHOLE, so none of it applies:")
+    for e in d["policy_errors"]:
+        print("  - " + e)' 2>/dev/null)
           deny "BLOCKED: \`rm\` with recursive+force, while a MANDATE is live.
+$_gl_rmrf_report
 
 This is not a judgement about the delete. It is that an interactive approval is the one hazard in
 an unattended run that fails SILENT — no timeout, no log line, and the watchdog cannot answer it,
@@ -1225,6 +1244,12 @@ If the delete genuinely has to happen this way, say so on the record:
 One grant buys one recursive delete, and the spend is logged with the command. Run the authorize as
 its OWN call: this gate fires before any part of a command runs, so authorize-then-rm in one command
 is refused as a whole and the hatch is never granted.
+
+CLEANUP OF WHAT THE RUN ITSELF CREATES can stand instead, once a human has said so: in
+.game_loop/config.local.json, \"rm_rf_standing_roots\": [\".worktrees/\", \"build/\", ...]. A delete
+runs when EVERY target lies at or inside one root; relative roots are relative to the project root.
+A target built at run time (\$, a backtick, a brace), or relative after a cd in the same command, is
+never covered. Roots reaching /, home, the project root, .git or the game_loop home refuse the key.
 
 WHAT THIS CANNOT SEE (INV6): a delete inside a script, a python3 -c shutil.rmtree, or any MCP tool.
 It reads the Bash command string only. This covers an observed failure, never the class — the full

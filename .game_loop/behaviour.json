@@ -1037,6 +1037,15 @@
       "change": "The status block SessionStart injects now carries a brief COVERAGE: each rail's headline line and every line with ⚠, then a pointer to `game_loop status`. `status` run by hand prints the full block, unchanged in content. Four headlines were reworded so each is a whole sentence (writes, mcp, spawn x2), and the trusted-server ⚠ line now names the servers itself.",
       "consequence": "Each session start and compaction carries about 1KB of coverage instead of about 8KB. The continuation prose, the per-claim detail and the 'NONE of this sees' lines are no longer in the injected context; an agent gets them from `game_loop status`. A tool matching the old wording of those four lines will not find it.",
       "why_it_qualifies": "what every session is told at start changes, and status wording a reader may match on changed. Reported in #158."
+    },
+    {
+      "seq": 112,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "guard-writes rm -rf under a mandate",
+      "change": "A new config key, `rm_rf_standing_roots` (config.local.json or the machine-wide config.json; the layers add up), names directories where `rm` with recursive+force runs under a live mandate without the one-use `authorize --path rm-rf` hatch. Every target must lie at or inside one root; anything computed at run time ($, backtick, brace, ~user, a relative path after a cd, a `..` after a glob) is not covered. A root that could reach /, home, the project root, .git or the game_loop home refuses the whole key. Allowed deletes are logged as `standing_rmrf`. The refusal now lists each target as covered or NOT COVERED and names the key; `status` shows the roots or why they were refused.",
+      "consequence": "Nothing changes until the key is set: with it unset every recursive delete under a mandate is refused exactly as before, and its refusal gains a per-target report and a paragraph naming the key. Once set by a human, Crawlers and later sessions that read the same game_loop home stop needing a grant for cleanup inside those directories.",
+      "why_it_qualifies": "a new standing allowance that loosens a gate, and the rm -rf refusal's wording changed. Requested by a consumer's owner on behalf of their human, 2026-12-13."
     }
   ],
   "schema": 1

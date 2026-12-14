@@ -1,5 +1,18 @@
 {
   "hooks": {
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.game_loop/bin/game_loop remindhook",
+            "statusMessage": "game_loop: any reminder due?",
+            "timeout": 10,
+            "type": "command"
+          }
+        ],
+        "matcher": ".*"
+      }
+    ],
     "PreToolUse": [
       {
         "hooks": [
@@ -65,7 +78,7 @@
             "type": "command"
           }
         ],
-        "matcher": "Write|Edit|NotebookEdit|Bash|TodoWrite"
+        "matcher": "Write|Edit|NotebookEdit|Bash|TodoWrite|Read"
       },
       {
         "hooks": [
@@ -90,15 +103,15 @@
         "matcher": "CronCreate"
       },
       {
-        "matcher": "Bash|Write|Edit|NotebookEdit|mcp__.*",
         "hooks": [
           {
-            "type": "command",
             "command": "\"$CLAUDE_PROJECT_DIR\"/.game_loop/bin/game_loop remindhook",
+            "statusMessage": "game_loop: any reminder due?",
             "timeout": 10,
-            "statusMessage": "game_loop: any reminder due?"
+            "type": "command"
           }
-        ]
+        ],
+        "matcher": "Bash|Write|Edit|NotebookEdit|mcp__.*"
       }
     ],
     "SessionStart": [
@@ -188,23 +201,10 @@
       {
         "hooks": [
           {
-            "type": "command",
             "command": "\"$CLAUDE_PROJECT_DIR\"/.game_loop/bin/game_loop remindhook",
+            "statusMessage": "game_loop: any reminder due?",
             "timeout": 10,
-            "statusMessage": "game_loop: any reminder due?"
-          }
-        ]
-      }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": ".*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.game_loop/bin/game_loop remindhook",
-            "timeout": 10,
-            "statusMessage": "game_loop: any reminder due?"
+            "type": "command"
           }
         ]
       }
@@ -213,10 +213,10 @@
       {
         "hooks": [
           {
-            "type": "command",
             "command": "\"$CLAUDE_PROJECT_DIR\"/.game_loop/bin/game_loop remindhook",
+            "statusMessage": "game_loop: any reminder due?",
             "timeout": 10,
-            "statusMessage": "game_loop: any reminder due?"
+            "type": "command"
           }
         ]
       }

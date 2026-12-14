@@ -58,13 +58,36 @@ except Exception:
     pass
 ' 2>/dev/null)" || sess=""
 fi
+# THE SOURCE, so a compaction gets the compact greeting (#133): startup, resume, clear or compact.
+# Passed as given; `whoami` decides what each means, and anything it does not know, or nothing,
+# gets the startup greeting.
+src=""
+if [ -n "$payload" ]; then
+  src="$(printf '%s' "$payload" | python3 -c '
+import json, sys
+try:
+    print((json.load(sys.stdin).get("source") or "").strip())
+except Exception:
+    pass
+' 2>/dev/null)" || src=""
+fi
 [ -z "$sess" ] && sess="${CLAUDE_SESSION_ID:-}"
 [ -z "$sess" ] && sess="${SHOWRUNNER_SESSION:-}"
 
 set -- whoami
 [ -n "$sess" ] && set -- whoami --session "$sess"
 
-if ! out="$("$SR" "$@" 2>&1)"; then
+# A PINNED BINARY OLDER THAN --source refuses the flag, and that must cost the compact shape, not
+# the announcement: on a refusal this asks once more without it and gets the startup greeting.
+rc=1
+if [ -n "$src" ]; then
+  out="$("$SR" "$@" --source "$src" 2>&1)" && rc=0
+fi
+if [ "$rc" -ne 0 ]; then
+  out="$("$SR" "$@" 2>&1)" && rc=0
+fi
+
+if [ "$rc" -ne 0 ]; then
   out="showrunner: COULD NOT SAY WHAT THIS SESSION IS — \`$SR whoami\` exited non-zero. This
 session was told nothing about what it is or what it may not do, which is the state in which 42
 raw dispatches went unnoticed in one real run. First line of what it said:

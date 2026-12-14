@@ -38,6 +38,7 @@ import ast
 import argparse
 import collections
 import datetime
+import fnmatch
 import hashlib
 import json
 import os
@@ -468,7 +469,7 @@ CONFIG_LAYERS = (CONFIG_GLOBAL_F, CONFIG_F, CONFIG_LOCAL_F)
 # still override a machine-wide scalar.
 CONFIG_UNION_KEYS = frozenset({"read_roots", "allow_write_roots", "deploy_verbs",
                                "generated_globs", "mcp_read_only_tools", "mcp_standing_writes",
-                               "mcp_trusted_servers"})
+                               "mcp_trusted_servers", "rm_rf_standing_roots"})
 
 
 _CONFIG_UNREADABLE = set()
@@ -3473,6 +3474,215 @@ def gh_door(command, cwd, cfg, env=None):
         w["grant"] = gh_standing_grant(w, policy)
     return {"writes": writes, "standing": bool(writes) and all(w["grant"] for w in writes),
             "policy_errors": errors, "spawn_error": spawn_error}
+
+
+# ── the rm -rf door: a recursive delete under a live mandate, and the roots that may stand ───────
+#
+# WHY THERE IS A DOOR AT ALL (#79). An interactive approval is the one hazard in an unattended run
+# that fails SILENT, so the write guard refuses `rm` with recursive+force while a mandate is live
+# and offers the one-use `authorize --path rm-rf` hatch. That hatch lives in ONE session's state.
+#
+# WHY IT GREW A STANDING FORM. A consumer's human said, 2026-12-13: "Please put a standing
+# authorization for deleting anything you or your crawlers created and now needs to be cleaned up."
+# The only way to honour that was a grant per session with `--uses N`, which no Crawler and no next
+# session inherits, so the owner re-armed it by hand and every Crawler's cleanup stopped on a
+# refusal. `rm_rf_standing_roots` is the config form: the human names the directories that hold
+# what the run creates, once, and a delete whose EVERY target lies inside one runs without a
+# hatch, logged as `standing_rmrf`.
+#
+# CONSERVATIVE BY CONSTRUCTION. A target is judged from the text alone, so anything the shell
+# would compute at run time is NOT COVERED and falls back to the hatch, never to "allowed": a `$`,
+# a backtick, a brace, `~user`, a relative path after a `cd` in the same command (the scanner
+# cannot follow the directory), and a `..` after a glob. A glob in a target is covered only when
+# its literal part already lies inside a root, or it repeats the root's own glob exactly.
+# Symlinks: a target with no trailing slash names the ENTRY, which `rm` unlinks without following,
+# so its parent is resolved and its own name kept; with a trailing slash the whole path resolves.
+#
+# A ROOT THAT COULD TAKE THE PROJECT WITH IT REFUSES THE WHOLE KEY, as gh_standing_writes does:
+# `/`, the home directory, the project root or any directory above them, and anything at or inside
+# the project's `.git` or its game_loop home (the record this loop keeps). A policy honoured in
+# part is worse than one refused, because the half that silently did nothing is the half somebody
+# relied on.
+#
+# NOT SEEN, each a miss rather than a false refusal (INV6): `find -delete`, `xargs rm -rf`, a
+# delete inside a script or an interpreter program, and any MCP tool. Those were never gated.
+
+RMRF_STANDING_KEY = "rm_rf_standing_roots"
+_RMRF_OPS = {";", "&", "&&", "|", "||", "(", ")"}
+_RMRF_PREFIX = {"sudo", "env", "time", "nohup", "command", "exec"}
+_RMRF_CD = {"cd", "pushd", "popd"}
+_GLOB_CHARS = set("*?[")
+_RUNTIME_CHARS = set("$`{}")
+
+
+def rmrf_commands(command):
+    """Every `rm` with recursive AND force in command position, as [{"targets": [...],
+    "after_cd": bool}]. Tokenised FIRST and split second (#83): splitting on shell operators before
+    tokenising tore a quoted grep pattern apart and left the verb in command position. `rm -r -f`
+    is the same command as `rm -rf`, so the two flags need not share a token. Unbalanced quotes
+    answer [], saying nothing rather than guessing at a command. Pure."""
+    try:
+        lex = shlex.shlex(command or "", posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        toks = list(lex)
+    except ValueError:
+        return []
+    found, at_start, seen_cd, i = [], True, False, 0
+    while i < len(toks):
+        t = toks[i]
+        if t in _RMRF_OPS:
+            at_start = True
+            i += 1
+            continue
+        word = os.path.basename(t)
+        if at_start and word in _RMRF_PREFIX:
+            i += 1
+            continue
+        if at_start and word in _RMRF_CD:
+            seen_cd = True
+        if at_start and word == "rm":
+            rec = force = opts_done = False
+            targets = []
+            j = i + 1
+            while j < len(toks) and toks[j] not in _RMRF_OPS:
+                o = toks[j]
+                if opts_done or not o.startswith("-") or o == "-":
+                    targets.append(o)
+                elif o == "--":
+                    opts_done = True
+                elif o.startswith("--"):
+                    rec = rec or o == "--recursive"
+                    force = force or o == "--force"
+                else:
+                    rec = rec or "r" in o or "R" in o
+                    force = force or "f" in o
+                j += 1
+            if rec and force:
+                found.append({"targets": targets, "after_cd": seen_cd})
+            i = j
+            continue
+        at_start = False
+        i += 1
+    return found
+
+
+def _path_parts(path):
+    """An absolute path as its components, without the leading separator. Pure."""
+    return [p for p in path.split(os.sep) if p]
+
+
+def _resolve_pattern(path, base):
+    """(components, None) for PATH made absolute against BASE, its literal part (everything before
+    the first component holding a glob) resolved through symlinks and the rest kept as written; or
+    (None, why) when the text cannot be judged. A literal path with no trailing slash keeps its own
+    last name and resolves only its parent: that is the entry `rm` removes, link or not."""
+    if any(c in _RUNTIME_CHARS for c in path):
+        return None, "it is built at run time ($, backtick or brace), so the text cannot say where it lands"
+    if path.startswith("~") and not (path == "~" or path.startswith("~/")):
+        return None, "~user is not expanded here"
+    p = os.path.expanduser(path)
+    if not os.path.isabs(p):
+        p = os.path.join(base, p)
+    parts = _path_parts(p)
+    first_glob = next((k for k, c in enumerate(parts) if _GLOB_CHARS & set(c)), None)
+    if first_glob is None:
+        trailing = path.endswith("/")
+        last = parts[-1] if parts else ""
+        if trailing or not parts or last in (".", ".."):
+            return _path_parts(os.path.realpath(p)), None
+        parent = os.path.realpath(os.sep + os.sep.join(parts[:-1]))
+        return _path_parts(parent) + [last], None
+    tail = parts[first_glob:]
+    if ".." in tail or "." in tail:
+        return None, "a `..` after a glob can climb out of any root"
+    head = os.path.realpath(os.sep + os.sep.join(parts[:first_glob]))
+    return _path_parts(head) + tail, None
+
+
+def _covers(root, target):
+    """True when every path TARGET can name lies at or inside ROOT, both as _resolve_pattern
+    components. A root component may be a glob, matched against a literal target component; a
+    glob in the target is covered only by the identical glob in the root, because a wider glob
+    under a narrower root names entries outside it. Pure."""
+    if len(target) < len(root):
+        return False
+    for r, t in zip(root, target):
+        if _GLOB_CHARS & set(t):
+            if t != r:
+                return False
+        elif not fnmatch.fnmatchcase(t, r):
+            return False
+    return True
+
+
+def rmrf_standing_policy(cfg, project_root, gameloop_dir):
+    """(roots, errors) for config's `rm_rf_standing_roots`: roots as [(as written, components)].
+    A relative root is relative to PROJECT_ROOT, the directory holding the game_loop home. ANY
+    invalid or dangerous entry rejects the WHOLE key, so errors is non-empty and roots is [];
+    refused means the session hatch, as before the key existed, never "allowed"."""
+    raw = cfg.get(RMRF_STANDING_KEY) if isinstance(cfg, dict) else None
+    if raw is None:
+        return [], []
+    if not isinstance(raw, list) or not raw:
+        return [], ["%s must be a non-empty list of directories" % RMRF_STANDING_KEY]
+    project = _path_parts(os.path.realpath(project_root))
+    home = _path_parts(os.path.realpath(os.path.expanduser("~")))
+    guarded = (("the filesystem root", []), ("the home directory", home),
+               ("the project root", project))
+    inside_never = (("the project's .git", project + [".git"]),
+                    ("the game_loop home", _path_parts(os.path.realpath(gameloop_dir))))
+    roots, errors = [], []
+    for r in raw:
+        if not isinstance(r, str) or not r.strip():
+            errors.append("%r is not a path" % (r,))
+            continue
+        parts, why = _resolve_pattern(r.strip().rstrip("/") + "/", os.path.realpath(project_root))
+        if parts is None:
+            errors.append("%r: %s" % (r, why))
+            continue
+        # THE LITERAL PART decides, not the whole pattern: `~/*` covers no single guarded path
+        # exactly, yet every entry of the home directory, so a root whose literal part sits at or
+        # above a guarded path is refused whatever glob follows it.
+        literal = parts[:next((k for k, c in enumerate(parts) if _GLOB_CHARS & set(c)), len(parts))]
+        bad = next((name for name, p in guarded if _covers(literal, p)), None)
+        bad = bad or next((name for name, p in inside_never
+                           if _covers(parts, p) or _covers(p, parts)), None)
+        if bad:
+            errors.append("%r would let a delete reach %s" % (r, bad))
+            continue
+        roots.append((r, parts))
+    return ([], errors) if errors else (roots, [])
+
+
+def rmrf_door(command, cwd, cfg, project_root, gameloop_dir):
+    """The write guard's whole rm -rf verdict, as JSON-able data: {"deletes": [...], "standing":
+    bool, "policy_errors": [...]}. Each delete is {"targets": [{"path", "root", "why"}]}, where
+    "root" is the standing root (as written) covering that target, or None with "why" saying what
+    kept it out. `standing` is True only when there is at least one delete and EVERY target of
+    EVERY delete is covered: one uncovered target sends the whole command to the hatch. A delete
+    with no target at all is never standing: there is nothing to judge."""
+    deletes = rmrf_commands(command)
+    roots, errors = rmrf_standing_policy(cfg, project_root, gameloop_dir)
+    for d in deletes:
+        judged = []
+        for t in d["targets"]:
+            if d["after_cd"] and not os.path.isabs(os.path.expanduser(t)):
+                judged.append({"path": t, "root": None,
+                               "why": "a cd earlier in this command moves where a relative path lands"})
+                continue
+            parts, why = _resolve_pattern(t, cwd)
+            root = None
+            if parts is not None:
+                root = next((w for w, rp in roots if _covers(rp, parts)), None)
+                if root is None:
+                    why = ("no %s entry holds it" % RMRF_STANDING_KEY) if roots else \
+                          ("%s is not set" % RMRF_STANDING_KEY)
+            judged.append({"path": t, "root": root, "why": None if root else why})
+        d["targets"] = judged
+        d.pop("after_cd", None)
+    standing = bool(deletes) and all(d["targets"] and all(t["root"] for t in d["targets"])
+                                     for d in deletes)
+    return {"deletes": deletes, "standing": standing, "policy_errors": errors}
 
 
 # ── interpreter writes: the files inline code writes, read in that code's own grammar ────────────
@@ -7708,6 +7918,11 @@ def _standing_remedy(real):
         return ['  .game_loop/config.local.json → "gh_standing_writes": {"<owner>/<name>": ["%s"]}'
                 % grant,
                 "  (that repo only, and only when the command or the directory names it)",
+                "  That file is site wiring, so it takes the human's words once:",
+                "    game_loop authorize --path .game_loop/config.local.json --reason \"<their words>\""]
+    if base == "rm-rf":
+        return ['  .game_loop/config.local.json → "rm_rf_standing_roots": [".worktrees/", "build/", ...]',
+                "  (a delete runs only when EVERY target lies at or inside one of them)",
                 "  That file is site wiring, so it takes the human's words once:",
                 "    game_loop authorize --path .game_loop/config.local.json --reason \"<their words>\""]
     if named_hatch(real):
@@ -14565,6 +14780,21 @@ def coverage_report(s):
                          "and delete, transfer,")
             lines.append("           repo, release, gist and api DELETE always, needs a human's "
                          "hatch.")
+    # THE rm -rf DOOR'S STANDING ROOTS, shown whether they took or were refused, for the reason the
+    # gh block above gives: set-and-refused reads exactly like took until a delete is refused.
+    if RMRF_STANDING_KEY in cfg:
+        _rr, _re = rmrf_standing_policy(cfg, os.path.dirname(ROOT), ROOT)
+        if _re:
+            lines.append("  rm -rf : rm_rf_standing_roots is SET AND REFUSED WHOLE — every recursive "
+                         "delete under a mandate needs a hatch:")
+            for _e in _re:
+                lines.append("           - " + _e)
+        else:
+            lines.append(f"  rm -rf : STANDING under a mandate, no human needed, inside {len(_rr)} "
+                         "root(s): " + ", ".join(w for w, _ in _rr))
+            lines.append("           Only when EVERY target lies at or inside one. A target built at "
+                         "run time, or relative")
+            lines.append("           after a cd in the same command, needs a human's hatch.")
     extra = cfg.get("deploy_verbs") or []
     shown = ", ".join(DEPLOY_VERB_DEFAULTS[:2]) + f", +{len(DEPLOY_VERB_DEFAULTS) - 2} built-in"
     lines.append(f"  deploy : DENYLIST — {len(DEPLOY_VERB_DEFAULTS) + len(extra)} verb(s) blocked "
