@@ -362,6 +362,66 @@ MUTATIONS = [
      "                  server_restart_needed=bool(reads_are_limited(server)),",
      "a server nobody could ask is reported as needing no restart"),
 
+    ("self --to fetches tags with --force (#52)", "bin/llm_chat",
+     '    fetched = git_in(tree, "fetch", "--tags", "--force", "origin")',
+     '    fetched = git_in(tree, "fetch", "--tags", "origin")',
+     "`stable` moved upstream, the clone keeps the old tag, and a host "
+     "asking for the latest release is left on the previous one"),
+
+    ("self --to refuses tracked changes (#52)", "bin/llm_chat",
+     "    if changed:\n        raise SelfRefused(\"local changes",
+     "    if False:\n        raise SelfRefused(\"local changes",
+     "a clone with hand edits is moved anyway, and the edits are carried "
+     "onto a commit nobody tested them against"),
+
+    ("self --to fast-forwards only when HEAD is an ancestor (#52)",
+     "bin/llm_chat",
+     "    if on_branch and ahead.returncode == 0:",
+     "    if on_branch:",
+     "an older target is 'fast-forwarded' to: git refuses, or a branch "
+     "ahead of the target is rewound with no --detach asked for"),
+
+    ("self --to refuses a rewind without --detach (#52)", "bin/llm_chat",
+     "    if not detach:\n        if on_branch:",
+     "    if False:\n        if on_branch:",
+     "a host pinning an older commit silently detaches the clone off its "
+     "branch, and the next `git pull --ff-only` does nothing"),
+
+    ("self --to keeps an orphan detached HEAD (#52)", "bin/llm_chat",
+     "        if holders.returncode != 0 or not holders.stdout.strip():",
+     "        if False:",
+     "a detached commit nobody else holds is moved away from and becomes "
+     "unreachable"),
+
+    ("self --to reports a failed fast-forward as a failure (#52)",
+     "bin/llm_chat",
+     "    moved = git_in(tree, \"merge\", \"--ff-only\", \"--quiet\", to)\n"
+     "        if moved.returncode != 0:",
+     "    moved = git_in(tree, \"merge\", \"--ff-only\", \"--quiet\", to)\n"
+     "        if False:",
+     "git refused the merge and the host is told the clone moved"),
+
+    ("self --to reports a failed checkout as a failure (#52)", "bin/llm_chat",
+     "    moved = git_in(tree, \"checkout\", \"--quiet\", \"--detach\", to)\n"
+     "    if moved.returncode != 0:",
+     "    moved = git_in(tree, \"checkout\", \"--quiet\", \"--detach\", to)\n"
+     "    if False:",
+     "git refused the checkout and the host is told the clone moved"),
+
+    ("self --to's JSON is version's record plus the move (#52)",
+     "bin/llm_chat",
+     "    record = dict(version_record(server), clone=tree, **moved)",
+     "    record = dict(clone=tree, **moved)",
+     "a host has to make a second call to learn whether the server needs "
+     "a restart after the move"),
+
+    ("self --to exits non-zero on a refusal (#52)", "bin/llm_chat",
+     "            print(\"refused: %s\" % refusal.reason, file=sys.stderr)\n"
+     "        return 1",
+     "            print(\"refused: %s\" % refusal.reason, file=sys.stderr)\n"
+     "        return 0",
+     "a host's install step reads exit 0 for a clone that did not move"),
+
     ("an opening @mention with no audience is refused", "bin/llm_chat",
      "        check_leading_mention(name, identity, text, audience, chan, roster)\n",
      "",
@@ -3104,6 +3164,12 @@ MUTATIONS = [
 NOT_SWEPT = {
     "bin/llm_chat:restrictions_path": "a path; every restrict test reads "
         "and writes through it",
+    "bin/llm_chat:do_version": "a printer since #52 moved its decisions "
+        "into version_record, which the rewire and CANNOT TELL mutations "
+        "sweep; every VersionReportTest reads its --json output back",
+    "bin/llm_chat:git_in": "one subprocess.run wrapper; every self --to "
+        "test runs real git through it, and the mutations on its callers' "
+        "returncode checks are the measurement",
     "bin/llm_chat:caller_paths": "two values; the cwd half is asserted by "
         "test_standing_in_the_tree_is_held_whatever_project_is_named",
     "bin/llm_chat:project_rooms": "asserted directly: the default list is "

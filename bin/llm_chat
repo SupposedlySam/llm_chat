@@ -5326,6 +5326,36 @@ def do_version(server, as_json=False):
     code that runs here; the re-wire answer is doctor's, including its rule
     that a repo wired straight from this checkout already runs its scripts.
     """
+    record = version_record(server)
+    copy = record["copy"]
+    if as_json:
+        print(json.dumps(record))
+        return 0
+    release = (" (lamp release #%s)" % record["release"]
+               if record["release"] else "")
+    print("llm_chat %s%s, from %s\n  copy: %s"
+          % ((record["commit"] or "UNKNOWN COMMIT")[:12], release,
+             record["source"], copy))
+    if record["dirty"]:
+        print("  that clone has UNCOMMITTED changes")
+    if not record["wired"]:
+        print("  this repo is NOT WIRED: %s" % record["rewire_command"])
+    elif record["rewire_needed"]:
+        print("  RE-WIRE NEEDED: %s" % record["rewire_command"])
+    else:
+        print("  wiring: current")
+    restart = record["server_restart_needed"]
+    print("  server: %s" % ("SERVER IS OLDER — restart it: %s/bin/llm_chat "
+                            "restart-server" % copy if restart
+                            else "current" if restart is False
+                            else "CANNOT TELL"))
+    print("  latest release: %s" % LATEST_RELEASE)
+    return 0
+
+
+def version_record(server):
+    """The one record `version --json` prints; `self --to` prints it too, so
+    a host reads restart and re-wire from the same fields either way."""
     project = project_dir()
     stamp = installed_fingerprint(project)
     wired_from = installed_checkout(project)
@@ -5345,28 +5375,141 @@ def do_version(server, as_json=False):
                                   if rewire is not False else None),
                   server_restart_needed=reads_are_limited(server),
                   latest_release=LATEST_RELEASE)
+    return record
+
+
+class SelfRefused(Exception):
+    """`self --to` declined, with the reason a host reads and the facts."""
+
+    def __init__(self, reason, **facts):
+        super().__init__(reason)
+        self.reason = reason
+        self.facts = facts
+
+
+def git_in(tree, *args):
+    """One git call in `tree`; the caller checks returncode every time."""
+    return subprocess.run(["git", "-C", tree] + list(args),
+                          capture_output=True, text=True)
+
+
+def move_clone(tree, target, detach=False):
+    """Move the clone at `tree` to `target`; return {from, to, how}.
+
+    Issue #52: the documented update, `git pull --ff-only`, only ever reaches
+    the branch's tip, so a host that tested one commit had no supported way
+    to install that commit. Every refusal is a SelfRefused, and every git
+    call's exit code is checked: a move that git refused is never reported.
+    """
+    if not os.path.exists(os.path.join(tree, ".git")):
+        raise SelfRefused("not a git clone: %s has no .git, so it was "
+                          "installed another way (lamp?) and is updated "
+                          "that way" % tree)
+    head = git_in(tree, "rev-parse", "HEAD")
+    if head.returncode != 0:
+        raise SelfRefused("git cannot read HEAD in %s: %s"
+                          % (tree, head.stderr.strip()))
+    start = head.stdout.strip()
+    # The `git pull --ff-only` rule: tracked edits refuse, untracked do not.
+    status = git_in(tree, "status", "--porcelain", "--untracked-files=no")
+    if status.returncode != 0:
+        raise SelfRefused("git status failed in %s: %s"
+                          % (tree, status.stderr.strip()))
+    changed = [line[3:] for line in status.stdout.splitlines() if line]
+    if changed:
+        raise SelfRefused("local changes to tracked files: %s"
+                          % ", ".join(changed), files=changed)
+    # --force because `stable` MOVES: without it git keeps the tag it already
+    # has, and the clone would land on the OLD stable and report success.
+    fetched = git_in(tree, "fetch", "--tags", "--force", "origin")
+    if fetched.returncode != 0:
+        raise SelfRefused("fetch from origin failed: %s"
+                          % fetched.stderr.strip())
+    resolved = git_in(tree, "rev-parse", "--verify", "--quiet",
+                      target + "^{commit}")
+    if resolved.returncode != 0:
+        raise SelfRefused("unknown ref %r: no such commit or tag in %s even "
+                          "after fetching origin" % (target, tree))
+    to = resolved.stdout.strip()
+    if to == start:
+        return {"from": start, "to": to, "how": "already-there"}
+    branch = git_in(tree, "symbolic-ref", "--quiet", "--short", "HEAD")
+    on_branch = branch.stdout.strip() if branch.returncode == 0 else None
+    ahead = git_in(tree, "merge-base", "--is-ancestor", start, to)
+    if on_branch and ahead.returncode == 0:
+        moved = git_in(tree, "merge", "--ff-only", "--quiet", to)
+        if moved.returncode != 0:
+            raise SelfRefused("git merge --ff-only %s failed: %s"
+                              % (to[:12], moved.stderr.strip()))
+        return {"from": start, "to": to, "how": "fast-forward",
+                "branch": on_branch}
+    if not detach:
+        if on_branch:
+            behind = git_in(tree, "rev-list", "--count", to + ".." + start)
+            count = (int(behind.stdout.strip())
+                     if behind.returncode == 0 else None)
+            raise SelfRefused(
+                "%s is not ahead of %s: moving would leave %s commit(s) of "
+                "branch %s behind. Pass --detach to check %s out detached; "
+                "the branch stays where it is"
+                % (target, on_branch, "?" if count is None else count,
+                   on_branch, target), behind=count, branch=on_branch)
+        holders = git_in(tree, "for-each-ref", "--contains", start,
+                         "--format=%(refname)", "refs/heads", "refs/tags",
+                         "refs/remotes")
+        if holders.returncode != 0 or not holders.stdout.strip():
+            raise SelfRefused(
+                "HEAD is detached at %s, which no branch or tag contains: "
+                "moving would leave it unreachable. Pass --detach to move "
+                "anyway" % start[:12])
+    moved = git_in(tree, "checkout", "--quiet", "--detach", to)
+    if moved.returncode != 0:
+        raise SelfRefused("git checkout --detach %s failed: %s"
+                          % (to[:12], moved.stderr.strip()))
+    return {"from": start, "to": to, "how": "detached",
+            "branch_left_at": on_branch and start}
+
+
+def do_self(server, target, detach=False, as_json=False, tree=None):
+    """`llm_chat self --to <commit|tag>`: move THIS clone, the one this
+    binary runs from, and report where it landed (#52).
+
+    The record is `version --json`'s plus from/to/how, so a host learns
+    server_restart_needed and rewire_needed from the same read."""
+    tree = tree or ROOT
+    try:
+        moved = move_clone(tree, target, detach)
+    except SelfRefused as refusal:
+        if as_json:
+            print(json.dumps(dict(refusal.facts, refused=refusal.reason,
+                                  clone=tree, target=target)))
+        else:
+            print("refused: %s" % refusal.reason, file=sys.stderr)
+        return 1
+    record = dict(version_record(server), clone=tree, **moved)
     if as_json:
         print(json.dumps(record))
         return 0
-    release = (" (lamp release #%s)" % record["release"]
-               if record["release"] else "")
-    print("llm_chat %s%s, from %s\n  copy: %s"
-          % ((record["commit"] or "UNKNOWN COMMIT")[:12], release,
-             record["source"], copy))
-    if record["dirty"]:
-        print("  that clone has UNCOMMITTED changes")
-    if not record["wired"]:
-        print("  this repo is NOT WIRED: %s" % record["rewire_command"])
-    elif rewire:
-        print("  RE-WIRE NEEDED: %s" % record["rewire_command"])
+    if moved["how"] == "already-there":
+        print("llm_chat at %s already is %s; nothing moved"
+              % (tree, moved["to"][:12]))
+    elif moved["how"] == "fast-forward":
+        print("llm_chat at %s fast-forwarded %s: %s -> %s"
+              % (tree, moved["branch"], moved["from"][:12], moved["to"][:12]))
     else:
-        print("  wiring: current")
-    restart = record["server_restart_needed"]
-    print("  server: %s" % ("SERVER IS OLDER — restart it: %s/bin/llm_chat "
-                            "restart-server" % copy if restart
-                            else "current" if restart is False
-                            else "CANNOT TELL"))
-    print("  latest release: %s" % LATEST_RELEASE)
+        print("llm_chat at %s checked out %s detached (was %s)"
+              % (tree, moved["to"][:12], moved["from"][:12]))
+        if moved["branch_left_at"]:
+            print("  branch left where it was, at %s; nothing is lost"
+                  % moved["branch_left_at"][:12])
+    if os.path.realpath(record["copy"]) != os.path.realpath(tree):
+        print("  NOTE: this repo is wired to %s, not to this clone, so what "
+              "it runs did not change" % record["copy"])
+    elif record["rewire_needed"]:
+        print("  RE-WIRE NEEDED: %s" % record["rewire_command"])
+    if record["server_restart_needed"]:
+        print("  SERVER IS OLDER — restart it: %s/bin/llm_chat "
+              "restart-server" % tree)
     return 0
 
 
@@ -8912,6 +9055,18 @@ def build_parser():
                             "needs a re-wire or a server restart")
     p.add_argument("--json", dest="as_json", action="store_true",
                    help="one record, for programs")
+    p = sub.add_parser("self",
+                       help="move THIS clone of llm_chat to a commit or tag "
+                            "(fetches origin first)")
+    p.add_argument("--to", dest="to", required=True, metavar="COMMIT|TAG",
+                   help="where to move it: a sha, `stable`, `stable-<sha8>`")
+    p.add_argument("--detach", action="store_true",
+                   help="allow a move that is not a fast-forward of the "
+                        "branch: check the target out detached and leave "
+                        "the branch where it is")
+    p.add_argument("--json", dest="as_json", action="store_true",
+                   help="one record: version's fields plus from, to, how; "
+                        "or `refused` and a non-zero exit")
     sub.add_parser("restart-server",
                    help="rebuild this copy and restart the chat server on it "
                         "(needed once after an update changes the server)")
@@ -9016,6 +9171,8 @@ def main() -> int:
         return 0
     if args.cmd == "version":
         return do_version(server, args.as_json)
+    if args.cmd == "self":
+        return do_self(server, args.to, args.detach, args.as_json)
     if args.cmd == "doctor":
         do_doctor(server)
         return 0

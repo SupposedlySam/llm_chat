@@ -565,7 +565,10 @@ class CliCorrespondenceTest(McpTestCase):
     # secret moves secret material, and a tool call's arguments and result
     # are the model's context and transcript: the one place it must not go.
     # It reads from a hidden prompt or a pipe, which only a shell has.
-    NOT_EXPOSED = {"restart-server", "restrict", "secret"}
+    # self moves the clone, and so the code every agent wired to it runs
+    # (#52). It is for a host app installing a tested version, run as a
+    # command, not something a model reaches for mid-turn.
+    NOT_EXPOSED = {"restart-server", "restrict", "secret", "self"}
 
     def setUp(self):
         super().setUp()
