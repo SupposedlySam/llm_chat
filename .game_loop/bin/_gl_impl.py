@@ -2124,7 +2124,29 @@ def limits_status_lines(snap, lim, now_epoch):
     while the app showed 2% and 84%, and nothing said the line was days old; the capture time was
     stored and never printed."""
     src = limits_sources_line(snap, now_epoch)
-    return [*_limits_reading_lines(snap, lim, now_epoch), *([src] if src else [])]
+    fed = limits_hand_fed_note(snap)
+    return [*_limits_reading_lines(snap, lim, now_epoch), *([src] if src else []),
+            *([fed] if fed else [])]
+
+
+def limits_hand_fed_note(snap):
+    """A line saying the figures arrive only when another tool records them, or None (#160).
+
+    A HAND-FED READING IS ONLY AS FRESH AS ITS LAST FEED. When every window came from `limits
+    record` (a source that is neither game_loop's statusline tap nor its probe), nothing here
+    refreshes it: a limit reached between two feeds is not seen until the next one, so the gates
+    can still let a run stop at the limit without a page. Said so a reader of `status` does not take
+    a hand-fed figure for a live one. None for a snapshot with no source recorded (pre-#154), since
+    who wrote it cannot be told.
+    """
+    ours = LIVE_LIMIT_SOURCES + REPLAYING_LIMIT_SOURCES
+    srcs = {w.get("source") for w in ((snap or {}).get("windows") or {}).values()
+            if isinstance(w, dict)}
+    if not srcs or None in srcs or "" in srcs or srcs & set(ours):
+        return None
+    return ("  ⚠ HAND-FED ONLY — every figure came from `limits record` (%s); nothing here refreshes "
+            "it.\n    A limit reached between two feeds is not seen until the next one, so it can "
+            "still stop the\n    run without a page." % ", ".join(sorted(srcs)))
 
 
 def limits_sources_line(snap, now_epoch):
@@ -11005,10 +11027,17 @@ def limits_inert_warning(snap):
                 "  → Check that `statusLine` is registered in .claude/settings.json (install.sh "
                 "wires it)\n    and that this host renders one. It fills on the first statusline "
                 "refresh.")
+    # TWO CAUSES, AND STATUS CANNOT TELL THEM APART (#160). This used to blame API-key auth and say
+    # "Nothing to fix". Reported from the Claude desktop app on a claude.ai Max subscription: the
+    # statusline fires there, but its payload carries no rate_limits, although the app knows the
+    # limits itself. So both causes are named, and the remedy for the second is given.
     return ("⚠ USAGE-LIMIT PROTECTION IS INERT — the tap fired, but the payload carried no usage "
-            "windows.\n  That is what API-key auth looks like: limits are exposed to subscription "
-            "sessions only.\n" + cost + "\n"
-            "  → Nothing to fix if this account is API-key based; the gates simply cannot arm.")
+            "windows.\n  From here two causes look the same: API-key auth (limits are exposed to "
+            "subscription\n  sessions only), or a host whose statusline payload omits rate_limits "
+            "(the Claude desktop\n  app does, on a subscription).\n" + cost + "\n"
+            "  → API key: the gates cannot arm. A host that shows the limits itself: feed its "
+            "readings in\n    with `game_loop limits record --source <host> ...` (the gates then "
+            "act on them).")
 
 
 SESSION_TTL_DAYS = 30

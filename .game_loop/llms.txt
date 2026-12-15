@@ -533,6 +533,8 @@ the full one, including what none of the rails can see (#158).
 #   higher; a window you do not name is kept; bad input exits 64 and stores nothing. The statusline
 #   REPLAYS the figures Claude Code last held, so repeating itself never overrides your reading, and
 #   `status` names each window's source. Call it when your frame and `status` disagree.
+#   When `limits record` is the ONLY writer, `status` says HAND-FED ONLY: the gates see a limit
+#   only as of your last call (#160).
 ./.game_loop/bin/game_loop limitprobe [--force] [--interval-only]                    # read the usage
 #   windows by SPAWNING a short session, on a host that renders no statusline (so limits.json never
 #   arrives on its own), reading the rate_limit_event a headless run prints. Off unless the project
