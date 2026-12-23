@@ -716,6 +716,13 @@ def exhausted_windows(snap, now_epoch):
     return out
 
 
+def key_funded_session(sid):
+    """The twin of key_funded_session() in bin/_gl_impl.py, which says why it is equality and not
+    presence, and why limits.json is never rewritten for it. test/run.py holds the two equal."""
+    key = (os.environ.get("SRCODE_KEY_SESSION") or "").strip()
+    return bool(key) and isinstance(sid, str) and sid.strip() == key
+
+
 def snapshot_max_age_sec():
     """The twin of snapshot_max_age_sec() in bin/_gl_impl.py, which says why the bound exists and
     why it is derived from the probe's longest interval. test/run.py holds the two equal."""
@@ -801,6 +808,17 @@ def park_until_limit_resets(state):
     # plan changes; see _gl_impl.py's snapshot_max_age_sec), so a stale snapshot must not START a park.
     # Once parked, nothing refreshes the snapshot (the API is what ran dry), so the loop below keeps
     # reading the raw one: an age cut there would end a real park into a dead wall.
+    # A KEY-FUNDED session is not drawing on the windows limits.json measures: parking it would
+    # stall a run that has budget, against a wall that is somebody else's. Logged once per session
+    # so a run that never parked says why, the way the blind and stale cases below do.
+    if key_funded_session(SESSION):
+        st = load_state()
+        if not st.get("limit_key_funded_logged"):
+            st["limit_key_funded_logged"] = True
+            save_state(st)
+            logline({"kind": "watchdog_limit_key_funded",
+                     "detail": "SRCODE_KEY_SESSION names this session; the usage park does not apply"})
+        return
     raw = limits_snapshot()
     snap = fresh_snapshot(raw, time.time())
     over = exhausted_windows(snap, time.time())

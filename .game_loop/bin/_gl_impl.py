@@ -1950,6 +1950,33 @@ def binding_windows(snap, pct, now_epoch):
     return out
 
 
+KEY_FUNDED_LABEL = "key-funded (SRCODE_KEY_SESSION): the plan's usage windows do not bind this session"
+
+
+def key_funded_session(sid):
+    """True iff this session is billed to an API key rather than the plan whose windows we read.
+
+    THE CONTRACT IS SRCODE'S, not ours (showrunner_code's llms.txt, "SRCODE_KEY_SESSION"): a host
+    that funds ONE session from an API key exports SRCODE_KEY_SESSION=<that session's id>, and a
+    session is key-funded iff the variable equals its id. The plan's windows still exist and still
+    bind every OTHER session on the account, which is why this is decided per session and never by
+    rewriting limits.json: that file is the account's reading, and a key-funded session writing 0%
+    into it would open the gate for every plan-funded Crawler sharing it.
+
+    Equality, not presence. Crawlers spawned from a key-funded session inherit the variable but run
+    under their own ids, so presence alone would exempt every one of them, and they ARE plan-funded.
+    The ids compared are raw; set_session's sanitising is the identity on the UUIDs Claude Code
+    issues, so the two spellings cannot diverge for a real session.
+
+    RENDERED AS A LABEL, NOT AS 0%. SRCode asked for "0% with no reset", but a fabricated reading is
+    an unknown wearing the shape of a fact, and a 0% here beside a real 7d 88% on another session's
+    row is the confusion it buys. KEY_FUNDED_LABEL says what is true. The watchdog has a twin of
+    this function (it cannot import this file); test/run.py holds the two to the same answers.
+    """
+    key = (os.environ.get("SRCODE_KEY_SESSION") or "").strip()
+    return bool(key) and isinstance(sid, str) and sid.strip() == key
+
+
 def record_context_reading(s, tokens, now_epoch):
     """Cache this turn's context size in session state, carrying the crossing forward.
 
@@ -2395,8 +2422,13 @@ def cmd_statusline(s, a, payload):
         ctx = f"ctx {float((payload.get('context_window') or {}).get('used_percentage')):.0f}%"
     except (TypeError, ValueError):
         ctx = None
-    lim = limits_summary({"windows": windows}) or "limits n/a (API key or no response yet)"
-    over = binding_windows({"windows": windows}, float(lc["threshold_pct"]), now_epoch)
+    # Absorbed above even when key-funded: the payload is still the account's real reading, and the
+    # plan-funded sessions sharing limits.json need it. Only THIS row stops presenting it as binding.
+    if key_funded_session(payload.get("session_id") or env_session()):
+        lim, over = "limits: key-funded, plan windows n/a", []
+    else:
+        lim = limits_summary({"windows": windows}) or "limits n/a (API key or no response yet)"
+        over = binding_windows({"windows": windows}, float(lc["threshold_pct"]), now_epoch)
     row = " · ".join(x for x in ["🎮 " + model if model else "🎮", ctx, lim] if x)
     if over:
         row += "  ⚠ LIMIT — HANDOFF DUE"
@@ -2490,7 +2522,10 @@ def _limitgate_verdict(s, payload, now_epoch):
     # A stale snapshot is an unknown and fails open like a missing one; `status` says it is stale.
     snap = fresh_snapshot(load_limits(), now_epoch)
     lc = limits_cfg()
-    over = binding_windows(snap, float(lc["threshold_pct"]), now_epoch) if snap else []
+    # A key-funded session is not drawing on the windows this snapshot measures, so only the usage
+    # trigger is skipped. The context trigger above and below stays: context is the session's own.
+    keyed = key_funded_session((payload or {}).get("session_id") or env_session())
+    over = binding_windows(snap, float(lc["threshold_pct"]), now_epoch) if snap and not keyed else []
     ctx = binding_context(s)
     if not over and not ctx:
         return True, None
@@ -5083,6 +5118,211 @@ def cmd_readcheck(s, a, payload):
         logline({"kind": "require_read_block", "read": rule["read"], "target": rel})
         print(REQUIRE_READ_BLOCK % {"read": rule["read"], "target": rel,
                                     "writes": ", ".join(rule["writes"])})
+    sys.exit(0)
+
+
+# ── design gate: a Crawler's product writes wait for an acked design note (#161) ─────────────────
+#
+# THE INCIDENT (INV4, posted on #161): a Crawler built its own copy of a feed card's frame instead of
+# a variant of the card, because nothing asked "what is this a variant of". It sat 12 dp low on a
+# device, and pulling the frame back out into one shared widget cost a whole extra round and a
+# re-walk on two devices. The design step was advice in a command, so it was skippable.
+#
+# THE SPLIT, agreed with showrunner's owner: "lead", "leaf" and the ack are showrunner's, so the ack
+# is written from the lead's seat by `showrunner design ack <leaf>` and game_loop only ASKS, with
+# `$SHOWRUNNER_BIN design status --tree <tree> --json` (yes 0, no 1, none 3, unknown 4; exit 2 is a
+# usage error, never an answer). Which paths are product, and which headings a note must carry, are
+# this project's, in config:
+#
+#     "design_gate": {"paths": ["lib/*", "app/lib/*"],
+#                     "headings": ["What exists", "What is new", "What is this a variant of"]}
+#
+# WHO IS GATED: only a session whose environment carries SHOWRUNNER_CRAWLER, which spawn sets. A lead,
+# the main checkout and a session with no showrunner at all are never asked about, so a project
+# without showrunner pays nothing. Once SHOWRUNNER_CRAWLER is set, every answer but `yes` refuses, a
+# missing binary or verb included: a gate that went quiet because its question could not be asked is
+# the failure this repo exists to refuse. `none` refuses too. It means "not a leaf's tree", and
+# showrunner never gives it to a session carrying SHOWRUNNER_CRAWLER (it says `unknown` instead,
+# confirmed by showrunner's owner on release 248), so a `none` reaching here is a broken contract,
+# not a pass. `authorize --path design-gate` lifts one refusal.
+#
+# WHAT IT DOES NOT DO: judge the note. It checks the headings are there and the lead acked it; whether
+# "what is this a variant of" was answered WELL is the lead's reading. Writes a Bash command makes in
+# a way the write guard cannot resolve (a path built at run time) are not seen, the same blind spot
+# every path rule in the guard has.
+
+DESIGN_GATE_GRANT = "design-gate"
+DESIGN_ASK_TIMEOUT_SEC = 6     # inside the write guard's 10s hook budget, with room for the rest
+
+
+def design_gate_cfg(cfg=None):
+    """(paths, headings, problem): the project's design gate, or ([], [], None) when it is not set.
+
+    A key that is present but unusable is a PROBLEM, not an absence: `status` prints it, and the gate
+    stays off rather than refusing on a policy nobody can read (INV5). Every string is kept; a
+    non-string entry makes the whole key unusable, because half a list silently gates less."""
+    raw = (cfg if cfg is not None else config()).get("design_gate")
+    if raw is None:
+        return [], [], None
+    if not isinstance(raw, dict):
+        return [], [], "design_gate must be an object with `paths` and `headings`"
+    paths, heads = raw.get("paths"), raw.get("headings", [])
+    if not (isinstance(paths, list) and paths and all(isinstance(p, str) and p.strip()
+                                                      for p in paths)):
+        return [], [], "design_gate.paths must be a non-empty list of path globs"
+    if not (isinstance(heads, list) and all(isinstance(h, str) and h.strip() for h in heads)):
+        return [], [], "design_gate.headings must be a list of heading texts"
+    return [p.strip() for p in paths], [h.strip() for h in heads], None
+
+
+def design_gated_targets(targets, globs, repo_root):
+    """The repo-relative targets a design_gate glob covers. Pure.
+
+    Same matching as require_read: fnmatch over the repo-relative path, so `*` crosses `/`. A target
+    outside repo_root is not this tree's product (the Crawler's scratch, where the note itself lives,
+    is outside it)."""
+    import fnmatch
+    root = os.path.realpath(repo_root)
+    out = []
+    for t in targets:
+        real = os.path.realpath(t if os.path.isabs(t) else os.path.join(root, t))
+        if not real.startswith(root + os.sep):
+            continue
+        rel = os.path.relpath(real, root)
+        if any(fnmatch.fnmatch(rel, g) for g in globs) and rel not in out:
+            out.append(rel)
+    return out
+
+
+def ask_design_status(tree, env=None):
+    """showrunner's answer for `tree`: {"answer", "leaf", "note", "why"}. Never raises.
+
+    Anything but a well-formed answer from the binary spawn named is `unknown` with the reason, so
+    "could not ask" can never read as `yes`."""
+    env = os.environ if env is None else env
+    sr = (env.get("SHOWRUNNER_BIN") or "").strip()
+    if not sr:
+        return {"answer": "unknown", "why": "SHOWRUNNER_BIN is not set, so there is no showrunner "
+                "to ask (spawn exports it; a Crawler started some other way has none)"}
+    if os.path.isdir(sr):
+        sr = os.path.join(sr, "showrunner")
+    if not (os.path.isfile(sr) and os.access(sr, os.X_OK)):
+        return {"answer": "unknown", "why": "SHOWRUNNER_BIN names %s, which is not an executable" % sr}
+    try:
+        r = subprocess.run([sr, "design", "status", "--tree", tree, "--json"], capture_output=True,
+                           text=True, timeout=DESIGN_ASK_TIMEOUT_SEC, env=dict(env))
+    except subprocess.TimeoutExpired:
+        return {"answer": "unknown", "why": "`showrunner design status` took over %ds"
+                % DESIGN_ASK_TIMEOUT_SEC}
+    except OSError as exc:
+        return {"answer": "unknown", "why": "could not run %s: %s" % (sr, exc)}
+    if r.returncode == 2:
+        return {"answer": "unknown", "why": "this showrunner has no `design status` (exit 2, a usage "
+                "error); it needs showrunner release 247 or later"}
+    try:
+        out = json.loads(r.stdout)
+    except ValueError:
+        out = None
+    expect = {0: "yes", 1: "no", 3: "none", 4: "unknown"}.get(r.returncode)
+    if not isinstance(out, dict) or out.get("answer") != expect:
+        return {"answer": "unknown", "why": "`showrunner design status` exited %d with an answer "
+                "that does not match it: %s" % (r.returncode, (r.stdout or r.stderr).strip()[:200])}
+    return out
+
+
+def note_missing_headings(note, headings):
+    """The required headings the note at `note` lacks, or None when it cannot be read.
+
+    A heading counts when a markdown heading line (`#` to `######`) contains its text, ignoring case,
+    so `## 3. What is this a variant of?` satisfies "What is this a variant of"."""
+    try:
+        with open(note, encoding="utf-8", errors="replace") as f:
+            lines = [ln.strip().lstrip("#").strip().lower() for ln in f
+                     if re.match(r"\s*#{1,6}\s", ln)]
+    except OSError:
+        return None
+    return [h for h in headings if not any(h.lower() in ln for ln in lines)]
+
+
+def design_gate_verdict(targets, cfg, env, tree, ask=ask_design_status):
+    """None to allow, or the refusal text. Pure apart from `ask`, which the suite replaces."""
+    if not (env.get("SHOWRUNNER_CRAWLER") or "").strip():
+        return None
+    globs, headings, problem = design_gate_cfg(cfg)
+    if problem or not globs:
+        return None
+    hit = design_gated_targets(targets, globs, tree)
+    if not hit:
+        return None
+    st = ask(tree, env)
+    answer, note, leaf = st.get("answer"), st.get("note"), st.get("leaf")
+    missing = note_missing_headings(note, headings) if note and headings else []
+    if answer == "yes" and not missing:
+        return None
+    if answer == "yes":
+        why = "the lead acked the note, but it lacks heading(s) this project requires"
+    else:
+        why = st.get("why") or "(showrunner gave no reason)"
+    return DESIGN_GATE_BLOCK % {
+        "target": hit[0], "more": (" (and %d more)" % (len(hit) - 1)) if len(hit) > 1 else "",
+        "answer": answer, "why": why, "leaf": leaf or "(unknown)", "note": note or "(unknown)",
+        "globs": ", ".join(globs),
+        "headings": "\n".join("    ## " + h for h in headings) or "    (none required)",
+        "missing": ("\nMissing from the note: " + "; ".join(missing) + "\n") if missing else "",
+        "grant": DESIGN_GATE_GRANT}
+
+
+DESIGN_GATE_BLOCK = """BLOCKED: %(target)s%(more)s is a product path, and this leaf's design is not acked.
+
+  showrunner says : %(answer)s — %(why)s
+  leaf            : %(leaf)s
+  design note     : %(note)s
+%(missing)s
+Before the first product write, write the design note at that path with these headings:
+%(headings)s
+then ask the lead to read it and run `showrunner design ack %(leaf)s`. Editing the note after
+the ack withdraws it, so finish it before asking.
+
+This is the project's own rule (config -> design_gate.paths: %(globs)s), from #161: a Crawler
+built its own copy of a component instead of a variant of it, and nothing asked what it was a
+variant of. This check makes the design step happen; whether the note answers well is the lead's
+reading, not this check's.
+
+If a HUMAN wants this one write through without it, quote them:
+    game_loop authorize --path %(grant)s --reason "<their exact words>\""""
+
+
+def cmd_designcheck(s, a, payload):
+    """The write guard's design-gate check. Prints nothing (allow), or a first line `deny` (the rest
+    is the refusal) or `carry` (the rest is a notice the guard attaches to its final output); always
+    exit 0.
+
+    FAILS OPEN on game_loop's OWN crash, and says so on stderr (INV5: a guard must never block its own
+    fix). That is different from showrunner answering `unknown`, which refuses: the first is this
+    check unable to run, the second is the check running and being told nobody knows."""
+    try:
+        targets = [t for t in os.environ.get("GL_DESIGN_TARGETS", "").splitlines() if t.strip()]
+        tree = os.environ.get("GL_DESIGN_TREE") or REPO_ROOT
+        reason = design_gate_verdict(targets, config(), os.environ, tree)
+    except Exception as exc:  # noqa: BLE001
+        print("design gate could not decide (%s); not refusing" % exc, file=sys.stderr)
+        sys.exit(0)
+    if not reason:
+        sys.exit(0)
+    # A SPENT GRANT IS SAID OUT LOUD (#103), but as `carry`, not a note: the guard's note() ends the
+    # hook, and this check runs BEFORE the write guard's other rules (the memory price, the policy
+    # paths, the Bash writers), so a note here would let one grant skip every check after it. The
+    # guard holds a carried notice and attaches it to whatever the hook ends with.
+    g = spend_tool_grant(s, DESIGN_GATE_GRANT)
+    if g:
+        logline({"kind": "authorized_tool", "tool": DESIGN_GATE_GRANT, "targets": targets[:5],
+                 "reason": g.get("reason"), "uses_left": g.get("uses_left")})
+        print("carry\ngame_loop: a product write without an acked design was ALLOWED by a human's "
+              "authorization, and one use was spent: %r (%d use(s) left)."
+              % (g.get("reason"), g.get("uses_left") or 0))
+        sys.exit(0)
+    logline({"kind": "design_gate_block", "targets": targets[:5]})
+    print("deny\n" + reason)
     sys.exit(0)
 
 
@@ -7709,7 +7949,7 @@ def grant_live(a, now_iso=None):
 # directory it was typed in, so read back by full path it would match only from that directory, and a
 # hook does not promise that cwd. Read back by BASENAME instead, as a `gh ` verb is, and only for
 # names listed here, for grant_matches' own reason.
-HOST_TOOL_GRANTS = ("CronCreate",)
+HOST_TOOL_GRANTS = ("CronCreate", "design-gate")
 
 
 def spend_tool_grant(s, tool):
@@ -7898,6 +8138,8 @@ _NAMED_HATCHES = (
     ("gh ", True, "one outward GitHub write from the shell matching `{name}`"),
     ("mcp__", True, "one call to `{name}` (or to any tool it prefixes) the MCP guard refuses as "
                     "mutating"),
+    ("design-gate", False, "one write a showrunner Crawler makes to a design_gate path before its "
+                           "leaf's design is acked (#161)"),
 )
 
 
@@ -14824,6 +15066,17 @@ def coverage_report(s):
             lines.append("           Only when EVERY target lies at or inside one. A target built at "
                          "run time, or relative")
             lines.append("           after a cd in the same command, needs a human's hatch.")
+    # THE DESIGN GATE (#161), shown whether it took or was refused, for the gh block's reason: a key
+    # that is set and unusable reads exactly like one that took until a Crawler writes ungated.
+    if "design_gate" in cfg:
+        _dp, _dh, _dprob = design_gate_cfg(cfg)
+        if _dprob:
+            lines.append("  design : design_gate is SET AND NOT IN FORCE — " + _dprob)
+        else:
+            lines.append(f"  design : a showrunner-spawned Crawler may not write {len(_dp)} glob(s) "
+                         "until its leaf's design is acked: " + ", ".join(_dp))
+            lines.append("           required headings: " + (", ".join(_dh) if _dh else "none")
+                         + ". Asks `showrunner design status`; refuses on no/unknown.")
     extra = cfg.get("deploy_verbs") or []
     shown = ", ".join(DEPLOY_VERB_DEFAULTS[:2]) + f", +{len(DEPLOY_VERB_DEFAULTS) - 2} built-in"
     lines.append(f"  deploy : DENYLIST — {len(DEPLOY_VERB_DEFAULTS) + len(extra)} verb(s) blocked "
@@ -16450,10 +16703,18 @@ def cmd_status(s, a, brief_coverage=False):
     out(*waiting_report())       # what this run is blocked on — the first question a resume asks
     snap = load_limits()
     lim = limits_summary(snap) if snap else None
-    if lim:
-        out(*limits_status_lines(snap, lim, time.time()))
-    if (w := limits_inert_warning(snap)):   # says what is OFF, not merely that a file is missing
-        out(w)
+    if key_funded_session(env_session()):
+        # Said instead of the reading's verdict, not beside it: "HANDOFF DUE — the limitgate is
+        # closed" would be false for this session, and the inert warning is about a feed it needs
+        # no longer. The account's figures are still printed: other sessions here are bound by them.
+        out("limits: " + KEY_FUNDED_LABEL)
+        if lim:
+            out("  the account's reading, which binds the plan-funded sessions here: " + lim)
+    else:
+        if lim:
+            out(*limits_status_lines(snap, lim, time.time()))
+        if (w := limits_inert_warning(snap)):   # says what is OFF, not merely that a file is missing
+            out(w)
     if notify:
         _nsrc = notify.cfg_source() if hasattr(notify, "cfg_source") else None
         # WHICH file, not just "configured": a user-level config applies to every project on the
@@ -17492,6 +17753,10 @@ VERB_GUIDE = {
     "readcheck": ("The write guard's require-read check.",
                   "Never by hand; the write guard calls it.",
                   "game_loop readcheck"),
+    "designcheck": ("The write guard's design-gate check: a Crawler's product write waits for an "
+                    "acked design note (#161).",
+                    "Never by hand; the write guard calls it.",
+                    "game_loop designcheck"),
     "stopcheck": ("A stop check game_loop ships (announced-work, reflexive-ask), to attach as a trigger.",
                   "Attach it as a `stop` trigger in .game_loop/triggers.json; it reads the Stop "
                   "payload on stdin, so it is not run by hand.",
@@ -17551,7 +17816,7 @@ VERB_AUDIENCE = {
     "watchdog": "lead", "model": "lead", "self": "lead", "guardtest": "lead", "kinds": "lead",
     "owned": "lead", "hooks": "lead", "limitprobe": "lead", "limits": "lead", "remind": "worker",
     "stopgate": "hook", "limitgate": "hook", "crongate": "hook", "statusline": "hook",
-    "sessionstart": "hook", "readcheck": "hook", "stopcheck": "hook", "remindhook": "hook",
+    "sessionstart": "hook", "readcheck": "hook", "designcheck": "hook", "stopcheck": "hook", "remindhook": "hook",
 }
 
 
@@ -17932,6 +18197,7 @@ def build_parser():
     sub.add_parser("statusline")  # statusline entrypoint (limits tap + one-row render); not for humans
     sub.add_parser("sessionstart")  # SessionStart entrypoint (also after compaction); not for humans
     sub.add_parser("readcheck")   # the write guard's require_read check; not for humans
+    sub.add_parser("designcheck")   # the write guard's design-gate check (#161); not for humans
     stc = sub.add_parser("stopcheck")  # a `stop` trigger game_loop ships; attach it, do not run it
     stc.add_argument("check", choices=["announced-work", "reflexive-ask"],
                      help="announced-work: refuse a turn-end whose closing lines announce work "
@@ -18010,7 +18276,7 @@ def main():
         cmd_guide(p, a)
         return
     if a.cmd in ("stopgate", "limitgate", "crongate", "statusline", "sessionstart",
-                 "stopcheck", "readcheck", "remindhook"):
+                 "stopcheck", "readcheck", "designcheck", "remindhook"):
         # The hook payload is the authoritative session source — the env is a fallback for harnesses
         # that deliver payloads without a session_id. Parsed BEFORE load(): it decides whose state.
         try:
@@ -18032,7 +18298,8 @@ def main():
         {"stopgate": cmd_stopgate, "limitgate": cmd_limitgate, "crongate": cmd_crongate,
          "statusline": cmd_statusline,
          "sessionstart": cmd_sessionstart, "stopcheck": cmd_stopcheck,
-         "readcheck": cmd_readcheck, "remindhook": cmd_remindhook}[a.cmd](load(), a, payload)
+         "readcheck": cmd_readcheck, "designcheck": cmd_designcheck,
+         "remindhook": cmd_remindhook}[a.cmd](load(), a, payload)
         return
     set_session(env_session())
     s = load()

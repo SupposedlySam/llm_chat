@@ -160,8 +160,18 @@ print("\n\n-- first refusal in this session: this repo is guarded by game_loop, 
 PY
 }
 
+# CARRY_NOTE: a notice an EARLY check owes the Crawler without ending the hook (#161's spent
+# design-gate grant, which #103 says must be said out loud). note() and deny() exit, so a check that
+# called note() would skip every rule after it; instead it sets CARRY_NOTE, and whichever output
+# this hook ends with carries it — or, if the hook ends allowing in silence, the EXIT trap below
+# prints it. _GL_EMITTED stops the trap printing a second JSON body after deny() or note().
+CARRY_NOTE=""
+_GL_EMITTED=""
 deny() {
-  _reason="$1$(orient)"
+  _reason="$1${CARRY_NOTE:+
+
+$CARRY_NOTE}$(orient)"
+  _GL_EMITTED=1
   printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":%s}}\n' \
     "$(printf '%s' "$_reason" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')"
   exit 0
@@ -421,10 +431,19 @@ PROBE_F="$PROBE_D/write-guard-probe"
 # of the harness binary itself, bin/claude.exe). A harness that does not honour the field drops the
 # text and still runs the command: this degrades to silence, never to a block.
 note() {
+  _GL_EMITTED=1
   printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":%s}}\n' \
-    "$(printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')"
+    "$(printf '%s' "${CARRY_NOTE:+$CARRY_NOTE
+
+}$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')"
   exit 0
 }
+_emit_carry_note() {
+  [ -n "$CARRY_NOTE" ] && [ -z "$_GL_EMITTED" ] || return 0
+  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":%s}}\n' \
+    "$(printf '%s' "$CARRY_NOTE" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')"
+}
+trap _emit_carry_note EXIT
 
 # REQUIRE_READ (reported from gravity_brew): a project can name a file that must be READ, since the
 # human's last message, before writes matching its globs. The decision lives in `game_loop
@@ -441,6 +460,25 @@ require_read_gate() {
   if [ -n "$_rr_out" ]; then
     deny "$_rr_out"
   fi
+  return 0
+}
+
+# DESIGN GATE (#161): a Crawler showrunner spawned may not write a project's product paths until
+# its leaf's design is acked. game_loop does not judge the design; it asks showrunner (`design
+# status`) and refuses on `no` or `unknown`. The decision lives in `game_loop designcheck`, pure
+# Python the suite drives; this hands it the targets already resolved, as require_read_gate does.
+# FREE WHEN UNUSED: no `design_gate` key, or a session showrunner did not spawn, means no fork.
+# FAILS OPEN when designcheck itself cannot run (INV5).
+design_gate() {
+  case "$CONFIG_MERGED" in *design_gate*) ;; *) return 0 ;; esac
+  [ -n "${SHOWRUNNER_CRAWLER:-}" ] || return 0
+  [ -n "$1" ] || return 0
+  local _dg_out
+  _dg_out=$(printf '%s' "$payload" | GL_DESIGN_TARGETS="$1" GL_DESIGN_TREE="$REPO" "$CODE_DIR/bin/game_loop" designcheck 2>/dev/null) || return 0
+  case "$_dg_out" in
+    "deny"$'\n'*) deny "${_dg_out#deny$'\n'}" ;;
+    "carry"$'\n'*) CARRY_NOTE="${_dg_out#carry$'\n'}" ;;
+  esac
   return 0
 }
 
@@ -923,6 +961,7 @@ PY
 )
     if [ "$verdict" = "yes" ]; then
       require_read_gate "$fp"                  # a project rule may want a file read first
+      design_gate "$fp"                        # a spawned Crawler may need an acked design (#161)
       record_edit "$fp"                        # an in-repo write IS this session's work (issue #21)
       # A MEMORY IS RUNG 6, AND RUNG 6 IS THE LAST RESORT ON THIS PROJECT'S OWN LADDER. `harden`
       # exists to turn a learning into something ENFORCED instead of remembered; a memory is exactly
@@ -3066,6 +3105,7 @@ PY
     offender=$(printf '%s' "$offender" | grep -v '^POLICY\t' | grep -v '^UNRESOLVED\t' \
                | grep -v '^TEMP\t' | grep -v '^INREPO\t' | grep -v '^INTERP' | head -1)
     require_read_gate "$inrepo_lines"
+    design_gate "$inrepo_lines"
     if [ -n "$pol_line" ]; then
       pol_name=$(printf '%s' "$pol_line" | cut -f2)
       pol_real=$(printf '%s' "$pol_line" | cut -f3)

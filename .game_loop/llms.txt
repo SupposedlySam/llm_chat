@@ -339,6 +339,11 @@ reduces the damage, it does not remove the class.
   config.json). If a write is refused with "requires reading <file>", Read that file (a section is
   enough) and retry. It counts only Reads since the human's last message, because that message is
   often the new rule. `game_loop readcheck` is the guard's entrypoint for it, not a verb to run.
+- **A project can require an acked design before a showrunner Crawler writes product**
+  (`design_gate` in config.json). Only sessions showrunner spawned are gated. If a write is refused
+  with "this leaf's design is not acked", write the design note at the path the refusal names, with
+  the headings it lists, and ask the lead to run `showrunner design ack <leaf>`. Editing the note
+  after the ack withdraws it. `game_loop designcheck` is the guard's entrypoint, not a verb to run.
 - **Configured deploy/publish verbs are denied anywhere.** An unattended agent does not fire real
   deploys/releases. Escalate to the human.
 - **`git commit` is refused if owed checks are stale** (when `.game_loop/verify.yaml` has rules). Run
@@ -535,6 +540,11 @@ the full one, including what none of the rails can see (#158).
 #   `status` names each window's source. Call it when your frame and `status` disagree.
 #   When `limits record` is the ONLY writer, `status` says HAND-FED ONLY: the gates see a limit
 #   only as of your last call (#160).
+#   A host that bills ONE session to an API key exports SRCODE_KEY_SESSION=<that session's id>: that
+#   session is not closed by the usage gate, not parked by the watchdog, and its statusline/status
+#   say "key-funded" instead of a percentage. Equality, not presence: a spawned Crawler inheriting the
+#   variable runs under its own id and stays bound. Never record 0% for it; limits.json is the
+#   account's reading and the plan-funded sessions are gated on it. The context cap still applies.
 ./.game_loop/bin/game_loop limitprobe [--force] [--interval-only]                    # read the usage
 #   windows by SPAWNING a short session, on a host that renders no statusline (so limits.json never
 #   arrives on its own), reading the rate_limit_event a headless run prints. Off unless the project

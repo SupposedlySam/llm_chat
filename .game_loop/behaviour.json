@@ -1046,6 +1046,24 @@
       "change": "A new config key, `rm_rf_standing_roots` (config.local.json or the machine-wide config.json; the layers add up), names directories where `rm` with recursive+force runs under a live mandate without the one-use `authorize --path rm-rf` hatch. Every target must lie at or inside one root; anything computed at run time ($, backtick, brace, ~user, a relative path after a cd, a `..` after a glob) is not covered. A root that could reach /, home, the project root, .git or the game_loop home refuses the whole key. Allowed deletes are logged as `standing_rmrf`. The refusal now lists each target as covered or NOT COVERED and names the key; `status` shows the roots or why they were refused.",
       "consequence": "Nothing changes until the key is set: with it unset every recursive delete under a mandate is refused exactly as before, and its refusal gains a per-target report and a paragraph naming the key. Once set by a human, Crawlers and later sessions that read the same game_loop home stop needing a grant for cleanup inside those directories.",
       "why_it_qualifies": "a new standing allowance that loosens a gate, and the rm -rf refusal's wording changed. Requested by a consumer's owner on behalf of their human, 2026-12-13."
+    },
+    {
+      "seq": 113,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "limitgate / watchdog limit park / statusline / status",
+      "change": "A session whose id equals the environment variable SRCODE_KEY_SESSION (SRCode's marker for the one session it bills to an API key) is no longer refused by the usage-window half of the limit gate and is not parked by the watchdog at an exhausted window (logged once as `watchdog_limit_key_funded`). Its statusline row reads `limits: key-funded, plan windows n/a` and its `status` prints a key-funded line plus the account's reading, instead of HANDOFF DUE. The context cap and the spawn brake are unchanged for it. limits.json is still written with the account's real figures.",
+      "consequence": "Nothing changes unless a host exports SRCODE_KEY_SESSION. When one does, only the session it names stops being gated on the plan's windows; every other session on the account, including Crawlers that inherit the variable under their own ids, is gated exactly as before.",
+      "why_it_qualifies": "narrows which sessions reach the limit gate's refusal and the watchdog's park. Requested by SRCode's owner as a cross-tool contract, 2026-12-17."
+    },
+    {
+      "seq": 114,
+      "sha": "(this commit)",
+      "notice": true,
+      "verb": "write guard (Write/Edit/Bash) / designcheck / status / authorize",
+      "change": "A new opt-in project key, `design_gate: {\"paths\": [globs], \"headings\": [texts]}`, refuses a write to a matching path from a session showrunner spawned (SHOWRUNNER_CRAWLER set) until `showrunner design status` answers `yes` for the tree and the design note carries every required heading. Every other answer refuses: `no`, `unknown`, `none` (which showrunner never gives a Crawler), a showrunner too old to answer (exit 2), a missing SHOWRUNNER_BIN, or an answer that disagrees with its exit code. `authorize --path design-gate` lifts one refusal and the guard says so. A malformed key is reported by `status` and gates nothing.",
+      "consequence": "Nothing changes for a project without the key, or for any session showrunner did not spawn. A project that sets it sees its showrunner Crawlers refused on product paths until the lead acks the leaf's design.",
+      "why_it_qualifies": "a new refusal on writes, opt-in per project. Requested on game_loop#161 after a Crawler built a duplicate of a component instead of a variant, 2026-12-17."
     }
   ],
   "schema": 1
