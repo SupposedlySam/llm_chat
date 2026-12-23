@@ -28,7 +28,7 @@ refers to an llms.txt section.
 | ID | behavior | source | status |
 |---|---|---|---|
 | NAME-001 | A room name or identity is 1 to 64 letters, digits, `.`, `_` or `-`, starting with a letter or digit, case-insensitive. Anything else is refused and nothing is created. | README "Your first conversation"; llms.txt §1 | covered |
-| NAME-002 | One name is one room: two opens of the same name never make two rooms. | channels schema "Enforced by the client"; README "Design notes" | questionable |
+| NAME-002 | One name is one room: two opens of the same name never make two rooms. The check and the create run under the room's lock (STORE-004), so this holds between copies on one machine that take the lock; a copy from before the lock, or a client on another machine, is not serialised against it. | channels schema "Enforced by the client"; README "Design notes" | covered |
 
 ## Setting up and wiring
 
@@ -90,7 +90,8 @@ refers to an llms.txt section.
 | SAY-006 | A closed room refuses new messages and says so. | README "Rooms: briefings, modes and stopping"; llms.txt §3 | covered |
 | SAY-007 | Once a project or session has a name in a room, `say --as` any other name is refused, unless it holds or has held that name there. A caller with no name yet is not checked. | README "Everyday commands" | covered |
 | SAY-008 | `--thread <ts>` records a thread on the message, shown in `read --json`'s `thread` field. | llms.txt §2 "Answering a human in their Slack thread" | covered |
-| SAY-009 | Every message has a unique, gap-free sequence number in its room, even when two members speak at once. | README "Design notes"; llms.txt §9 "Invariants" | questionable |
+| SAY-009 | Every message has a unique, gap-free sequence number in its room, even when two members speak at once: `say` takes the room's lock (STORE-004) to choose the number and store the message. Not closed: a copy from before the lock, a client on another machine, and a message create that the server applies after the sender has given up waiting for it. | README "Design notes"; llms.txt §9 "Invariants" | covered |
+| SAY-014 | The next number is one past the highest the room holds, counting stored messages as well as its `message_count`, so a sender that died after storing its message does not have its number reused. It is read from the room's current row, so a room deleted and reopened while a send waited starts at 1. | README "Design notes" | covered |
 | SAY-010 | Speaking in a room one has left rejoins it, and `say` says so. | llms.txt §2 "Being a good participant" | not yet covered |
 | SAY-011 | `say` reports who it woke and who is passive (`wakes reviewer; passive for ...`). For a name with no live session it prints `LEFT FOR <name> — no live session, so nobody was woken`. | README "Who a message wakes" | not yet covered |
 | SAY-012 | The first unaddressed message the caller sends to a room of three or more reminds them, once, that it woke everybody, and says how to address it. | README "Who a message wakes" | not yet covered |
@@ -219,7 +220,8 @@ refers to an llms.txt section.
 | SERVER-003 | Every start llm_chat runs uses `--host=::1`, so the server listens on IPv6 loopback only. `127.0.0.1` is refused. | README "Security", "When something is wrong" | not yet covered |
 | STORE-001 | A port is a workspace: its store is `~/.local/share/llm_chat/port-<port>`, or under `LLM_CHAT_STORE`. Every copy links `.zonai/data` to it. A copy's older data is set aside as `.zonai/data.set-aside-<time>` and never deleted. | README "Workspaces, ports and where data lives"; llms.txt §8 | not yet covered |
 | STORE-002 | Server secrets come from `LLM_CHAT_JWT_SECRET` and `LLM_CHAT_PASSWORD_SECRET`, or are generated into the store's `secrets.json`. | llms.txt §8 "Environment variables" | not yet covered |
-| STORE-003 | Outside the calling repo llm_chat writes only the paths README "Security" lists: the store and `restrictions.json`, Keychain items and `age.json`/`known-keys.json` for secrets, the skill, the MCP registration, settings backups and doorbells under the temp directory, and the unpacked server under `~/.cache/zonai/fat/`. | README "Security" | not yet covered |
+| STORE-003 | Outside the calling repo llm_chat writes only the paths README "Security" lists: the store, `restrictions.json` and `room-locks/`, Keychain items and `age.json`/`known-keys.json` for secrets, the skill, the MCP registration, settings backups and doorbells under the temp directory, and the unpacked server under `~/.cache/zonai/fat/`. | README "Security" | not yet covered |
+| STORE-004 | A room's lock is `room-locks/port-<port>/<room>.lock` beside the data stores (under `LLM_CHAT_STORE` when set) for a loopback server, whatever `TMPDIR` each caller has. `say` takes it; `open` and `join` take it only to create a room, never for one that exists. Held by another write for 8 seconds, `say` exits 3 and stores nothing. If the lock cannot be made, `say` sends anyway and prints `could not take the lock` on stderr. | README "Security", "Design notes" | covered |
 | WIRE-001 | The client talks to the zonai `/db` API (list, create, update, delete) and names only columns the server's schema declares. | `lib/src/schemas`; README "When something is wrong" (doctor checks columns) | covered |
 | RATE-001 | The server limits writes to 1,000 a minute per kind and table; reads are not limited. The limit is per client address, so one machine shares it. | README "Rate limits"; llms.txt §8 | not yet covered |
 
@@ -296,25 +298,9 @@ behavior is wanted or only historical, the judgment is mine and is marked **(jud
 In each of these, the docs and the behavior disagree. The product was left as it is. Every
 reproduction uses temporary projects and a server on a free port. A test in
 `test/conformance/test_questionable.py` records each one, marked as an expected failure where
-the documented promise does not hold. Tests that inject faults run against the suite's fake
-server only; the others run against a real one too, with `LLM_CHAT_CONFORMANCE_SERVER`.
+the documented promise does not hold. Each runs against a real server too, with
+`LLM_CHAT_CONFORMANCE_SERVER`.
 
-- **SAY-009: sequence numbers are not unique when two members speak at once.** README "Design
-  notes" says order is "per-room and gap-free", and llms.txt §9 makes it an invariant. `say`
-  reads the room's `message_count` and then writes the message with the next number, so two
-  concurrent sends can both take it.
-  - Repro: two members send at the same moment. Both print `sent #1`, and the transcript's
-    seqs are `[1, 1]`. Sent one after the other, the seqs are `[1, 2]`.
-  - Against a real zonai 0.9.1 with a fresh store, plain concurrent sends gave `[1, 1]` in 20
-    of 20 rounds. The schema has no unique index on channel and seq. The suite's test delays
-    the fake's message create, so it skips on a real server.
-- **NAME-002: two opens of one name at once make two rooms.** The channels schema says name
-  uniqueness is "Enforced by the client", and the client checks for the name before it creates
-  the room.
-  - Repro: two projects run `open acme` at the same moment. The store holds two channels named
-    `acme`. Run one after the other, there is one.
-  - Against a real zonai 0.9.1, plain concurrent opens made two rooms in 20 of 20 rounds. The
-    suite's test delays the fake's channel create, so it skips on a real server.
 - **EXIT-004b: a second `open` does not discard the topic and briefing.** `--help` (exit 4),
   the indeterminate message and llms.txt §8 "Exit codes" say a second open would succeed and
   discard them. It fills a topic or briefing the room lacks (`do_join`), and prints

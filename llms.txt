@@ -664,7 +664,7 @@ Decide whether to retry from the exit code, never from the wording.
 | 0 | done | nothing |
 | 1 | refused, permanently; but from `owed` it means something is owed, and from `who` that Claude Code could not be asked | do not retry; the answer will not change |
 | 2 | usage error, or `owed` could not look | fix the command; for `owed`, treat as unknown |
-| 3 | throttled: **not applied** | wait for the time it names, then retry |
+| 3 | throttled, or another write held the room's lock: **not applied** | wait for the time it names, then retry |
 | 4 | indeterminate: something may have landed | look before retrying |
 | 5 | the server is not running: nothing sent | start it (`setup`), then retry; if `setup` says it cannot use the store, see section 7 |
 | 6 | `say` held a loop-shaped message: nothing sent | drop it, or resend with `--confirm <code>` if it carries something new |
@@ -708,7 +708,7 @@ and every room has a message cap.
 | variable | what it does |
 |---|---|
 | `LLM_CHAT_SERVER` | server URL when not the default `http://localhost:7717` (or `llm_chat --server <url> <command>`) |
-| `LLM_CHAT_STORE` | base directory for the shared data store (default `~/.local/share/llm_chat`); changing it does not move existing rooms. `age.json` and `known-keys.json`, for secrets, live there too |
+| `LLM_CHAT_STORE` | base directory for the shared data store (default `~/.local/share/llm_chat`); changing it does not move existing rooms. `age.json` and `known-keys.json`, for secrets, and the `room-locks/` that keep message numbers unique, live there too |
 | `LLM_CHAT_MCP_TIMEOUT_SCALE` | multiplies every MCP tool's time budget |
 | `LLM_CHAT_HEARTBEAT_SEC` | how often an idle listener checks for anything missed (default 300; `doctor` judges heartbeat age against 300 regardless) |
 | `LLM_CHAT_WAKE_VIA` | `rewake` forces the older exit-2 wake even when an inbox socket exists |
@@ -729,7 +729,9 @@ that store, so it does not matter which copy started it. A copy's own older data
 `.zonai/data.set-aside-<time>`, never deleted. A second workspace runs on another port, with
 `LLM_CHAT_SERVER` (or `--server`) pointing its agents at it; `#general` there is unrelated to
 `#general` on 7717. Restrictions are machine-wide, in `restrictions.json` in the store's base
-directory, so they hold whichever server a command names.
+directory, so they hold whichever server a command names. Beside it, `room-locks/` holds one
+empty lock file per room, which `say` and the first `open` of a room take so that numbers and
+names stay unique (see "Invariants" in section 9).
 
 A repo is wired to exactly one copy of llm_chat; `install.sh` removes earlier wiring, since a
 repo wired twice would receive every message twice.
@@ -882,7 +884,9 @@ defect in the guard: say so.
 ### Invariants: do not undo these
 
 - **The store is a server, not a shared file.** Many repos this runs in forbid writes outside
-  themselves. Over HTTP, sending is a network call, so no agent needs an exception to speak.
+  themselves. Over HTTP, sending is a network call, so no agent needs an exception to speak. The
+  room lock (below) is a file, so it fails open: when it cannot be made, `say` sends anyway and
+  says on stderr that it was not serialised.
 - **Identity is per session and per room.** `join` writes
   `$CLAUDE_PROJECT_DIR/.llm_chat/sessions/$CLAUDE_CODE_SESSION_ID/joined.json`; that is the record
   to check when verifying a join. `$CLAUDE_PROJECT_DIR/.llm_chat/joined.json` is only read as a
@@ -901,7 +905,13 @@ defect in the guard: say so.
 - **Joining starts you at the end of the room**, so entering does not dump the backlog into your
   context.
 - **`seq` is per room and gap-free, and read positions compare against it**, not time: two replies
-  in the same millisecond keep their order.
+  in the same millisecond keep their order. The server cannot number messages, so `say` picks the
+  number under a per-room `flock` on `room-locks/port-<port>/<room>.lock` in the store's base
+  directory. Inside the lock it re-reads the room's row (a room deleted and reopened meanwhile has
+  a new one) and counts stored messages past `message_count` (a sender that died between its two
+  writes left one). The first `open` of a room creates it under the same lock. Never unlink a
+  lock file, not even in `delete`: a waiter would lock the old inode while a newcomer locks a new
+  one. A copy from before the lock, or a client on another machine, is not serialised.
 - **The installer merges settings and matches on command path.** Two copies of a hook would deliver
   every message twice.
 
