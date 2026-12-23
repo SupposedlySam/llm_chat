@@ -34,6 +34,7 @@ class Machine:
         self.fake = FakeServer()
         self.project = os.path.join(root, name)
         os.makedirs(self.project, exist_ok=True)
+        self.store = os.path.join(self.project, "store")
 
     def run(self, args, server=None, text=None, project=None):
         """The bridge's CLI seam, served by the real CLI against this
@@ -50,10 +51,15 @@ class Machine:
                 f.write(text)
             args = list(args) + ["--file", path]
         saved = (sys.argv, cli.call, os.environ.get("CLAUDE_PROJECT_DIR"),
-                 os.environ.pop("CLAUDE_CODE_SESSION_ID", None))
+                 os.environ.pop("CLAUDE_CODE_SESSION_ID", None),
+                 os.environ.get("LLM_CHAT_STORE"))
         sys.argv = ["llm_chat"] + list(args)
         cli.call = self.fake.call
         os.environ["CLAUDE_PROJECT_DIR"] = project
+        # EACH MAC HAS ITS OWN HOME. Room state (cursors, --once records)
+        # lives beside the store; two machines in one process must not share
+        # it, and neither may write into the real home.
+        os.environ["LLM_CHAT_STORE"] = self.store
         out, err = io.StringIO(), io.StringIO()
         try:
             with redirect_stdout(out), redirect_stderr(err):
@@ -66,6 +72,10 @@ class Machine:
                 os.environ["CLAUDE_PROJECT_DIR"] = saved[2]
             if saved[3] is not None:
                 os.environ["CLAUDE_CODE_SESSION_ID"] = saved[3]
+            if saved[4] is None:
+                os.environ.pop("LLM_CHAT_STORE", None)
+            else:
+                os.environ["LLM_CHAT_STORE"] = saved[4]
         return code or 0, out.getvalue(), err.getvalue()
 
     def say(self, identity, text, *flags):
@@ -256,6 +266,18 @@ class BridgeTest(unittest.TestCase):
         self.cycle(self.jonah)
         self.assertEqual(len(self.from_(self.jonah, "bob.owner")), 1)
 
+    def test_a_hub_message_delivered_TWICE_is_stored_once(self):
+        """HUB-002. A say that exited 4, or was killed, may be stored all the
+        same, and the next poll delivers the same hub message again."""
+        self.cycle()
+        self.bob.say("owner", "one")
+        self.cycle(self.bob, self.jonah)
+        self.assertEqual(len(self.from_(self.jonah, "bob.owner")), 1)
+        message = next(m for m in self.said_on_hub() if m["text"] == "one")
+        with redirect_stderr(io.StringIO()):
+            self.assertTrue(self.jonah.bridge.deliver(ROOM, message))
+        self.assertEqual(len(self.from_(self.jonah, "bob.owner")), 1)
+
     def test_an_addressee_who_LEFT_does_not_wedge_the_room(self):
         self.cycle()
         self.jonah.say("acme", "hello")
@@ -367,6 +389,7 @@ class BridgeTest(unittest.TestCase):
         self.addCleanup(lambda: os.environ.__setitem__("LLM_CHAT_STORE", saved)
                         if saved is not None
                         else os.environ.pop("LLM_CHAT_STORE", None))
+        self.jonah.store = store  # jonah's CLI reads the record written here
         config = os.path.join(self.tmp.name, "bridge.json")
         with open(config, "w") as f:
             json.dump({"rooms": [ROOM]}, f)

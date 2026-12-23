@@ -525,7 +525,14 @@ class Bridge:
             for name in remote:
                 if not self.ensure_proxy(room, name):
                     return False
-            args = ["say", room, "--as", proxy] + audience_flags(audience)
+            # ONE HUB MESSAGE IS ONE LOCAL MESSAGE. A say that exits 4, or is
+            # killed, may still be stored, and the next poll delivers the
+            # same hub message again; the key makes that repeat look first
+            # instead of storing a copy (write-landed).
+            once = ["--once", "hub:%s:%s" % (message.get("origin"),
+                                             message.get("origin_seq"))]
+            args = ["say", room, "--as", proxy] + audience_flags(audience) \
+                + once
             code, out, err = self.cli(args, text=message.get("text") or "")
             if code == EXIT_REFUSED and audience not in (None, AUDIENCE_ALL,
                                                          AUDIENCE_NONE):
@@ -536,7 +543,7 @@ class Bridge:
                       % (room, (err or out).strip().splitlines()[0]),
                       file=sys.stderr)
                 code, out, err = self.cli(
-                    ["say", room, "--as", proxy, "--to-none"],
+                    ["say", room, "--as", proxy, "--to-none"] + once,
                     text=message.get("text") or "")
         if code != 0:
             print("could not post hub #%d into #%s as %s (exit %d): %s"

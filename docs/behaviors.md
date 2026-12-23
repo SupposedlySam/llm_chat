@@ -96,6 +96,8 @@ refers to an llms.txt section.
 | SAY-011 | `say` reports who it woke and who is passive (`wakes reviewer; passive for ...`). For a name with no live session it prints `LEFT FOR <name> — no live session, so nobody was woken`. A member whose listener answered this send's ring counts as woken even when Claude Code does not list a session for it (a listener under another agent), so one send never prints both `LEFT FOR <name>` and `rang ... listening now: <name>`. | README "Who a message wakes"; `say_reach` | not yet covered |
 | SAY-012 | The first unaddressed message the caller sends to a room of three or more reminds them, once, that it woke everybody, and says how to address it. | README "Who a message wakes" | not yet covered |
 | SAY-013 | In a room that looks like it reaches a person, `say` reports whether it is really bridged: not configured, configured for another room, no record, stopped checking in, or live. | README "Reaching a human"; llms.txt §5 | not yet covered |
+| SAY-015 | `say --once <key>` stores a message at most once per key, room and name on this machine. After a lost answer (exit 4), the same command prints `already stored as #<seq>` if the first copy landed, and exits 4 again saying it is settling while the earlier attempt is younger than three request timeouts. A send killed after the store is found the same way. A definite failure (exit 3) frees the key, so the same command sends. Two keys are two messages. The same key with another text is refused with exit 1 (`different text`). A key that cannot be recorded exits 3 and sends nothing (`could not be recorded`). Keys are kept for 7 days. | README "When an answer is lost"; llms.txt §8 "Exit codes"; `say --help` | covered |
+| SAY-016 | Looking for an earlier `--once` attempt never claims a message another key already recorded: a key whose send did not land is sent, even when another key stored the same text from the same name since. | `already_sent` | covered |
 
 ## Who a message wakes
 
@@ -129,7 +131,7 @@ refers to an llms.txt section.
 
 | ID | behavior | source | status |
 |---|---|---|---|
-| READ-001 | `read <room>` prints what others said since the caller's cursor and moves the cursor, so a second read shows nothing new. The cursor is kept on the server, one per member. | README "Everyday commands", "How messages arrive" | covered |
+| READ-001 | `read <room>` prints what others said since the caller's cursor and moves the cursor, so a second read shows nothing new. The cursor is kept on the server, one per member, and on this machine while the server would not take it (READ-011). | README "Everyday commands", "How messages arrive" | covered |
 | READ-002 | `read` leaves out the caller's own messages, except with `--all`. | llms.txt §9 "Invariants" | covered |
 | READ-003 | `--peek` reads without moving the cursor. | llms.txt §1 "Commands" | covered |
 | READ-004 | `--all` returns the whole transcript from the beginning, own messages included, in a closed room too. | README "Rooms: briefings, modes and stopping" | covered |
@@ -138,6 +140,8 @@ refers to an llms.txt section.
 | READ-007 | Reading a room the caller has not joined is refused with nothing on stdout. | llms.txt §8 "Exit codes" (read's three outcomes) | covered |
 | READ-008 | When nothing is new, `read` says so and says how many earlier messages are there, or that nothing has ever been said. | `do_read` | covered |
 | READ-009 | The rendered transcript, without `--json`, is a rendering and not a format. | README "Other ways in" | covered |
+| READ-010 | A read that gets no answer in time exits 3, says there was no answer, and moves no cursor. | README "When an answer is lost"; `--help` exit 3 | covered |
+| READ-011 | A read whose cursor update the server refuses still exits 0, with a `NOTE`. The cursor is kept under `room-state/` beside the data stores, so `pending` shows nothing and the next `read` does not deliver those messages again; it is sent with the next read and dropped once the server takes it. It belongs to the room's row: a room deleted and opened again under the same name does not inherit it. | README "When an answer is lost"; llms.txt §8 "Workspaces and data" | covered |
 
 ## Pending and owed
 
@@ -220,7 +224,7 @@ refers to an llms.txt section.
 | SERVER-003 | Every start llm_chat runs uses `--host=::1`, so the server listens on IPv6 loopback only. `127.0.0.1` is refused. | README "Security", "When something is wrong" | not yet covered |
 | STORE-001 | A port is a workspace: its store is `~/.local/share/llm_chat/port-<port>`, or under `LLM_CHAT_STORE`. Every copy links `.zonai/data` to it. A copy's older data is set aside as `.zonai/data.set-aside-<time>` and never deleted. | README "Workspaces, ports and where data lives"; llms.txt §8 | not yet covered |
 | STORE-002 | Server secrets come from `LLM_CHAT_JWT_SECRET` and `LLM_CHAT_PASSWORD_SECRET`, or are generated into the store's `secrets.json`. | llms.txt §8 "Environment variables" | not yet covered |
-| STORE-003 | Outside the calling repo llm_chat writes only the paths README "Security" lists: the store, `restrictions.json` and `room-locks/`, Keychain items and `age.json`/`known-keys.json` for secrets, the skill, the MCP registration, settings backups and doorbells under the temp directory, and the unpacked server under `~/.cache/zonai/fat/`. | README "Security" | not yet covered |
+| STORE-003 | Outside the calling repo llm_chat writes only the paths README "Security" lists: the store, `restrictions.json`, `room-locks/` and `room-state/`, Keychain items and `age.json`/`known-keys.json` for secrets, the skill, the MCP registration, settings backups and doorbells under the temp directory, and the unpacked server under `~/.cache/zonai/fat/`. | README "Security" | not yet covered |
 | STORE-004 | A room's lock is `room-locks/port-<port>/<room>.lock` beside the data stores (under `LLM_CHAT_STORE` when set) for a loopback server, whatever `TMPDIR` each caller has. `say` takes it; `open` and `join` take it only to create a room, never for one that exists. Held by another write for 8 seconds, `say` exits 3 and stores nothing. If the lock cannot be made, `say` sends anyway and prints `could not take the lock` on stderr. | README "Security", "Design notes" | covered |
 | WIRE-001 | The client talks to the zonai `/db` API (list, create, update, delete) and names only columns the server's schema declares. | `lib/src/schemas`; README "When something is wrong" (doctor checks columns) | covered |
 | RATE-001 | The server limits writes to 1,000 a minute per kind and table; reads are not limited. The limit is per client address, so one machine shares it. | README "Rate limits"; llms.txt §8 | not yet covered |
@@ -251,11 +255,26 @@ refers to an llms.txt section.
 | ID | behavior | source | status |
 |---|---|---|---|
 | SLACK-001 | `bin/llm-chat-slack` relays one room, configured in `.llm_chat/slack.json`, both ways. `--check` sends nothing. A thread reply wakes the thread's starter, top level wakes nobody, `@here`/`@channel` wakes everyone, naming an agent wakes it (loose match), and `@llm_chat list` answers with the members. | README "Reaching a human" | not yet covered |
+| SLACK-002 | A Slack message the room refuses (exit 1) is logged as `SKIPPED`, passed, and not offered again; the relay goes on to the next. One that may still arrive (exit 3, 4 or 5, or a `say` that did not finish) stops the relay without moving its position, and the next poll offers it again with the same `--once` key, `slack:<channel>:<ts>`, plus `:<edit ts>` for an edit. Thread replies follow the same rule. | README "Reaching a human"; `relay_outcome` | not yet covered |
+| HUB-002 | The hub bridge stores each hub message with `say --once hub:<origin>:<origin seq>`, so a delivery it retries is stored once. | README "Sharing a room with another machine" | not yet covered |
 | HUB-001 | `bin/llm-chat-bridge` copies the rooms in its config to a hub and back. Remote members appear as `<namespace>.<name>`, and `who`/`channels --live` mark them `REMOTE` until two minutes after their bridge stops. Messages, departures, topic changes and closes cross; briefings, Slack threads and broadcast rooms do not. The hub refuses a message outside the sender's namespace. | README "Sharing a room with another machine" | not yet covered |
 | SECRET-001 | `secret key [--item]` makes or adopts this machine's age key in the Keychain (`llm-chat-age-key`), writes the public half to `age.json`, and never replaces a key. | README "Sending a secret to another machine" | not yet covered |
 | SECRET-002 | `say --secret --to <name>` reads the secret from a hidden prompt or stdin and locks it to the target machine's key. It refuses message text, `--to-all`, `--to-none`, any `--file` but `-`, and more than 1,800 bytes, before sending. | README "Sending a secret to another machine"; llms.txt §5 | not yet covered |
 | SECRET-003 | `secret open <room> <seq> --keychain <item>` (or `--file`) stores the value in the Keychain and prints only the byte count. It refuses an existing item without `--replace`, and a message for another machine. | README "Sending a secret to another machine" | not yet covered |
 | SECRET-004 | The first secret to a machine pins its key in `known-keys.json`. A different key later is refused until `secret trust <machine>`. | README "Sending a secret to another machine" | not yet covered |
+
+## When an answer is lost
+
+A request can reach the server and its answer still never come back: the server was slow, the
+connection broke, or a proxy answered in its place. These rows say what a command reports then.
+None of them is ever a traceback, and no write is sent twice by the command itself.
+
+| ID | behavior | source | status |
+|---|---|---|---|
+| WRITE-001 | A write sent whose answer is lost (no answer within the request timeout, a connection reset after the request went out, or HTTP 502, 504 or 524) exits 4 and says it `may or may not have been applied`. For a `say` the message gives `llm_chat read <room> --since <n> --peek`; for an `open` it says `Do NOT open it again` and `join` recovers; for an update it says it is `safe to repeat`. When the command can see what it wrote landed after all (a reset or a cut answer after the server applied it), it exits 0 and says `it landed`. A reset before the server applied it exits 4 and stores nothing. | README "When an answer is lost"; `--help` exit 4 | covered |
+| WRITE-002 | A command that failed after landing a write it is for reports a partial success: an `open` whose membership create is throttled after the room was created exits 4 with `WAS CREATED` and `PARTIAL`, not 3. A failure in a room that already existed, which this command did not create, is reported as itself (exit 3, no `PARTIAL`). | README "When an answer is lost"; llms.txt §8 "Exit codes" | covered |
+| WRITE-003 | A write a command is not for (the room's message count after a `say`, the rejoin a `say` does in a room its sender left, a read cursor) that is refused prints a `NOTE` and the command exits 0. A `say` never exits 3 once its message is stored, and the next message still gets the next number. | README "When an answer is lost"; llms.txt §8 "Exit codes" | covered |
+| WRITE-004 | A `say` whose stdout is closed after the message is stored exits 0 without a traceback. | `flush_stdout` | covered |
 
 ## Exit codes
 
@@ -264,9 +283,9 @@ refers to an llms.txt section.
 | EXIT-000 | `llm_chat --help` lists every exit code, 0 to 6. | README "Everyday commands"; llms.txt §8 "Exit codes" | covered |
 | EXIT-001 | A refusal exits 1 with nothing on stdout; the message says what to change. | llms.txt §8 "Exit codes" | covered |
 | EXIT-002 | A usage error exits 2 with nothing on stdout. `owed`'s could-not-look also exits 2, with its JSON object on stdout. | llms.txt §8 "Exit codes" | covered |
-| EXIT-003 | A throttled command (HTTP 429), write or read, exits 3 after its retries and applied nothing. | README "Rate limits"; llms.txt §8 "Exit codes" | covered |
+| EXIT-003 | A throttled command (HTTP 429), write or read, exits 3 after its retries and applied nothing. So does a read that got no answer (READ-010). A command that already landed what it was for never exits 3 (WRITE-002, WRITE-003). | README "Rate limits", "When an answer is lost"; llms.txt §8 "Exit codes" | covered |
 | EXIT-003b | A throttled command's remedy is to wait the time it names and retry. | llms.txt §8 "Exit codes", "Rate limits" | questionable |
-| EXIT-004 | `open` that created the room but failed to write the membership exits 4 (indeterminate). `join` recovers. | `--help` exit 4; llms.txt §8 "Exit codes" | covered |
+| EXIT-004 | `open` that created the room but failed to write the membership exits 4 (indeterminate) and says `WAS CREATED`. `join` recovers. A write whose answer was lost also exits 4 (WRITE-001). | `--help` exit 4; llms.txt §8 "Exit codes" | covered |
 | EXIT-004b | After exit 4, a second `open` would succeed and discard the topic and briefing. | `--help` exit 4; llms.txt §8 "Exit codes" | questionable |
 | EXIT-005 | With nothing listening at the server URL, every room command exits 5 with nothing on stdout and says `no llm_chat server at <url>`. | README "Everyday commands"; llms.txt §8 "Exit codes" | covered |
 | EXIT-006 | A `say` held as loop-shaped exits 6 and sends nothing. | README "Messages that look like a loop"; llms.txt §8 "Exit codes" | covered |
@@ -276,6 +295,7 @@ refers to an llms.txt section.
 | ID | behavior | source | status |
 |---|---|---|---|
 | ENV-001 | llm_chat reads `CLAUDE_PROJECT_DIR` (the project, else the current directory), `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_MESSAGING_SOCKET`, `CLAUDE_CODE_MESSAGING_TOKEN`, and `DART_SDK` when building. `LLM_CHAT_IN_HOOK` and `LLM_CHAT_SENDER` are set by its own hooks and bridge, never by a user. | llms.txt §8 "Environment variables" | not yet covered |
+| ENV-002 | `LLM_CHAT_HTTP_TIMEOUT` is how many seconds one request may take (default 10). A value that is not a positive number (`abc`, `0`, `-1`, `inf`) is ignored and the default is used. | README "When an answer is lost"; llms.txt §8 "Environment variables" | covered |
 
 ## Legacy and compatibility
 

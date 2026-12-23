@@ -1029,7 +1029,9 @@ OUTCOMES = {
     2: "usage error, or `owed`'s COULD NOT LOOK — read the payload to tell "
        "which",
     3: "THROTTLED — not applied; retry after a pause",
-    4: "INDETERMINATE — something landed and something did not",
+    4: "INDETERMINATE — something may have landed; do NOT blindly retry. "
+       "A say may already be stored: read the room and say it again only "
+       "if it is not there",
     5: "UNREACHABLE — nothing is listening; nothing was sent",
     6: "NEEDS CONFIRMATION — held as loop-shaped, nothing sent; resend with "
        "confirm only if it carries something new",

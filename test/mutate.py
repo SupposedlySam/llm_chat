@@ -450,9 +450,9 @@ MUTATIONS = [
     # ── the room lock (SAY-009, SAY-014, NAME-002, STORE-004) ──────────────
     ("a message is numbered and stored under the room's lock", "bin/llm_chat",
      "    with room_lock(server, name):\n"
-     "        chan = refuse_unsendable(name, get_channel(server, name))",
+     "        chan = get_channel(server, name)\n        record = None",
      "    with contextlib.nullcontext():\n"
-     "        chan = refuse_unsendable(name, get_channel(server, name))",
+     "        chan = get_channel(server, name)\n        record = None",
      "two members speaking at once both take count + 1, and a reader whose "
      "cursor moved to the first #N never receives the second (SAY-009)"),
 
@@ -465,9 +465,8 @@ MUTATIONS = [
      "(SAY-014)"),
 
     ("the room's row is read again inside the lock", "bin/llm_chat",
-     "        chan = refuse_unsendable(name, get_channel(server, name))\n"
-     '        count = chan.get("message_count", 0)',
-     '        count = chan.get("message_count", 0)',
+     "        chan = get_channel(server, name)\n        record = None\n",
+     "        record = None\n",
      "a send that waited while its room was deleted and reopened numbers "
      "from the old room's count and moves a row that is gone, so the new "
      "room's first message is #2 and its count stays 0 (SAY-014)"),
@@ -1383,8 +1382,8 @@ MUTATIONS = [
      "noticed"),
 
     ("speaking in a room you left rejoins you", "bin/llm_chat",
-     'rejoined = bool(me.get("done"))',
-     'rejoined = False',
+     '    if me.get("done"):\n        with incidental(',
+     '    if False:\n        with incidental(',
      "an agent that left asks a new question and is never woken by the "
      "answer"),
 
@@ -2899,10 +2898,8 @@ MUTATIONS = [
     # showed up as a SURVIVOR the moment the sweep started running tests,
     # which is the only reason anybody looked.
     ("say checks the exit code", "bin/llm-chat-slack",
-     "    if done.returncode != 0:\n"
-     "        why = (done.stderr or done.stdout or \"\").strip().splitlines()",
-     "    if False:\n"
-     "        why = (done.stderr or done.stdout or \"\").strip().splitlines()",
+     "    outcome = relay_outcome(done.returncode)",
+     "    outcome = relay_outcome(0)",
      "a relay refused by the CLI — a closed room, the message cap, a server "
      "that went away — reports success, the caller counts it, and the cursor "
      "moves past a message that never left. subprocess.run does not raise on "
@@ -3496,7 +3493,7 @@ MUTATIONS = [
 
     ("the cursor guard compares against the CURSOR, not the bound",
      "bin/llm_chat",
-     '            if not peek and high_water > member.get("seen_seq", 0):',
+     '            if not peek and high_water > cursor.seq:',
      "            if not peek and high_water > since:",
      "reading an older range yields a high_water above the requested bound "
      "but BELOW where the cursor sits, so the commit REWINDS it and every "
@@ -3562,9 +3559,8 @@ MUTATIONS = [
      "undo"),
 
     ("a failure AFTER the room exists says the room exists", "bin/llm_chat",
-     "    except SystemExit as stop:\n        if not created_here:\n"
-     "            raise",
-     "    except SystemExit as stop:\n        if True:\n            raise",
+     "            raise LEDGER.partial(stop) from None",
+     "            raise stop from None",
      "`open` is two writes and a 429 between them leaves the room created "
      "while the caller sees only the error — so it opens the room again, "
      "which succeeds and SILENTLY DISCARDS the corrected topic and briefing "
@@ -3572,8 +3568,8 @@ MUTATIONS = [
 
     ("a room that already existed is not called a PARTIAL success",
      "bin/llm_chat",
-     "        if not created_here:\n            raise",
-     "        if False:\n            raise",
+     "            if not outer or stop.code in (None, 0) or not LEDGER.writes:",
+     "            if not outer or stop.code in (None, 0):",
      "every failure on an existing room claims it was just created, which is "
      "a new false statement traded for the old one"),
 
@@ -3843,6 +3839,201 @@ MUTATIONS = [
      "a week-long timeout blocks in the background rather than answering — so "
      "a session that starts deaf after a host restart learns it from nothing, "
      "which is the 32 minutes in #20"),
+
+    # ── write-landed: a failed command must not lie about whether its write
+    # landed (WRITE-001..004, READ-010/011, SAY-015/016, SLACK-002, HUB-002,
+    # ENV-002) ──
+    ("a write whose answer was lost is not called unapplied", "bin/llm_chat",
+     '                    "landed": False if method == "GET" else None}',
+     '                    "landed": False}',
+     "a create slower than the timeout stored its row and the caller was "
+     "told it had not, so the retry stored it twice — the bug this leaf is "
+     "named for"),
+
+    ("a gateway timeout may have been applied", "bin/llm_chat",
+     "UNKNOWN_OUTCOME_STATUS = (502, 504, 524)",
+     "UNKNOWN_OUTCOME_STATUS = ()",
+     "a proxy that gave up waiting says nothing about the server behind it, "
+     "and a 504 on a write read as 'not applied' is the same lie as a "
+     "timeout"),
+
+    ("a read with no answer is THROTTLED, not refused", "bin/llm_chat",
+     '    if res.get("unanswered"):\n        raise Throttled(',
+     '    if False:\n        raise Throttled(',
+     "a read that timed out changed nothing and may work in a moment; exit 1 "
+     "tells a caller to stop over a read that only has to be tried again"),
+
+    ("an incidental write is not a primary one", "bin/llm_chat",
+     "        if not self.quiet:\n            self.writes.append(",
+     "        if True:\n            self.writes.append(",
+     "the count after a say would enter the ledger, and the next failure "
+     "would call a partial success over a write nobody asked for"),
+
+    ("an incidental refusal is a note", "bin/llm_chat",
+     '                                        "exit %s" % stop.code),\n'
+     "              file=sys.stderr)\n        return True",
+     '                                        "exit %s" % stop.code),\n'
+     "              file=sys.stderr)\n        return False",
+     "say stored the message and then exited 3 'NOT applied' over a "
+     "throttled count update, and the caller's retry stored it twice"),
+
+    ("nothing after the store fails the send", "bin/llm_chat",
+     "                  % (self.summary, cause[0]), file=sys.stderr)\n"
+     "        return True",
+     "                  % (self.summary, cause[0]), file=sys.stderr)\n"
+     "        return False",
+     "a refused rejoin or a crash in the prints after a stored message exits "
+     "non-zero, and the message is sent again"),
+
+    ("a reader that went away costs the output, not the exit",
+     "bin/llm_chat",
+     "    except (OSError, ValueError, AttributeError):\n"
+     "        with contextlib.suppress(OSError, ValueError, AttributeError):\n"
+     "            devnull",
+     "    except ():\n"
+     "        with contextlib.suppress(OSError, ValueError, AttributeError):\n"
+     "            devnull",
+     "a closed pipe after the message is stored ends in a traceback and exit "
+     "1, and the caller sends it again"),
+
+    ("a lost create is looked for before it is called unknown",
+     "bin/llm_chat",
+     "        stored = rows(server, table, look)",
+     "        stored = []",
+     "a reset after the row landed would be exit 4 over a message that is "
+     "plainly there, and the caller is left to find it by hand"),
+
+    ("--once is checked before it sends", "bin/llm_chat",
+     "        if once is not None and chan is not None:",
+     "        if False:",
+     "the key is ignored, so the retry after a lost answer stores the message "
+     "a second time"),
+
+    ("the --once entry is written BEFORE the create", "bin/llm_chat",
+     "        if record is not None:\n            record.claim(once, text, top)"
+     "\n        try:",
+     "        try:",
+     "a send killed after the store leaves no trace, and the resend stores "
+     "it again"),
+
+    ("a stored message is recorded under its key", "bin/llm_chat",
+     '        self.entries.setdefault(key, {})["seq"] = seq',
+     '        self.entries.setdefault(key, {})["seq"] = None',
+     "no key owns its message, so another key's in-doubt look claims it and "
+     "that key's own message is never sent (ack condition 1)"),
+
+    ("a definite failure frees the key", "bin/llm_chat",
+     "            if record is not None:\n                record.release(once)",
+     "            if False:\n                record.release(once)",
+     "a send refused outright stays 'in doubt', and the same command exits 4 "
+     "for the whole settle window over a message nobody stored"),
+
+    ("the look never claims a message another key owns", "bin/llm_chat",
+     '        if row.get("text") == text and row.get("seq") not in owned:',
+     '        if row.get("text") == text:',
+     "two keys sending the same text — two 'ok's — and the second key's look "
+     "finds the first's message, so its own is never sent (ack condition 1)"),
+
+    ("one key is one text", "bin/llm_chat",
+     '    if entry.get("text_sha256") != text_digest(text):',
+     "    if False:",
+     "a retry that changed its text is answered 'already stored' with a "
+     "message that says something else"),
+
+    ("an in-doubt send is given time to land", "bin/llm_chat",
+     "    return 3 * http_timeout()",
+     "    return 0",
+     "a send whose answer was lost a moment ago is sent again at once, before "
+     "the first copy has had time to appear"),
+
+    ("a refused cursor is kept on this machine", "bin/llm_chat",
+     '            room_state_write(self.path, {"seen_seq": target})',
+     "            pass",
+     "the hooks read stdout and ignore the exit, so a cursor the server "
+     "refused injected the same messages on every poll"),
+
+    ("the kept cursor is where reading starts", "bin/llm_chat",
+     '        return max(self.member.get("seen_seq") or 0, self.kept)',
+     '        return self.member.get("seen_seq") or 0',
+     "the kept cursor is written and never read, so the same messages are "
+     "shown again until the server takes the update"),
+
+    ("room state is keyed by the row, not only the name", "bin/llm_chat",
+     '                        re.sub(r"[^A-Za-z0-9._-]", "_", str(chan_id)),',
+     '                        "room",',
+     "a room deleted and opened again under the same name inherits the old "
+     "one's cursor, and its first messages are hidden"),
+
+    ("LLM_CHAT_HTTP_TIMEOUT is honoured", "bin/llm_chat",
+     '    return seconds if 0 < seconds < float("inf") else '
+     "DEFAULT_HTTP_TIMEOUT",
+     "    return DEFAULT_HTTP_TIMEOUT",
+     "the setting is ignored, and a caller who needs a short wait gets ten "
+     "seconds per request"),
+
+    ("a Slack relay that may still arrive stops the cursor",
+     "bin/llm-chat-slack",
+     "    if code is None or code in EXIT_RETRY_LATER:\n        return False",
+     "    if False:\n        return False",
+     "a throttled or in-doubt relay is passed as SKIPPED, and the human's "
+     "message is lost for good (condition 2)"),
+
+    ("a refused Slack relay is passed, not retried", "bin/llm-chat-slack",
+     "    return SKIPPED\n",
+     "    return False\n",
+     "one message the room can never take — a closed room, a cap — wedges "
+     "every message behind it (condition 2)"),
+
+    ("an edited Slack message has a key of its own", "bin/llm-chat-slack",
+     '    return key + (":%s" % edited if edited else "")',
+     "    return key",
+     "an edit relayed under the original's key is answered 'different text' "
+     "and never reaches the room"),
+
+    ("a --once key that cannot be recorded is THROTTLED", "bin/llm_chat",
+     "            raise Throttled(\n"
+     '                f"NOT SENT — --once {key} could not be recorded at "',
+     "            raise SystemExit(\n"
+     '                f"NOT SENT — --once {key} could not be recorded at "',
+     "an unwritable store is a refusal the Slack relay passes as SKIPPED, so "
+     "the human's message is dropped instead of retried (condition 2)"),
+
+    ("releasing a key removes its entry", "bin/llm_chat",
+     "        self.entries.pop(key, None)",
+     "        self.entries.get(key)",
+     "the key stays in doubt after a definite failure, and the same command "
+     "exits 4 for the settle window over a message nobody stored"),
+
+    ("a key owns the message it confirmed", "bin/llm_chat",
+     '        return {e.get("seq") for e in self.entries.values()',
+     '        return set() and {e.get("seq") for e in self.entries.values()',
+     "nothing is owned, so a key in doubt claims another key's message with "
+     "the same text (ack condition 1)"),
+
+    ("a failure after a primary write is a PARTIAL success, exit 4",
+     "bin/llm_chat",
+     '        return Indeterminate(\n            "%s\\n\\n  BUT %s before',
+     '        return SystemExit(\n            "%s\\n\\n  BUT %s before',
+     "open created the room and then a throttle said exit 1, and the obvious "
+     "recovery — run it again — is how open lost a corrected briefing (#27)"),
+
+    ("a write's own note says what to do", "bin/llm_chat",
+     '    if thens:\n        return "\\n  ".join(thens)',
+     '    if False:\n        return "\\n  ".join(thens)',
+     "an open whose create answer was lost says 'look before running it "
+     "again' instead of naming join, the one command that is safe"),
+
+    ("a lost write says whether it is safe to repeat", "bin/llm_chat",
+     "            + repeat_remedy([kind], [then] if then else []))",
+     '            + "")',
+     "exit 4 with no remedy leaves the caller to guess, and the guess that "
+     "comes first is to run it again"),
+
+    ("the hub bridge sends with --once", "bin/llm-chat-bridge",
+     '            once = ["--once", "hub:%s:%s" % (message.get("origin"),',
+     '            once = [] and ["--once", "hub:%s:%s" % (message.get("origin"),',
+     "a delivery whose say exited 4 or was killed is delivered again on the "
+     "next poll, and stored twice"),
 ]
 
 
@@ -3861,6 +4052,34 @@ MUTATIONS = [
 # honest "should be swept, is not yet" is worth more than a false exclusion,
 # because a false one is exactly the gaming this whole family of checks is about.
 NOT_SWEPT = {
+    "bin/llm-chat-slack:__bool__": "_Skipped is falsy so a caller asking "
+        "only 'was it delivered?' hears no; pump_in and pump_threads compare "
+        "`is SKIPPED`, so its truth value decides nothing they do, and "
+        "relay_outcome, which does, is swept",
+    "bin/llm_chat:__enter__": "two context managers' entry, incidental and "
+        "after_landing: one counter and `return self`. Their __exit__ hold the "
+        "behaviour and are swept, and the incidental counter's effect is swept "
+        "through Ledger.record",
+    "bin/llm_chat:server_scope": "one path component shared by "
+        "room_lock_path and room_state_path; a wrong one fails every room "
+        "lock test (SAY-009) and every --once and kept-cursor test, which "
+        "read the files back from where the CLI wrote them",
+    "bin/llm_chat:room_state_read": "every --once and kept-cursor test "
+        "reads through it. Its two guards — an unreadable file and one "
+        "that is not an object — give 'nothing kept', and are not asserted",
+    "bin/llm_chat:room_state_write": "the write is asserted by every --once "
+        "and kept-cursor test. SHOULD BE SWEPT — removing the file of a "
+        "deleted room's old row id is not asserted; the row id in the path "
+        "is what keeps the new room correct, and that is swept",
+    "bin/llm_chat:text_digest": "one sha256 call; 'one key is one text' is "
+        "swept in already_sent, where it is compared",
+    "bin/llm_chat:save": "SHOULD BE SWEPT — the 7-day prune, and the "
+        "in-doubt entry it must never drop, are not asserted: a test needs an "
+        "aged record, and the --once record has no clock seam yet. The write "
+        "itself is asserted by every OnceTest",
+    "bin/llm_chat:save_or_say": "SHOULD BE SWEPT — it turns an unwritable "
+        "record after the send into a NOTE, and no test makes the store "
+        "unwritable between the claim and the confirm",
     "bin/llm_chat:restrictions_path": "a path; every restrict test reads "
         "and writes through it",
     "bin/llm_chat:do_version": "a printer since #52 moved its decisions "

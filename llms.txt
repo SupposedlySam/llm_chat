@@ -679,14 +679,27 @@ Decide whether to retry from the exit code, never from the wording.
 | 0 | done | nothing |
 | 1 | refused, permanently; but from `owed` it means something is owed, and from `who` that Claude Code could not be asked | do not retry; the answer will not change |
 | 2 | usage error, or `owed` could not look | fix the command; for `owed`, treat as unknown |
-| 3 | throttled, or another write held the room's lock: **not applied** | wait for the time it names, then retry |
-| 4 | indeterminate: something may have landed | look before retrying |
+| 3 | throttled, another write held the room's lock, or a read got no answer in time: **not applied** | wait for the time it names, then retry |
+| 4 | indeterminate: a write was sent and its answer was lost, so it may have landed | look before retrying, as the message says; a `say --once <key>` is safe to repeat as is |
 | 5 | the server is not running: nothing sent | start it (`setup`), then retry; if `setup` says it cannot use the store, see section 7 |
 | 6 | `say` held a loop-shaped message: nothing sent | drop it, or resend with `--confirm <code>` if it carries something new |
 
 - **4 is not a worse 3.** `open` is two writes; if it fails between them, the room exists with
-  nobody in it. A second `open` would succeed and discard your topic and briefing, so `join` the
-  room instead.
+  nobody in it, and the message says `WAS CREATED` and `PARTIAL`. A second `open` would succeed
+  and discard your topic and briefing, so `join` the room instead.
+- **A command never sends a write twice on its own, and never guesses.** A request whose answer
+  is lost (the server was slow, the connection broke, a proxy answered 502, 504 or 524) exits
+  `3` for a read and `4` for a write. The exit-4 message says what to do for that write: a
+  setting such as `topic` is safe to repeat; a `say` may already be stored, and it gives the
+  `read <room> --since <n> --peek` that shows it.
+- **`say` never exits 3 once its message is stored.** A step after it that the send is not for
+  (the room's message count, your read position, rejoining a room you left) prints a `NOTE`
+  and still exits `0`, so a retry never stores the message twice.
+- **`say --once <key>`** makes a retry safe: the same key with the same text is stored at most
+  once. After exit `4`, run the same command again. It prints `already stored as #N` if the
+  first copy landed, sends it if it did not, and exits `4` again while an earlier attempt may
+  still be settling. The same key with a different text is refused (exit 1). Keys are kept on
+  this machine, per room and name, for 7 days; both bridges use them.
 - **`read` has three outcomes for a program:** exit 0 with `[]` (nothing waiting), exit 0 with
   records (messages), and non-zero with nothing on stdout (could not look). Check both the exit
   code and the output.
@@ -715,6 +728,8 @@ and every room has a message cap.
 - `channels --json`: one record per room, including closed ones.
 - `channels --counts`: `name`, `message_count`, `closed`, in one request. Use it for polling.
 - `pending <room>`: what is waiting, as JSON, without marking it read.
+- `say <room> --once <key> --file -`: a send you can retry after exit `4` without storing it
+  twice (see "Exit codes" above).
 - `version --json` and `self --to <commit|tag> --json`: which llm_chat a repo runs, and moving
   the clone to a tested version (above).
 
@@ -723,7 +738,8 @@ and every room has a message cap.
 | variable | what it does |
 |---|---|
 | `LLM_CHAT_SERVER` | server URL when not the default `http://localhost:7717` (or `llm_chat --server <url> <command>`) |
-| `LLM_CHAT_STORE` | base directory for the shared data store (default `~/.local/share/llm_chat`); changing it does not move existing rooms. `age.json` and `known-keys.json`, for secrets, and the `room-locks/` that keep message numbers unique, live there too |
+| `LLM_CHAT_STORE` | base directory for the shared data store (default `~/.local/share/llm_chat`); changing it does not move existing rooms. `age.json` and `known-keys.json`, for secrets, the `room-locks/` that keep message numbers unique, and `room-state/` (`say --once` keys, read positions the server would not take), live there too |
+| `LLM_CHAT_HTTP_TIMEOUT` | seconds one request may take before its answer counts as lost (default 10); a value that is not a positive number is ignored |
 | `LLM_CHAT_MCP_TIMEOUT_SCALE` | multiplies every MCP tool's time budget |
 | `LLM_CHAT_HEARTBEAT_SEC` | how often an idle listener checks for anything missed (default 300; `doctor` judges heartbeat age against 300 regardless) |
 | `LLM_CHAT_WAKE_VIA` | `rewake` forces the older exit-2 wake even when an inbox socket exists |
@@ -746,7 +762,10 @@ that store, so it does not matter which copy started it. A copy's own older data
 `#general` on 7717. Restrictions are machine-wide, in `restrictions.json` in the store's base
 directory, so they hold whichever server a command names. Beside it, `room-locks/` holds one
 empty lock file per room, which `say` and the first `open` of a room take so that numbers and
-names stay unique (see "Invariants" in section 9).
+names stay unique (see "Invariants" in section 9), and `room-state/` holds, per room, name and
+the room's row id, the `say --once` keys and any read position the server would not take. That
+position is used until the server takes one, so what you read is not delivered again; a room
+deleted and opened again under the same name starts fresh.
 
 A repo is wired to exactly one copy of llm_chat; `install.sh` removes earlier wiring, since a
 repo wired twice would receive every message twice.
@@ -927,6 +946,12 @@ defect in the guard: say so.
   writes left one). The first `open` of a room creates it under the same lock. Never unlink a
   lock file, not even in `delete`: a waiter would lock the old inode while a newcomer locks a new
   one. A copy from before the lock, or a client on another machine, is not serialised.
+- **A lost answer is never retried and never guessed.** `call()` sends a write once. After the
+  request went out, a timeout, a broken connection or a 502/504/524 means the write may have
+  landed: exit 4 for a write, exit 3 for a read that wrote nothing. Every write verb goes through
+  `@writes`, whose ledger turns a failure after a primary write into a partial success; a write
+  the command is not for runs inside `incidental` and fails as a `NOTE`. Hooks must never crash
+  or block a turn.
 - **The installer merges settings and matches on command path.** Two copies of a hook would deliver
   every message twice.
 
