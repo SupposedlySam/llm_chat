@@ -138,6 +138,7 @@ class FakeZonai:
         self.tables = {name: [] for name in schema()}
         self.wire = []              # (method, table, op, payload) per request
         self.faults = []            # [table, op, remaining, kind, arg]
+        self.holds = []             # Hold, each used once
         self.unknown = []           # columns the client named that do not exist
         self._lock = threading.RLock()
         self._next_id = 0
@@ -160,6 +161,8 @@ class FakeZonai:
         return self
 
     def stop(self):
+        for hold in self.holds:
+            hold.release("stop")
         if self._server:
             self._server.shutdown()
             self._server.server_close()
@@ -187,6 +190,25 @@ class FakeZonai:
     def fail_cut(self, table, op, status, times=1):
         """Refuse with `status`, sending only part of the error's body."""
         self.faults.append([table, op, times, "fail_cut", status])
+
+    def hold(self, table, op, match=None, after_apply=False, until=None,
+             limit=20.0):
+        """Hold the first matching request at the server: a barrier, not a
+        delay. `after_apply`: the change lands first and only the answer is
+        held. `until(method, table, op, request)` releases it when another
+        request that it accepts arrives while it is held; the case can also
+        release it. It is never held past `limit` seconds."""
+        hold = Hold(table, op, match, after_apply, until, limit)
+        with self._lock:
+            self.holds.append(hold)
+        return hold
+
+    def _take_hold(self, table, op, request):
+        with self._lock:
+            for hold in self.holds:
+                if hold.claim(table, op, request):
+                    return hold
+        return None
 
     def _fault(self, table, op):
         with self._lock:
@@ -226,6 +248,11 @@ class FakeZonai:
         self.wire.append((method, table, op, request))
         if table not in self.tables:
             raise Fault(404, {"error": "unknown collection %r" % table})
+        for held in list(self.holds):
+            held.saw(method, table, op, request)
+        hold = self._take_hold(table, op, request)
+        if hold and not hold.after_apply:
+            hold.block()
         fault = self._fault(table, op)
         if fault:
             kind = fault[3]
@@ -254,6 +281,8 @@ class FakeZonai:
             raise Fault(500, {"error": "no such column: %s" % ", ".join(bad)})
         with self._lock:
             answer = self._apply(table, op, request)
+        if hold and hold.after_apply:
+            hold.block()
         if fault and fault[3] in ("reset", "cut"):
             raise Dropped(answer, cut=fault[3] == "cut")
         return answer
@@ -291,6 +320,56 @@ class FakeZonai:
         gone = len(rows) - len(keep)
         rows[:] = keep
         return {"data": {"deleted": gone}}
+
+
+class Hold:
+    """One request held at the fake server until something releases it.
+
+    `reached` is set once the request is held (after its change was applied,
+    for an after-apply hold). `released_by` says what let it go: "until" (the
+    request it was waiting for arrived while it was held), "case", or
+    "limit". `seen` lists the requests that arrived while it was held, so a
+    case can prove two things overlapped instead of assuming it."""
+
+    def __init__(self, table, op, match, after_apply, until, limit):
+        self.table, self.op, self.match = table, op, match
+        self.after_apply, self.until, self.limit = after_apply, until, limit
+        self.reached = threading.Event()
+        self._released = threading.Event()
+        self.released_by = None
+        self.seen = []
+        self._used = False
+
+    def claim(self, table, op, request):
+        if self._used or table != self.table or op != self.op:
+            return False
+        if self.match and not self.match(request):
+            return False
+        self._used = True
+        return True
+
+    def holding(self):
+        return self.reached.is_set() and not self._released.is_set()
+
+    def saw(self, method, table, op, request):
+        if not self.holding():
+            return
+        self.seen.append((method, table, op, request))
+        if self.until and self.until(method, table, op, request):
+            self.release("until")
+
+    def block(self):
+        self.reached.set()
+        if not self._released.wait(self.limit):
+            self.release("limit")
+
+    def release(self, by="case"):
+        if not self._released.is_set():
+            self.released_by = by
+            self._released.set()
+
+    def wait(self, deadline=10.0):
+        return self.reached.wait(deadline)
 
 
 def _matches(row, where):
@@ -390,13 +469,15 @@ class Case(unittest.TestCase):
     """Each test gets its own home, project, store, temp dir and server."""
 
     needs_faults = False       # a case that injects faults skips on a real server
+    sandbox_parent = None      # where the sandbox goes; None is the temp dir
     maxDiff = None
 
     def setUp(self):
         path = exe()
         if not (os.path.isfile(path) and os.access(path, os.X_OK)):
             self.fail("%s=%s is not an executable file" % (EXE_SETTING, path))
-        self.sandbox = tempfile.mkdtemp(prefix="llm_chat-conf-")
+        self.sandbox = tempfile.mkdtemp(prefix="llm_chat-conf-",
+                                        dir=self.sandbox_parent)
         self.addCleanup(shutil.rmtree, self.sandbox, True)
         for part in ("home", "projects", "store", "tmp", "stubs"):
             os.makedirs(os.path.join(self.sandbox, part))

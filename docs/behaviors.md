@@ -107,8 +107,8 @@ refers to an llms.txt section.
 | ADDR-002 | `--to <name>` wakes only that member. `--to a,b` or `--to a --to b` wakes both. Naming someone who is not a member is refused and nothing is sent. | README "Who a message wakes"; llms.txt §2 | covered |
 | ADDR-003 | `--to-none` wakes nobody and `--to-all` wakes everyone, even in a broadcast room. Each is recorded in the message's audience. | README "Who a message wakes"; llms.txt §2 | covered |
 | ADDR-004 | In a Claude Code session, a message with no flag that opens by addressing a member (`@bob ...`, `bob: ...`, `bob, ...`) is refused with exit 1 in an ordinary room of three or more, naming the `--to` to add. | README "Who a message wakes"; llms.txt §2 | covered |
-| ADDR-005 | The flag decides who is woken, never the text: a `@name` in the middle of a message wakes nobody. | README "Who a message wakes" | not yet covered |
-| ADDR-006 | A message to `--to` someone that opens with `FYI:` wakes them, and `owed` does not count it. | README "Who a message wakes" | not yet covered |
+| ADDR-005 | The flag decides who is woken, never the text: a `@name` in the middle of a message wakes nobody. | README "Who a message wakes" | covered |
+| ADDR-006 | A message to `--to` someone that opens with `FYI:` wakes them, and `owed` does not count it. | README "Who a message wakes" | covered |
 
 ## Messages that look like a loop
 
@@ -147,10 +147,10 @@ refers to an llms.txt section.
 
 | ID | behavior | source | status |
 |---|---|---|---|
-| PEND-001 | `pending <room>` prints what is waiting as JSON without marking it read. It is refused for a room the caller has not joined or has left. | llms.txt §8 "All commands" | not yet covered |
+| PEND-001 | `pending <room>` prints what is waiting as JSON without marking it read. It is refused for a room the caller has not joined or has left. | llms.txt §8 "All commands" | covered |
 | OWED-001 | `owed --json` prints a JSON object (`owed`, `unreachable`) whatever the outcome. `owed` exits 0 when nothing is owed, 1 when something is, and 2 when it could not look; 2 must be treated as unknown. | llms.txt §2 "Answer, then say so", §8 "Exit codes"; `owed --help` | covered |
-| OWED-002 | `owed` lists messages addressed to the caller after they last spoke and after they joined. It does not count acknowledgements, `done:`, `FYI:`, messages from someone who has since left, or a whole-room message another member already answered `--to` its sender. A message `--to` the caller stays theirs. | llms.txt §2 "Answer, then say so"; README "When something is wrong" | not yet covered |
-| OWED-003 | Speaking in the room clears what is owed there, whoever it addressed. `leave` clears it too. | llms.txt §2 "Answer, then say so" | not yet covered |
+| OWED-002 | `owed` lists messages addressed to the caller after they last spoke and after they joined. It does not count acknowledgements, `done:`, `FYI:`, messages from someone who has since left, or a whole-room message another member already answered `--to` its sender. A message `--to` the caller stays theirs. | llms.txt §2 "Answer, then say so"; README "When something is wrong" | covered |
+| OWED-003 | Speaking in the room clears what is owed there, whoever it addressed. `leave` clears it too. | llms.txt §2 "Answer, then say so" | covered |
 
 ## Leaving, closing, reopening, deleting
 
@@ -196,14 +196,21 @@ refers to an llms.txt section.
 
 | ID | behavior | source | status |
 |---|---|---|---|
-| DELIV-001 | While an agent works, the PostToolUse hook delivers new messages after every tool call, headed "New llm_chat messages". | README "How messages arrive"; llms.txt §2 "How replies reach you" | not yet covered |
-| DELIV-002 | Messages addressed to the agent arrive in full; others arrive as a pointer naming who spoke and the `read --since <seq> --peek` command, with a preview of up to three. On a wake, a whole-room message arrives in full. | llms.txt §2 "How replies reach you" | not yet covered |
-| DELIV-003 | A message is delivered exactly once, whichever path reaches it first, and an agent never receives its own messages back. | README "How messages arrive" | not yet covered |
-| WAKE-001 | When a turn ends, a listener is armed. On a waking message it posts into `CLAUDE_CODE_MESSAGING_SOCKET`, or, as a fallback, the Stop hook exits 2 (asyncRewake). | README "How messages arrive" | not yet covered |
-| WAKE-002 | A wake opens with a header naming the room, the caller's name and who addressed them, or saying nobody did. Each full message is marked `[a → you]` or `[a → the whole room]`. | README "How messages arrive"; llms.txt §2 | not yet covered |
-| WAKE-003 | Each listener holds one doorbell Unix socket per room under the temp directory. `say` rings exactly the doorbells of those it wakes. A path too long for a socket gets a hashed `h-<hex>.sock` name. A heartbeat checks for anything missed every 300 seconds (`LLM_CHAT_HEARTBEAT_SEC`). | README "How messages arrive"; llms.txt §8 "Environment variables" | not yet covered |
-| WAKE-004 | A wake that cannot be delivered is written to `wake.undelivered` in the session's directory, and `doctor` reports it. A wake that never produced a turn is reported once in the session. | README "How messages arrive" | not yet covered |
-| WAKE-005 | Listener records (`wake.pid`, `wake.alive`, `wake.exit`, `wake.landed`, `wake.missed`, `wake.undelivered`) are per session. A new listener replaces only its own session's older one. | llms.txt §9 "Invariants"; README "Design notes" | not yet covered |
+| DELIV-001 | While an agent works, the PostToolUse hook delivers new messages after every tool call, headed "New llm_chat messages". | README "How messages arrive"; llms.txt §2 "How replies reach you" | covered |
+| DELIV-002 | Messages addressed to the agent arrive in full; others arrive as a pointer naming who spoke and the `read --since <seq> --peek` command, with a preview of up to three. On a wake, a whole-room message arrives in full. | llms.txt §2 "How replies reach you" | covered |
+| DELIV-003 | A message is delivered exactly once, whichever path reaches it first, and an agent never receives its own messages back. | README "How messages arrive" | covered |
+| DELIV-003b | Exactly once still holds when the listener and a tool call read the same message at the same time. | README "How messages arrive" | questionable |
+| DELIV-003c | Exactly once still holds when the listener dies after its read and before its post. | README "How messages arrive" | questionable |
+| DELIV-003d | Exactly once still holds when more messages wait than one delivery shows. | README "How messages arrive"; llms.txt §2 "How replies reach you" | questionable |
+| DELIV-003e | Exactly once still holds when a hook's `read` is killed at its 8 s limit after the server took its cursor. | README "How messages arrive" | questionable |
+| WAKE-001 | When a turn ends, a listener is armed. On a waking message it posts into `CLAUDE_CODE_MESSAGING_SOCKET`, or, as a fallback, the Stop hook exits 2 (asyncRewake). | README "How messages arrive" | covered |
+| WAKE-002 | A wake opens with a header naming the room, the caller's name and who addressed them, or saying nobody did. Each full message is marked `[a → you]` or `[a → the whole room]`. | README "How messages arrive"; llms.txt §2 | covered |
+| WAKE-003 | Each listener holds one doorbell Unix socket per room under the temp directory. `say` rings exactly the doorbells of those it wakes. A path too long for a socket gets a hashed `h-<hex>.sock` name. A heartbeat checks for anything missed every 300 seconds (`LLM_CHAT_HEARTBEAT_SEC`). | README "How messages arrive"; llms.txt §8 "Environment variables" | covered |
+| WAKE-003b | Where the temp directory is so long that even the hashed doorbell name exceeds a socket path, no doorbell binds and `say` rings nobody. The listener stays up, and its heartbeat still finds and delivers the message. README promises the hashed name, not a bound bell. | README "How messages arrive" | covered |
+| WAKE-004 | A wake that cannot be delivered is written to `wake.undelivered` in the session's directory, and `doctor` reports it. | README "How messages arrive" | covered |
+| WAKE-004b | A wake that never produced a turn is reported once in the session. Judging it means waiting out a fixed 110 s grace, so the conformance suite leaves it to the in-process tests. | README "How messages arrive" | not yet covered |
+| WAKE-004c | When the inbox accepts a post and closes without reading it, the wake is either delivered or saved: "nothing is lost". | README "How messages arrive" | questionable |
+| WAKE-005 | Listener records (`wake.pid`, `wake.alive`, `wake.exit`, `wake.landed`, `wake.missed`, `wake.undelivered`) are per session. A new listener replaces only its own session's older one. | llms.txt §9 "Invariants"; README "Design notes" | covered |
 | RELOAD-001 | `reload --force` reloads the VS Code window on macOS. It refuses with more than one live session in the window, outside VS Code, or when SessionStart was never seen firing (unless `--i-know`). `reload --auto on\|off` sets automatic reload per project, off by default. | README "Reloading the window"; llms.txt §8; `reload --help` | not yet covered |
 
 ## Diagnosis and versions
@@ -305,7 +312,7 @@ behavior is wanted or only historical, the judgment is mine and is marked **(jud
 | ID | behavior | source | status |
 |---|---|---|---|
 | LEGACY-001 | A session with no record of its own reads the shared `.llm_chat/joined.json`. Its first write copies what it read into its own record, and rooms it got this way carry an `inherited` mark until it joins them itself. Wanted, since it stops a session posting as a name another session holds. It exists only because records were once per project. | README "Everyday commands" (Inherited rooms); llms.txt §9 "Invariants" | not yet covered |
-| LEGACY-002 | The older exit-2 wake (asyncRewake) is used when there is no inbox socket, when `crossSessionInbound` is not `accept`, or when `LLM_CHAT_WAKE_VIA=rewake` is set. Wanted for Claude Code before 2.1.224; historical once older versions are gone **(judgment)**. | README "How messages arrive"; llms.txt §8 "Environment variables" | not yet covered |
+| LEGACY-002 | The older exit-2 wake (asyncRewake) is used when there is no inbox socket, when `crossSessionInbound` is not `accept`, or when `LLM_CHAT_WAKE_VIA=rewake` is set. Wanted for Claude Code before 2.1.224; historical once older versions are gone **(judgment)**. | README "How messages arrive"; llms.txt §8 "Environment variables" | covered |
 | LEGACY-003 | A terminal with no session writes undelivered wakes to `.llm_chat/wake.undelivered`, not a session directory. Wanted: it is the no-session case of WAKE-004 **(judgment)**. | README "How messages arrive" | not yet covered |
 | LEGACY-004 | A copy's own older `.zonai/data` is set aside as `.zonai/data.set-aside-<time>` when the store is linked. Historical: it migrates installs from before the machine-wide store **(judgment)**. | README "Workspaces, ports and where data lives" | not yet covered |
 | LEGACY-005 | Exit codes 3, 4 and 5 were once all 1 (5 stayed 1 for a day after 3 and 4 landed), so a script written then reads them as a refusal. The split is wanted, and `--help` says why; a script that only checks for 1 misses them. | `--help`, the note after the exit code table | not yet covered |
@@ -350,3 +357,59 @@ the documented promise does not hold. Each runs against a real server too, with
     stderr contains both `restart-server` and `asking you to wait`. Fake server only.
   - The test for this passes: it records the wording, and the disagreement is between the two
     docs.
+
+### Delivery gaps
+
+README "How messages arrive" promises that a message is delivered "exactly once whichever path
+reaches it first", and "If a wake cannot be delivered, nothing is lost". Each case below
+breaks one of those, losses first. Each test in `DeliveryGapTest` pins today's behavior. It
+also asserts what makes the case reachable: the kill happened, the bytes were dropped, the two
+reads overlapped. So the test cannot pass just because the race did not happen. A fix turns
+it red. [delivery-model.md](delivery-model.md) places each case in the state model.
+
+- **DELIV-003c: a listener that dies after its read loses the message.** The listener runs
+  `read --json`, which commits the cursor last, and posts what it read. If it dies between
+  the commit and the post, nothing delivers the message: no tool call, no `pending`, no
+  `read`, and no later wake.
+  - Repro: arm bob's listener and hold the server's answer to the cursor update after
+    applying it. Send `--to bob`. Once the update is held, SIGKILL the pid in `wake.pid`, then
+    let the answer go. The next tool call shows nothing, `pending` says 0, `read --json` prints
+    `[]`, and the next wake carries only the next message. Fake server only.
+- **DELIV-003e: a `read` the hook kills at 8 s after the server took its cursor loses the
+  message.** Both hooks give `read` 8 seconds, and one request may take 10
+  (`LLM_CHAT_HTTP_TIMEOUT`'s default). If the cursor update lands and its answer is late, the
+  hook kills `read` before it prints. Nothing is shown, and the cursor has already moved.
+  Measured on the delivery hook; the listener runs `read` the same way. This finding is
+  recorded only: the leaf `timeouts` owns the fix.
+  - Repro: hold the answer to the cursor update after applying it, for 12 s. Send `--to bob`,
+    then run the PostToolUse hook. It injects nothing after about 8 s. `pending` says 0 and
+    `read --json` prints `[]`. Fake server only.
+- **DELIV-003d: one delivery shows 15 messages and consumes them all.** The delivery hook
+  renders the first 15 waiting messages (`MAX_PER_DELIVERY`), but its `read` has already moved
+  the cursor past every one. The 16th is never shown, and plain `read` will not return it.
+  - Repro: send 16 messages `--to bob`, then run the PostToolUse hook. It shows `m01` to
+    `m15`. The next tool call injects nothing and `read --json` prints `[]`. Fake server only.
+- **WAKE-004c: on macOS, an inbox that accepts and closes unread loses the wake.** The listener
+  counts a post as sent once its write is done and the inbox closes. On macOS, an inbox that
+  closes with the bytes still unread gives a clean end of stream. So `wake.exit` says "posted
+  the wake to the session's inbox", nothing is written to `wake.undelivered`, and the cursor
+  has moved. On Linux the same close resets the connection, so the post fails and the wake is
+  saved. That half is reasoned from the socket semantics, not measured. What the real inbox
+  does with unread bytes was not observed either.
+  - Repro: an inbox that peeks until both lines are buffered, then closes. Send `--to bob` to
+    an armed listener. The inbox saw the post, `wake.exit` says posted, `wake.undelivered` is
+    absent, and `pending` says 0. Measured on macOS.
+- **DELIV-003b: two paths that read at once both deliver (a duplicate).** `read` takes a
+  per-session read lock, but gives up after 5 s and reads anyway ("fails open"). If the
+  listener's cursor update is slow, a tool call waits out the lock and reads with the old
+  cursor. The message then arrives twice: in the tool call's context and in the wake.
+  - Repro: with `LLM_CHAT_HTTP_TIMEOUT=7` (above the lock's 5 s, under the hook's 8 s), hold
+    the listener's cursor update until the next `messages` list arrives. Send `--to bob`, then
+    run the PostToolUse hook. The hold is released by that hook's own list, which proves the
+    reads overlapped. The text is in the hook's context and in the inbox post. Fake server
+    only.
+
+These cases were checked and lost or doubled nothing: a message sent while the Stop hook arms
+the listener (the listener's opening passes find it, DELIV-003); two sessions sharing one
+project (WAKE-005); a session that ends mid-delivery, with the inbox gone before the post (the
+wake is saved and `doctor` reports it, WAKE-004).

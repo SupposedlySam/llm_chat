@@ -31,10 +31,14 @@ DYNAMIC_NAMES = {"importlib", "runpy", "imp", "SourceFileLoader",
 # default, and this checker's own list of what to look for.
 ALLOWED_LITERALS = {("harness.py", "DEFAULT_EXE"),
                     ("test_meta.py", "IMPLEMENTATION")}
-# The modules that may start a process: the harness, through exe(), and this
-# checker, which runs the harness itself (never the executable) to test the
-# setting.
-PROCESS_OK = {"harness.py", "test_meta.py"}
+# The modules that may start a process: the harness, through exe(); the fake
+# host, which runs the hook commands `setup` registered and ends the listeners
+# they leave (only ones it proves it started); and this checker, which runs
+# the harness itself (never the executable) to test the setting.
+PROCESS_OK = {"harness.py", "host.py", "test_meta.py"}
+# A delivery test finds the hooks by the event `setup` registered them for,
+# never by the name of the script: these names may appear in no test file.
+HOOK_SCRIPTS = ("llm-chat-deliver", "llm-chat-wake")
 PROCESS_MODULES = {"subprocess", "multiprocessing", "pty"}
 PROCESS_CALLS = {"system", "popen", "execv", "execve", "execvp", "spawnv",
                  "spawnl", "posix_spawn", "fork"}
@@ -115,6 +119,10 @@ def violations(name, source):
         elif (isinstance(node, ast.Constant) and isinstance(node.value, str)
                 and id(node) not in allowed_nodes and names_implementation(node.value)):
             found.append("%s names the implementation: %r" % (where, node.value))
+        if (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                and name.startswith("test_") and name != "test_meta.py"
+                and any(h in node.value for h in HOOK_SCRIPTS)):
+            found.append("%s names a hook script: %r" % (where, node.value))
     return found
 
 
@@ -196,6 +204,7 @@ class RuleTest(unittest.TestCase):
             "p = 'hub'": "names the implementation",
             "import subprocess": "starts processes outside harness.py",
             "import os\nos.system('x')": "calls system",
+            "cmd = '/x/llm-chat-wake --inbox'": "names a hook script",
         }
         for source, expected in broken.items():
             with self.subTest(source=source):
@@ -240,6 +249,30 @@ class IdTest(unittest.TestCase):
         table = documented()
         stale = sorted(i for i in ids if table.get(i, [""])[0] == "not yet covered")
         self.assertEqual(stale, [])
+
+
+class NotJudgedTest(unittest.TestCase):
+    def test_rows_whose_only_tests_skipped_are_named_in_the_summary(self):
+        from .parallel import NOT_JUDGED, not_judged
+
+        class Fake:
+            """A test whose method carries @proves(*ids), as harness sets."""
+            def __init__(self, *ids):
+                def test_x():
+                    pass
+                test_x.proves = ids
+                self._testMethodName, self.test_x = "test_x", test_x
+
+        reason = NOT_JUDGED + ": /etc/claude-code/managed-settings.json exists"
+        runs = [(Fake("WAKE-001", "DELIV-001"), [("addSkip", (None, reason))]),
+                (Fake("DELIV-001"), [("addSuccess", (None,))]),
+                (Fake("OWED-002"), [("addSkip", (None, "other reason"))])]
+        report = not_judged(runs)
+        self.assertIn("WAKE-001", report)
+        self.assertIn("managed-settings.json", report)
+        self.assertNotIn("DELIV-001", report)   # another test judged it
+        self.assertNotIn("OWED-002", report)    # an ordinary skip
+        self.assertEqual(not_judged(runs[1:]), "")
 
 
 class SettingTest(unittest.TestCase):
