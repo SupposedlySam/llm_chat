@@ -481,10 +481,6 @@ class WakeEdgeTest(unittest.TestCase):
         self.assertIn("wake-unknown", os.listdir(probe))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class LastMileTest(unittest.TestCase):
     """The remaining branches: malformed shapes, partial state, and the one
     dispatch that reaches the window-reload path."""
@@ -638,3 +634,7 @@ class LockReleaseTest(unittest.TestCase):
         with cli.read_lock() as held:
             self.assertTrue(held)
         # reaching here at all is the assertion: no OSError escaped
+
+
+if __name__ == "__main__":
+    unittest.main()

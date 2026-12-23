@@ -17,27 +17,48 @@ Two problems to solve:
    single seam where HTTP happens, and implements the endpoints for real
    against a dict. Everything above it is the production code path.
 """
+import atexit
 import importlib.util
 import json
 import os
+import tempfile
 from importlib.machinery import SourceFileLoader
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "bin")
 
-# THE SESSION RUNNING THE SUITE IS NOT A SESSION UNDER TEST. Claude Code
-# exports CLAUDE_CODE_SESSION_ID into every agent shell, and since #48 the
-# waker's files follow it into `.llm_chat/sessions/<id>/` — so a suite run by
-# an agent and the same suite run in CI looked in different places, and only
-# the agent's run failed. A test that wants a session sets one itself. Popped
-# HERE because every test module imports this, including when one is run
-# alone with `python3 -m unittest`, which never passes through run.py.
-os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
-# And the session's INBOX, which run.py already pops — but a module run alone
-# kept it, so a waker test took the inbox path instead of the one it asserts,
-# and one that reached `post_to_inbox` would type into the live conversation.
-os.environ.pop("CLAUDE_CODE_MESSAGING_SOCKET", None)
-os.environ.pop("CLAUDE_CODE_MESSAGING_TOKEN", None)
+
+def leave_the_real_machine():
+    """Point this process at a throwaway project and store, and out of the
+    session that started it.
+
+    THE MACHINE RUNNING THE TESTS IS NOT THE MACHINE UNDER TEST. Called when
+    this module is imported, because every test module imports it, including
+    one run alone (`python3 test/test_cli.py`), which never passes through
+    run.py. When only run.py did this, a file run alone read this machine's
+    real bridge records, so five `doctor` tests failed, and wrote `--once`
+    records into the real store.
+
+    - CLAUDE_CODE_SESSION_ID: the waker's files follow it (#48), so an agent's
+      run and CI's looked in different places. A test that wants a session
+      sets one itself.
+    - The inbox socket and token: a waker test that reached `post_to_inbox`
+      would type into the live conversation running it.
+    - CLAUDE_PROJECT_DIR and LLM_CHAT_STORE: a test that forgets to set its
+      own writes somewhere harmless.
+    """
+    for name in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_MESSAGING_SOCKET",
+                 "CLAUDE_CODE_MESSAGING_TOKEN"):
+        os.environ.pop(name, None)
+    sandbox = tempfile.TemporaryDirectory(prefix="llm_chat-suite-project-")
+    # Explicitly: left to the finalizer it prints a ResourceWarning under the
+    # verdict a reader is looking for.
+    atexit.register(sandbox.cleanup)
+    os.environ["CLAUDE_PROJECT_DIR"] = sandbox.name
+    os.environ["LLM_CHAT_STORE"] = os.path.join(sandbox.name, "store")
+
+
+leave_the_real_machine()
 
 
 def parsed(text):

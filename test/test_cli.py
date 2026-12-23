@@ -3702,10 +3702,6 @@ class DoctorTest(unittest.TestCase):
         self.assertIn("no install stamp", self.report())
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class MessageSourceTest(unittest.TestCase):
     """A payload on a command line is handed to a SHELL first, and that has a
     failure mode which reports success: backticks are substituted away before
@@ -3873,3 +3869,6 @@ class WakerLivenessTest(unittest.TestCase):
         os.remove(os.path.join(self.project, ".llm_chat", "wake.pid"))
         self.assertNotEqual(unreadable, cli.waker_alive(self.project))
 
+
+if __name__ == "__main__":
+    unittest.main()

@@ -395,10 +395,6 @@ class CheckTest(unittest.TestCase):
         self.assertIn("cannot reach", text)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class SlackClientTest(unittest.TestCase):
     """The one place network happens. Stubbed at urlopen so the request that
     would have gone out is inspectable."""
@@ -1443,3 +1439,7 @@ class RoomGoneTest(BridgeTest):
         finally:
             sys.argv = argv
         self.assertEqual(code, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

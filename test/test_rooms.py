@@ -753,10 +753,6 @@ class RoomTest(unittest.TestCase):
         self.assertEqual(sorted(seqs["b"]), [1])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class BroadcastTest(RoomTest):
     """A room everyone is in, which is exactly why it must never wake anyone.
 
@@ -1705,3 +1701,7 @@ class LeadingMentionTest(RoomTest):
         self.members("me", "bob", "carol")
         self.say("bob: can you look?", audience="bob")
         self.assertEqual(self.sent(), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

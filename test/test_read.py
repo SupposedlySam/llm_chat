@@ -457,10 +457,6 @@ class ConcurrentDeliveryTest(unittest.TestCase):
                          "yourself")
         self.assertEqual(self.fake.get_membership("room", "me")["seen_seq"], 1)
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class NothingNewTest(unittest.TestCase):
     """"Nothing new" was one sentence for THREE different states.
 
@@ -618,3 +614,7 @@ class ExitContractTest(unittest.TestCase):
         self.server.message("room", 1, "someone", "hi")
         _, full, _ = self.read_json()
         self.assertNotEqual(empty, full)
+
+
+if __name__ == "__main__":
+    unittest.main()

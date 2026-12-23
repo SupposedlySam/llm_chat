@@ -667,23 +667,7 @@ def hermetic():
     # specific project dir still sets its own; a test that forgets now writes
     # somewhere harmless instead of into the repo under test. Escapes that
     # hardcode a path rather than read the variable are still caught below.
-    sandbox = tempfile.TemporaryDirectory(prefix="llm_chat-suite-project-")
-    # CLEANED UP EXPLICITLY. Left to the finalizer it printed a ResourceWarning
-    # about "implicitly cleaning up" at the end of every run — noise shipped
-    # with the change that added the sandbox, directly under the verdict a
-    # reader is looking for. `main` returns from several places, so atexit
-    # rather than a finally that each one would have to reach.
-    import atexit
-    atexit.register(sandbox.cleanup)
-    os.environ["CLAUDE_PROJECT_DIR"] = sandbox.name
-    # And the machine store: `start_server` links a copy's data directory to
-    # it, so a test that reaches it must never touch the real one.
-    os.environ["LLM_CHAT_STORE"] = os.path.join(sandbox.name, "store")
-    # And the session's INBOX. A suite run from inside a Claude Code session
-    # inherits that session's socket and token, so a waker test reaching
-    # `post_to_inbox` would type into the live conversation running it.
-    os.environ.pop("CLAUDE_CODE_MESSAGING_SOCKET", None)
-    os.environ.pop("CLAUDE_CODE_MESSAGING_TOKEN", None)
+    import support  # noqa: F401 -- importing it is what does this
 
     # STDIN, FOR THE SAME REASON AND FOUND THE SAME WAY. The suite inherited
     # whatever stdin its caller had. In a terminal that is a tty, and code

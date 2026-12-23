@@ -8,6 +8,7 @@ report the session's own activity as suite damage, and did.
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1523,6 +1524,47 @@ class CrashCeilingTest(unittest.TestCase):
         self.code([], [], None)
         self.assertEqual(len(seen), 2,
                          "shard 0 and the unsharded run must both account")
+
+
+class DirectRunTest(unittest.TestCase):
+    def test_a_test_file_run_directly_runs_ALL_of_its_tests(self):
+        """`unittest.main()` never returns, so a class below it does not exist
+        yet when the file is run by hand. test_slack.py said OK after 30 of
+        its 108 tests, and a mutation it catches read as SURVIVED."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        early = []
+        for folder, _, names in os.walk(here):
+            for name in names:
+                if not (name.startswith("test_") and name.endswith(".py")):
+                    continue
+                with open(os.path.join(folder, name)) as f:
+                    source = f.read()
+                _, main, after = source.partition(
+                    '\nif __name__ == "__main__":')
+                if main and "\nclass " in after:
+                    early.append(name)
+        self.assertEqual(sorted(early), [])
+
+
+class OwnMachineTest(unittest.TestCase):
+    def test_a_test_file_run_directly_leaves_the_REAL_machine(self):
+        """A file run by hand never passes through run.py. It read the real
+        bridge records and wrote `--once` records into the real store."""
+        inherited = {"CLAUDE_CODE_SESSION_ID": "real",
+                     "CLAUDE_CODE_MESSAGING_SOCKET": "/real/socket",
+                     "CLAUDE_CODE_MESSAGING_TOKEN": "real",
+                     "CLAUDE_PROJECT_DIR": "/real/project",
+                     "LLM_CHAT_STORE": "/real/store"}
+        done = subprocess.run(
+            [sys.executable, "-c", "import support, os, json; print(json.dumps"
+             "({k: os.environ.get(k) for k in %r}))" % sorted(inherited)],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            env=dict(os.environ, **inherited), capture_output=True, text=True)
+        seen = json.loads(done.stdout)
+        for name, value in inherited.items():
+            self.assertNotEqual(seen[name], value, name)
+        self.assertTrue(seen["LLM_CHAT_STORE"].startswith(
+            seen["CLAUDE_PROJECT_DIR"]))
 
 
 if __name__ == "__main__":
