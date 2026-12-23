@@ -47,6 +47,16 @@
 # unmeasured. SLICES below and the matrix list must agree; a mismatch is caught there, and
 # test_wiring checks them against each other at commit time.
 #
+# A LOST LOG IS A LOST SLICE, as far as that check can tell: it reads the logs, not the runners.
+# So each slice's log upload gets one retry after a pause (#53). On Dec 21 every slice finished
+# and one upload failed with ENOTFOUND, so a complete sweep was reported incomplete. The retry
+# changes nothing above: the matrix still runs every slice to its own end, and a log that cannot
+# be uploaded twice still fails the job and the completeness check.
+#
+# A RED CONTROL NAMES ITS TESTS, the ones that failed and the ones that errored, each under its
+# own heading (#53). The report greps both headings. Two December nights refused with "0 failed,
+# 1 errored" and no name, on a commit green the other nights; the next occurrence names the test.
+#
 # THE KILLER LEDGER is per slice AND per worker (killers.sliceKofN.W.json), so slices run side by
 # side on one machine do not overwrite each other. On a runner it is thrown away with the runner,
 # which costs time, never correctness.
@@ -98,13 +108,35 @@ jobs:
           set -o pipefail
           python3 test/mutate.py --slice "${{ matrix.slice }}/$SLICES" 2>&1 | tee sweep.log
 
+      # THE UPLOAD GETS ONE RETRY (#53). Dec 21: every slice finished, and slice 0's upload died on
+      # ENOTFOUND, a network blip on GitHub's side, so the report found two logs and correctly
+      # called the run incomplete. A finished sweep lost to a single failed request. The first try
+      # may fail without failing the job; the second, under the same name, decides it. If both
+      # fail, the job is red and the completeness check below still calls the run incomplete.
       - name: keep the log either way
+        id: keep
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: sweep-${{ matrix.slice }}
           path: sweep.log
           retention-days: 14
+
+      - name: wait out a blip before the second try
+        if: always() && steps.keep.outcome == 'failure'
+        run: sleep 30
+
+      - name: keep the log, second try
+        if: always() && steps.keep.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sweep-${{ matrix.slice }}
+          path: sweep.log
+          retention-days: 14
+          # A first try that got as far as creating the artifact would block this one with a
+          # name conflict.
+          overwrite: true
 
   report:
     name: file an issue if anything regressed
@@ -197,8 +229,10 @@ jobs:
             # carried the sentence explaining the emptiness. A filter that
             # drops the only line accounting for an absence turns a diagnosis
             # back into a puzzle.
+            # `Already ERRORED BEFORE` heads the tests that RAISED (#53). Without it in the set,
+            # the issue would list an errored test's name under no heading at all.
             verdicts=$(printf '%s' "$log" \
-              | grep -E 'REFUSING TO SWEEP|Already failing BEFORE|did not report WHICH|^ {4}test_' \
+              | grep -E 'REFUSING TO SWEEP|Already failing BEFORE|Already ERRORED BEFORE|did not report WHICH|^ {4}test_' \
               | awk '!seen[$0]++' | head -40)
           elif printf '%s' "$log" | grep -qE 'SURVIVED|CRASHED'; then
             title="mutation sweep: a behaviour is covered but not defended"

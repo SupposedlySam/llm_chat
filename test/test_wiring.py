@@ -1317,6 +1317,38 @@ class TheSweepWorkflowTest(unittest.TestCase):
         self.assertIn("exit 1", report[report.index(
             "an incomplete run is a FAILED run"):])
 
+    # #53, Dec 21: a finished slice was lost to one ENOTFOUND on its upload.
+
+    def test_the_log_upload_gets_ONE_retry_under_the_SAME_name(self):
+        """Two uploads of `sweep-${{ matrix.slice }}`. The second runs only
+        when the first failed, and may overwrite what a half-finished first
+        try created."""
+        sweep = self.text[self.text.index("  sweep:"):self.text.index(
+            "  report:")]
+        self.assertEqual(sweep.count("uses: actions/upload-artifact@v4"), 2)
+        self.assertEqual(sweep.count("name: sweep-${{ matrix.slice }}"), 2)
+        self.assertIn("if: always() && steps.keep.outcome == 'failure'",
+                      sweep)
+        self.assertIn("overwrite: true", sweep)
+
+    def test_the_FIRST_try_alone_cannot_fail_the_slice_but_the_second_can(self):
+        """continue-on-error belongs on the first try only. On the second it
+        would let a log that never arrived read as a green slice."""
+        sweep = self.text[self.text.index("  sweep:"):self.text.index(
+            "  report:")]
+        self.assertEqual(sweep.count("continue-on-error: true"), 1)
+        first = sweep.index("id: keep")
+        second = sweep.index("keep the log, second try")
+        self.assertIn("continue-on-error: true", sweep[first:second])
+
+    def test_the_report_can_see_ERRORED_tests_in_a_refusal(self):
+        """#53: the refusal names tests that raised under their own heading,
+        and a grep that drops the heading would list a name with no label."""
+        self.assertIn("Already ERRORED BEFORE", self.text)
+        self.assertIn("Already ERRORED BEFORE", mutate.red_suite_refusal(
+            (False, 0, 1, [], None, ["test_x.Y.test_z"])),
+            "the workflow greps a heading the sweep no longer prints")
+
 
 # WHERE EACH SHIPPED TRIGGER IS SUPPOSED TO BE WIRED, and it is a decision
 # record rather than a list somebody maintains: the test below fails when a

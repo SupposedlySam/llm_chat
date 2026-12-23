@@ -1798,6 +1798,68 @@ MUTATIONS = [
      "100% line coverage and `verify: all owed checks passed ✓` printed over "
      "a report naming a CRASHED mutation in all three of the run's sweeps"),
 
+    # #53: a red control has to NAME the tests that raised as well as the ones
+    # that failed, without an errored test ever reaching the killer ledger.
+    # Every anchor aimed at this file is multi-line, for the reason given above
+    # the first mutate.py entry.
+    ("run.py names the tests that ERRORED (#53)", "test/run.py",
+     "                                            in result.errors))]",
+     "                                            in []))]",
+     "the nightly goes back to refusing with '0 failed, 1 errored' and 'did "
+     "not report WHICH tests', on a flake that shows only on the macOS runner, "
+     "where the run's own output is the only place the name exists"),
+
+    ("FAILED-IDS stays FAILURES ONLY (#53)", "test/run.py",
+     "    return [FAILED_IDS + json.dumps(sorted(test.id() for test, _\n"
+     "                                           in result.failures)),",
+     "    return [FAILED_IDS + json.dumps(sorted(test.id() for test, _\n"
+     "                                           in result.failures\n"
+     "                                           + result.errors)),",
+     "an errored test is recorded as a KILLER, so the next sweep trusts a "
+     "crash as proof that something defends the behaviour — the crash-versus-"
+     "kill confusion this file exists to prevent, cached"),
+
+    ("run_suite hands back WHO ERRORED (#53)", "test/mutate.py",
+     "            failing_ids(text), why, failing_ids(text, ERRORED_IDS))\n"
+     "\n\n# The one-line marker",
+     "            failing_ids(text), why, [])\n"
+     "\n\n# The one-line marker",
+     "run.py prints the errored ids and run_suite drops them, so the refusal "
+     "is as blind as before #53 with the producer looking fixed"),
+
+    ("the killer slot never holds ERRORED ids (#53)", "test/mutate.py",
+     "    return (done.returncode == 0, counts[\"failures\"], counts[\"errors\"],\n"
+     "            failing_ids(text), why,",
+     "    return (done.returncode == 0, counts[\"failures\"], counts[\"errors\"],\n"
+     "            failing_ids(text, ERRORED_IDS), why,",
+     "the tests that raised are handed to note_killers as the tests that "
+     "killed a mutation, and the ledger caches a crash as a measurement"),
+
+    ("failing_ids reads the line it was ASKED for (#53)", "test/mutate.py",
+     "    for line in (output or \"\").splitlines():\n"
+     "        if line.startswith(marker):",
+     "    for line in (output or \"\").splitlines():\n"
+     "        if line.startswith(FAILED_IDS):",
+     "asking for ERRORED-IDS reads the FAILED-IDS line instead, so the refusal "
+     "names the wrong tests, or none, with nothing saying so"),
+
+    ("a red control NAMES its errored tests (#53)", "test/mutate.py",
+     "    if errored:\n"
+     "        said.append(\"Already ERRORED BEFORE",
+     "    if False:\n"
+     "        said.append(\"Already ERRORED BEFORE",
+     "the refusal says '1 errored' and names nobody — issue #53, twice, on the "
+     "same commit that was green the other five nights"),
+
+    ("'did not report WHICH' only when NOBODY was named (#53)",
+     "test/mutate.py",
+     "        said.extend(\"    %s\" % test for test in errored)\n"
+     "    if not failed and not errored:\n",
+     "        said.extend(\"    %s\" % test for test in errored)\n"
+     "    if not failed:\n",
+     "a refusal that names its errored test also says it named nobody, "
+     "contradicting itself one line down"),
+
 
     ("content goes only to whoever it was addressed to",
      "bin/llm-chat-deliver",
@@ -4597,7 +4659,11 @@ VERDICT = re.compile(r"(failures|errors)=(\d+)")
 
 
 def run_suite():
-    """(green, failures, errors, which tests failed) — not just green.
+    """(green, failures, errors, which tests failed, why, which ERRORED).
+
+    Not just green. The fifth element says why a run gave no verdict, and the
+    sixth names the tests that raised. Those are for the refusal, not the
+    ledger (#53).
 
     The fourth element is what lets `sweep_verdict` ask a smaller question
     next time: the ids recorded here are the tests that actually killed this
@@ -4631,7 +4697,7 @@ def run_suite():
                               cwd=ROOT, capture_output=True, text=True,
                               timeout=SUITE_DEADLINE)
     except subprocess.TimeoutExpired:
-        return None, 0, 0, [], "timed out after %ds" % SUITE_DEADLINE
+        return None, 0, 0, [], "timed out after %ds" % SUITE_DEADLINE, []
     text = (done.stdout or "") + (done.stderr or "")
     counts = {"failures": 0, "errors": 0}
     saw_verdict = False
@@ -4675,8 +4741,12 @@ def run_suite():
             why = ("exited %d without printing a verdict, so it did not "
                    "finish. Its last output:\n%s"
                    % (done.returncode, tail or "(nothing)"))
+    # THE SIXTH ELEMENT IS WHO ERRORED, kept apart from the fourth on purpose.
+    # `note_killers` records element 3 as the tests that killed a mutation, and
+    # an errored test killed nothing, so the two lists must never merge. Only
+    # `red_suite_refusal` reads this one (#53).
     return (done.returncode == 0, counts["failures"], counts["errors"],
-            failing_ids(text), why)
+            failing_ids(text), why, failing_ids(text, ERRORED_IDS))
 
 
 # The one-line marker `run.py` prints its failing test ids on. Defined HERE
@@ -4684,6 +4754,10 @@ def run_suite():
 # cycle — and because two copies of a marker string is two things to get out
 # of step, which is the defect this file exists to find.
 FAILED_IDS = "FAILED-IDS: "
+# Its sibling, for tests that ERRORED. A separate line rather than a field on
+# the first, so the killer ledger, which reads FAILED-IDS alone, cannot pick
+# up an errored test by accident (#53).
+ERRORED_IDS = "ERRORED-IDS: "
 
 KILLERS = os.path.join(HERE, "killers.json")
 KILLER_DEADLINE = 120
@@ -4801,11 +4875,17 @@ def save_killers(ledger):
         pass          # a lost ledger costs speed, never correctness
 
 
-def failing_ids(output):
+def failing_ids(output, marker=FAILED_IDS):
+    """The ids on run.py's `marker` line: FAILED-IDS unless told otherwise.
+
+    Pass ERRORED_IDS to read the tests that raised instead. Those are for
+    NAMING a red control (#53), never for the killer ledger: an errored test
+    measured nothing.
+    """
     for line in (output or "").splitlines():
-        if line.startswith(FAILED_IDS):
+        if line.startswith(marker):
             try:
-                found = json.loads(line[len(FAILED_IDS):])
+                found = json.loads(line[len(marker):])
                 return found if isinstance(found, list) else []
             except ValueError:
                 return []
@@ -4999,6 +5079,11 @@ def red_suite_refusal(baseline):
     those at once. When a failure exists only on the runner, the runner's own
     output is the only instrument there is.
 
+    ERRORED TESTS ARE NAMED SEPARATELY, from `baseline[5]` (#53). Before that
+    slot existed, a control that was red only because a test raised printed
+    "0 failed, 1 errored" and then "did not report WHICH", which was true and
+    useless. That sentence now appears only when neither list names anyone.
+
     NO NAMES IS ITS OWN REPORTED STATE rather than an empty list rendered as
     nothing: a suite that failed without saying what is a different fact from
     one that named its failures, and collapsing them is the shape this repo
@@ -5027,10 +5112,22 @@ def red_suite_refusal(baseline):
     said = ["REFUSING TO SWEEP: the suite is already red (%d failed, %d "
             "errored).\nNothing measured against it could be attributed to a "
             "mutation." % (baseline[1], baseline[2])]
+    # ERRORED TESTS ARE NAMED TOO, under their own heading (#53). The nightly
+    # refused twice with "0 failed, 1 errored" and no name, because run.py's
+    # only id line was FAILED-IDS, which leaves errors out on purpose for the
+    # killer ledger. A test that raised is just as much the reason the control
+    # is red. It is labelled as ERRORED, not folded in with the failures,
+    # because "it raised" and "an assertion disagreed" send the reader to
+    # different places.
+    errored = baseline[5] if len(baseline) > 5 else None
     if failed:
         said.append("Already failing BEFORE any mutation was applied:")
         said.extend("    %s" % test for test in failed)
-    else:
+    if errored:
+        said.append("Already ERRORED BEFORE any mutation was applied (it "
+                    "raised; no assertion ran to fail):")
+        said.extend("    %s" % test for test in errored)
+    if not failed and not errored:
         said.append("It did not report WHICH tests — so this run cannot say, "
                     "and that is its own defect.")
     return "\n".join(said)
