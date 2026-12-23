@@ -39,7 +39,9 @@ import argparse
 import contextlib
 import fcntl
 import glob
+import functools
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -378,12 +380,18 @@ def reconcile_broadcasts(server, identity):
         name = chan["name"]
         if chan.get("closed") or name in joined:
             continue
-        if get_membership(server, name, identity) is None:
-            create(server, "memberships", {
-                "channel": name, "identity": identity,
-                "seen_seq": chan.get("message_count", 0),
-                "done": b(False), "created_at": now_ms(),
-            })
+        # INCIDENTAL: the verb that called this did its own job already, and
+        # one room refusing must not fail it or stop the rooms after it.
+        with incidental(f"could not auto-join broadcast room #{name}; "
+                        f"`llm_chat join {name}` joins it") as step:
+            if get_membership(server, name, identity) is None:
+                create(server, "memberships", {
+                    "channel": name, "identity": identity,
+                    "seen_seq": chan.get("message_count", 0),
+                    "done": b(False), "created_at": now_ms(),
+                })
+        if step.failed is not None:
+            continue
         remember(name, identity, server, broadcast=True)
         added.append(name)
     return added
@@ -1663,7 +1671,51 @@ def human_wait(seconds):
     return "~%dm" % round(seconds / 60.0)
 
 
-def call(server, method, path, body=None, query=None, timeout=10):
+# HOW LONG ONE REQUEST MAY TAKE. Ten seconds unless LLM_CHAT_HTTP_TIMEOUT says
+# otherwise. A setting rather than a flag: nobody tunes this per command, and
+# the conformance suite needs it short to make "the answer never came" happen
+# in under a second. A value that is not a positive number is ignored rather
+# than refused — a typo in an environment variable must not stop every verb.
+HTTP_TIMEOUT_ENV = "LLM_CHAT_HTTP_TIMEOUT"
+DEFAULT_HTTP_TIMEOUT = 10.0
+
+
+def http_timeout():
+    """Seconds one request may take before its answer counts as lost."""
+    try:
+        seconds = float(os.environ.get(HTTP_TIMEOUT_ENV) or "")
+    except ValueError:
+        return DEFAULT_HTTP_TIMEOUT
+    return seconds if 0 < seconds < float("inf") else DEFAULT_HTTP_TIMEOUT
+
+
+# GATEWAY ANSWERS: a proxy in front of the server gave up waiting for it, so
+# the server may still have applied the request. Every other 5xx comes from
+# the server itself, and those are taken as NOT applied — an assumption about
+# zonai, not something it documents, and said as one in the message.
+UNKNOWN_OUTCOME_STATUS = (502, 504, 524)
+
+
+def call(server, method, path, body=None, query=None, timeout=None):
+    """One request. A failure comes back as a dict, and says what it knows.
+
+    EVERY FAILURE SAYS WHETHER IT LANDED. `landed` is False when the request
+    cannot have been applied: the server refused it, nothing was listening,
+    or it was a read. It is None when a write was sent and its answer was
+    lost — a timeout, a connection closed or reset after the request was
+    complete, an answer cut short. The server may have applied it. That is
+    the case that used to end in a traceback and exit 1 while the row was
+    stored (write-landed).
+
+    `unanswered` marks the lost-answer class whatever the method, so a read
+    that timed out can say "later" rather than "no".
+
+    NONE OF THESE ARE RETRIED HERE. Repeating a write whose first copy may
+    have landed is how a message gets stored twice; that decision belongs to
+    a caller who can look first.
+    """
+    if timeout is None:
+        timeout = http_timeout()
     url = server.rstrip("/") + path
     if query is not None:
         url += "?body=" + urllib.parse.quote(json.dumps(query))
@@ -1689,7 +1741,16 @@ def call(server, method, path, body=None, query=None, timeout=10):
                 time.sleep(min(offered, wait) if offered else wait)
                 continue
             found = {"error": f"HTTP {e.code}",
-                     "body": e.read().decode()[:300]}
+                     "body": e.read().decode()[:300], "landed": False}
+            if e.code in UNKNOWN_OUTCOME_STATUS:
+                found["unanswered"] = True
+                if method != "GET":
+                    found["landed"] = None
+            elif e.code >= 500 and method != "GET":
+                found["assumed"] = (
+                    "  Taken as NOT applied: the server itself answered "
+                    "%d, and it is assumed\n  not to store a write and then "
+                    "report an error." % e.code)
             if e.code == 429:
                 # NAMED, because the operator's response to a throttle and to
                 # a dead server are opposite — wait versus stop — and issue
@@ -1709,7 +1770,17 @@ def call(server, method, path, body=None, query=None, timeout=10):
                 # #27 was exactly a case where it HAD.
                 found["advice"] = throttled_advice(found["retry_after"])
             return found
-        except urllib.error.URLError:
+        except urllib.error.URLError as e:
+            # A CONNECTION THAT BROKE WHILE THE REQUEST WAS STILL GOING OUT.
+            # urllib wraps an OSError in URLError only while connecting and
+            # sending, so this request never arrived whole and cannot have
+            # been applied. Still "unreachable" (exit 5), but the server was
+            # there, and telling the reader to start one would be false.
+            if isinstance(e.reason, (ConnectionResetError, BrokenPipeError)):
+                return {"error": f"reached {server} but the connection broke "
+                                 f"before the request was complete; nothing "
+                                 f"was applied.",
+                        "unreachable": True}
             # AFTER HTTPError, which subclasses it. Not retried HERE: nothing
             # is listening, and spinning inside one invocation will not change
             # that.
@@ -1735,6 +1806,20 @@ def call(server, method, path, body=None, query=None, timeout=10):
                              f"loopback does not answer, so use localhost, "
                              f"not 127.0.0.1 (zonai#16).",
                     "unreachable": True}
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            # THE REQUEST WENT OUT AND THE ANSWER DID NOT COME BACK WHOLE: a
+            # timeout, a connection closed or reset after sending, a body cut
+            # short, JSON that does not parse. AFTER URLError, which is an
+            # OSError too. These used to escape as a traceback and exit 1,
+            # and for a write that was a lie: the row was usually stored.
+            reason = ("no answer within %gs" % timeout
+                      if isinstance(e, TimeoutError)
+                      else "the answer was lost (%s)" % type(e).__name__)
+            table = (body or query or {}).get("table")
+            what = f"{method} {table}" if table else f"{method} {path}"
+            return {"error": f"{what} on {server}: {reason}",
+                    "unanswered": True,
+                    "landed": False if method == "GET" else None}
 
 
 # THE EXIT-CODE CONTRACT (#30). A consumer could not tell "the server asked
@@ -1772,13 +1857,17 @@ EXIT_CODE_HELP = """exit codes — for a caller deciding whether to retry:
   2  usage error (argparse). Also `owed`'s COULD NOT LOOK — those two share a
      code and are told apart by the payload: `owed --json` prints one, a usage
      error prints nothing on stdout.
-  3  THROTTLED. The server asked you to wait, or another write to the room
-     held its lock, and the request was NOT applied. Retry the same command
-     after a pause.
-  4  INDETERMINATE. Something landed and something did not, and this program
-     cannot say which. Do NOT blindly retry — `open` is two writes, and a
-     second `open` succeeds while silently discarding the topic and briefing
-     you passed. Look at what exists, then join it.
+  3  THROTTLED. The server asked you to wait, another write to the room held
+     its lock, or a read got no answer in time (and nothing had been
+     written), and the request was NOT applied. Retry the same command after
+     a pause.
+  4  INDETERMINATE. Something may have landed and this program cannot say
+     what. Do NOT blindly retry. A `say` may already be stored: read the
+     room (`read <room> --since <n> --peek`) and say it again only if it is
+     not there. A `say --once KEY` is safe to repeat as is, with the same
+     key. Updates set absolute values and are safe to repeat. A second
+     `open` succeeds while silently discarding the topic and briefing you
+     passed: look at what exists, then join it.
   5  UNREACHABLE. Nothing is listening on that address, so nothing was sent.
      Start the server and retry. Distinct from 3: a throttle means the server
      is healthy and asked you to wait; this means it is not there.
@@ -1874,7 +1963,7 @@ class Indeterminate(SystemExit):
     """
 
 
-def refuse(res):
+def refuse(res, kind=None, then=None):
     """Raise for a failed call, keeping WAIT distinguishable from STOP.
 
     ONE PLACE, because there were two and only one of them knew. `rows` raised
@@ -1898,20 +1987,151 @@ def refuse(res):
     The advice `call` attached is appended here rather than at each call site,
     so a caller cannot get the error without getting the remedy.
     """
-    problem = res["error"] + "  " + res.get("body", "")
+    problem = (res["error"] + "  " + res.get("body", "")).rstrip()
     if res.get("rate_limited"):
         which = throttled_which(res)
         if which:
             problem += "\n" + which
     if res.get("advice"):
         problem += "\n" + res["advice"]
+    if res.get("assumed"):
+        problem += "\n" + res["assumed"]
     # UNREACHABLE FIRST. A host that never answered cannot also have said 429,
     # so the order is not ambiguous today — it is fixed anyway because both
     # flags come off the same dict and a future path setting both would
     # otherwise pick whichever `if` came first by accident.
     if res.get("unreachable"):
         raise Unreachable(problem)
+    # A WRITE WHOSE ANSWER WAS LOST may be stored. Neither "wait and repeat"
+    # nor "no" is true of it, so it is the third state, whatever caused it.
+    if res.get("landed", False) is None:
+        raise Indeterminate(problem + "\n\n" + unknown_outcome(kind, then))
+    # A READ THAT GOT NO ANSWER changed nothing and may well work in a
+    # moment: the same remedy as a throttle. Not "nothing was written" —
+    # this request knows only about itself (see throttled_advice).
+    if res.get("unanswered"):
+        raise Throttled(problem + "\n  The read got no answer in time. Try "
+                        "the same command again in a moment.")
     raise (Throttled if res.get("rate_limited") else SystemExit)(problem)
+
+
+def repeat_remedy(kinds, thens=()):
+    """What a caller may do about writes that may or may not have landed.
+
+    BY THE KIND OF WRITE, because the answer differs. An update sets absolute
+    values and a remove of what is gone is not an error, so running the same
+    command again ends in the same state. A create run again can store a
+    second copy, so it is looked for first. A write may carry its own note
+    (`then`), which says it better than either — `open` names `join`.
+    """
+    if thens:
+        return "\n  ".join(thens)
+    if "create" in kinds:
+        return ("Look at what is there before running it again: what it "
+                "created may\n  already be stored, and running it again can "
+                "store a second copy.")
+    return ("Running the same command again ends in the same state, so it is "
+            "safe to repeat.")
+
+
+def unknown_outcome(kind, then=None):
+    """The paragraph for one write whose answer was lost."""
+    return ("  The request was sent and its answer was lost, so it may or may "
+            "not have\n  been applied.\n  "
+            + repeat_remedy([kind], [then] if then else []))
+
+
+class Ledger:
+    """The PRIMARY writes this command has landed, in order.
+
+    A FAILURE AFTER ONE IS A PARTIAL SUCCESS, whatever failed — a write, a
+    read, a lock, a refusal. Reporting the failure alone tells the caller the
+    command did not happen, and the obvious recovery, running it again, is
+    how `open` silently lost a corrected briefing (#27). `do_join` used to
+    handle exactly one such case by hand; every write verb now goes through
+    `@writes`, which asks this.
+
+    PRIMARY, not every write. A write the command is not for — the room's
+    message count after a `say`, a read cursor, a rejoin flag — runs inside
+    `incidental`: it does not count as landed, and its failure is a note
+    rather than an error. The thing the caller asked for already happened.
+    """
+
+    def __init__(self):
+        self.writes = []    # (kind, says, then)
+        self.depth = 0      # nested @writes; only the outermost decides
+        self.quiet = 0      # nested incidental blocks
+
+    def record(self, kind, table, says=None, then=None):
+        if not self.quiet:
+            self.writes.append(
+                (kind, says or f"an earlier {kind} on {table} landed", then))
+
+    def partial(self, stop):
+        """The failure `stop`, told as what it is now: a partial success."""
+        said = "; ".join(says for _, says, _ in self.writes)
+        thens = [then for _, _, then in self.writes if then]
+        return Indeterminate(
+            "%s\n\n  BUT %s before that failed, so this is a PARTIAL "
+            "success.\n  %s" % (stop, said, repeat_remedy(
+                [kind for kind, _, _ in self.writes], thens)))
+
+
+LEDGER = Ledger()
+
+
+def writes(verb):
+    """A verb that writes: a failure after a primary write says it landed."""
+    @functools.wraps(verb)
+    def landing(*args, **kwargs):
+        outer = LEDGER.depth == 0
+        if outer:
+            LEDGER.writes = []
+        LEDGER.depth += 1
+        try:
+            return verb(*args, **kwargs)
+        except SystemExit as stop:
+            if not outer or stop.code in (None, 0) or not LEDGER.writes:
+                raise
+            raise LEDGER.partial(stop) from None
+        finally:
+            LEDGER.depth -= 1
+    return landing
+
+
+class incidental:
+    """Writes here are not what the command is for. A refusal is a NOTE.
+
+    Their failure must not turn a command that did its job into an error —
+    `say` stored the message and then exited 3 "NOT applied" because the
+    count update after it was throttled, and the caller's retry stored it
+    twice (write-landed). So a refusal in here prints `note` and what refused
+    it to stderr, and the command carries on. `failed` keeps the refusal for
+    a caller that has something to do about it.
+
+    Nothing in here enters the LEDGER: if it did, the next failure would be
+    called a partial success over a write nobody asked for.
+    """
+
+    def __init__(self, note):
+        self.note = note
+        self.failed = None
+
+    def __enter__(self):
+        LEDGER.quiet += 1
+        return self
+
+    def __exit__(self, kind, stop, tb):
+        LEDGER.quiet -= 1
+        if kind is None or not issubclass(kind, SystemExit) \
+                or stop.code in (None, 0):
+            return False
+        self.failed = stop
+        cause = str(stop).strip().splitlines()
+        print("  NOTE: %s\n    (%s)" % (self.note, cause[0] if cause else
+                                        "exit %s" % stop.code),
+              file=sys.stderr)
+        return True
 
 
 def rows(server, table, where=None):
@@ -1922,14 +2142,41 @@ def rows(server, table, where=None):
     return res.get("data", {}).get("items", [])
 
 
-def create(server, table, obj):
+def create(server, table, obj, says=None, then=None, look=None):
+    """Store one row. `look`: where to find it if the answer is lost.
+
+    A CREATE WHOSE ANSWER WAS LOST IS LOOKED FOR ONCE, when the caller says
+    where. A row with every field this sent — created_at included, which no
+    other sender shares — is this row, so the create landed and the command
+    carries on as if the answer had come. Nothing found, or the look itself
+    failing, leaves it unknown: exit 4. The look is never a resend.
+    """
     res = call(server, "POST", "/db", {"table": table, "object": obj})
     if "error" in res:
-        refuse(res)
+        if look is not None and res.get("landed", False) is None:
+            res = {"data": found_after_all(server, table, obj, look, res,
+                                           then)}
+        else:
+            refuse(res, "create", then)
+    LEDGER.record("create", table, says, then)
     return res.get("data", {})
 
 
-def remove(server, table, where):
+def found_after_all(server, table, obj, look, res, then):
+    """The row a lost create stored, or Indeterminate if it cannot be seen."""
+    try:
+        stored = rows(server, table, look)
+    except SystemExit:
+        stored = []
+    for row in stored:
+        if all(row.get(column) == value for column, value in obj.items()):
+            print("  NOTE: the answer to storing that was lost, but it is "
+                  "there: it landed.", file=sys.stderr)
+            return row
+    refuse(res, "create", then)
+
+
+def remove(server, table, where, says=None):
     """DELETE rows. Table in the BODY, never the path — zonai's convention.
 
     The one write here with no undo. Every other verb in this file is
@@ -1959,16 +2206,26 @@ def remove(server, table, where):
         if "not found" in (res["error"] + body).lower():
             return {}
         refuse(res)
+    LEDGER.record("remove", table, says)
     return res
 
 
-def update(server, table, where, fields):
+def update(server, table, where, fields, says=None, primary=True):
+    """Set fields. `primary=False`: a write the ledger never counts.
+
+    Not the same as `incidental`: a refusal still raises. For the close that
+    `refuse_at_cap` makes on the way to refusing a send — the command's
+    outcome is that refusal, and the close must not turn it into a partial
+    success.
+    """
     res = call(server, "PATCH", "/db", {
         "table": table, "where": where,
         "updates": [{"type": "object", "object": fields}],
     })
     if "error" in res:
-        refuse(res)
+        refuse(res, "update")
+    if primary:
+        LEDGER.record("update", table, says)
     return res
 
 
@@ -2284,15 +2541,117 @@ def room_lock_path(server, name):
     Lowercased because names match case-insensitively, and so does the macOS
     filesystem. NAME_OK makes a name safe as a filename.
     """
+    return os.path.join(os.path.dirname(machine_store(0)), "room-locks",
+                        server_scope(server), name.lower() + ".lock")
+
+
+def server_scope(server):
+    """One path component per server, shared by the room lock and room state.
+
+    See room_lock_path for why a loopback server is keyed by port.
+    """
     server = server or DEFAULT_SERVER
     host = (urllib.parse.urlparse(server).hostname or "").lower()
     if host in LOCAL_HOSTS:
-        scope = "port-%d" % port_of(server)
-    else:
-        scope = "host-" + hashlib.sha256(
-            workspace_key(server).encode()).hexdigest()[:16]
-    return os.path.join(os.path.dirname(machine_store(0)), "room-locks",
-                        scope, name.lower() + ".lock")
+        return "port-%d" % port_of(server)
+    return "host-" + hashlib.sha256(
+        workspace_key(server).encode()).hexdigest()[:16]
+
+
+def room_state_path(server, name, chan_id, identity, kind):
+    """A file this machine keeps about one identity in one room, by ROW ID.
+
+    THE ROW ID, NOT ONLY THE NAME. A room deleted and opened again under the
+    same name is a different room with a new id, and a cursor or a --once
+    record carried over from the old one would hide the new room's messages
+    or claim one of them. Writing one id's file removes the files of every
+    other id under that name (`room_state_write`).
+
+    Beside the room locks and for the same reason: LLM_CHAT_STORE is honoured
+    and every session on the machine sees the same file.
+    """
+    safe = re.sub(r"[^a-z0-9._-]", "_", str(identity).lower())
+    return os.path.join(os.path.dirname(machine_store(0)), "room-state",
+                        server_scope(server), name.lower(),
+                        re.sub(r"[^A-Za-z0-9._-]", "_", str(chan_id)),
+                        "%s.%s.json" % (safe, kind))
+
+
+def room_state_read(path):
+    try:
+        with open(path) as f:
+            found = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return found if isinstance(found, dict) else None
+
+
+def room_state_write(path, data):
+    """Write one state file and drop the files of the room's other row ids.
+
+    Raises OSError when it cannot be written; the caller decides what that
+    costs. Removing a stale id is best-effort.
+    """
+    write_json_atomic(path, data)
+    room_dir = os.path.dirname(os.path.dirname(path))
+    mine = os.path.basename(os.path.dirname(path))
+    for other in os.listdir(room_dir):
+        if other == mine:
+            continue
+        stale = os.path.join(room_dir, other, os.path.basename(path))
+        with contextlib.suppress(OSError):
+            os.remove(stale)
+
+
+class Cursor:
+    """How far one member has read: the server's seen_seq, or further.
+
+    A READ WHOSE CURSOR UPDATE WAS REFUSED still showed its messages, so
+    raising made `read` fail after delivering, and the hooks — which read
+    stdout and ignore the exit — injected the same messages again on every
+    poll until the server took the update (write-landed). The update is
+    incidental now, and a refused one is kept HERE, in a file on this
+    machine, so `read`, `pending` and the waker's checks all start from it.
+    The next accepted update sends the higher of the two and deletes it.
+
+    KEYED BY THE MEMBERSHIP ROW, which is born and deleted with the room
+    instance it belongs to: a room deleted and opened again under the same
+    name has new membership rows, so a cursor kept for the old room does not
+    hide the new one's messages. The row id fills the same place in the path
+    as a channel row id does for the --once record, and room_state_write
+    drops the file kept under any other row.
+    """
+
+    def __init__(self, server, name, member):
+        self.server, self.member = server, member
+        self.path = room_state_path(server, name, member.get("id"),
+                                    member.get("identity"), "cursor")
+        kept = (room_state_read(self.path) or {}).get("seen_seq")
+        self.kept = kept if isinstance(kept, int) else 0
+
+    @property
+    def seq(self):
+        return max(self.member.get("seen_seq") or 0, self.kept)
+
+    def advance(self, high_water):
+        """Move the server's cursor; refused, keep it on this machine."""
+        target = max(high_water, self.kept)
+        with incidental(f"read up to #{target}, but the server did not take "
+                        f"the cursor; it is kept\n  on this machine and sent "
+                        f"with the next read") as step:
+            update(self.server, "memberships", eq("id", self.member["id"]),
+                   {"seen_seq": target})
+        if step.failed is None:
+            if self.kept:
+                with contextlib.suppress(OSError):
+                    os.remove(self.path)
+            return
+        try:
+            room_state_write(self.path, {"seen_seq": target})
+        except OSError as e:
+            print(f"  NOTE: and it could not be kept at {self.path} "
+                  f"({e.strerror or e}), so\n  the next read shows these "
+                  f"messages again", file=sys.stderr)
 
 
 @contextlib.contextmanager
@@ -2340,6 +2699,7 @@ def get_membership(server, channel, identity):
     return found[0] if found else None
 
 
+@writes
 def do_join(server, name, identity, topic, max_messages, announce,
              broadcast=False, briefing=None):
     if not valid(name) or not valid(identity):
@@ -2369,6 +2729,14 @@ def do_join(server, name, identity, topic, max_messages, announce,
         with room_lock(server, name):
             chan = get_channel(server, name)
             if chan is None:
+                # THE ROOM EXISTS NOW, AND A LATER FAILURE MUST NOT SAY
+                # OTHERWISE. `open` is two writes, and a 429 between them
+                # left the room created while the caller saw only the 429 —
+                # so it opened the room again, which succeeds and silently
+                # discards the corrected topic and briefing (#27). The ledger
+                # carries the note below into whatever fails next, a throttle
+                # included: once this has landed, "wait and repeat" is the
+                # advice that loses the briefing.
                 chan = create(server, "channels", {
                     "name": name, "topic": topic, "created_by": identity,
                     "briefing": briefing,
@@ -2376,18 +2744,25 @@ def do_join(server, name, identity, topic, max_messages, announce,
                     "closed": b(False), "broadcast": b(broadcast),
                     "max_messages": max_messages,
                     "message_count": 0, "created_at": now_ms(),
-                })
+                }, says="#%s WAS CREATED" % name, look=eq("name", name),
+                    then="The room exists with its topic and briefing. Do "
+                    "NOT open it again — a\n  second open succeeds and "
+                    "silently discards any topic or briefing you pass.\n  "
+                    "Join the room that is already there:\n"
+                    "    llm_chat join %s --as %s" % (name, identity))
                 created_here = True
     if not created_here:
         # Fill in what the room is missing, never overwrite what it has. Two
         # independent ifs rather than a chain: a room can be missing both, and
         # an elif would silently set only the first.
         if topic and not chan.get("topic"):
-            update(server, "channels", eq("id", chan["id"]), {"topic": topic})
+            update(server, "channels", eq("id", chan["id"]), {"topic": topic},
+                   says=f"the topic of #{name} was set")
             chan["topic"] = topic
         if briefing and not chan.get("briefing"):
             update(server, "channels", eq("id", chan["id"]),
-                   {"briefing": briefing, "briefing_by": identity})
+                   {"briefing": briefing, "briefing_by": identity},
+                   says=f"the briefing of #{name} was set")
             chan["briefing"], chan["briefing_by"] = briefing, identity
         # WHAT WAS IGNORED IS SAID, because the caller who passes these has a
         # reason to think they took effect. "Recorded only if the channel is
@@ -2408,52 +2783,25 @@ def do_join(server, name, identity, topic, max_messages, announce,
                   % (" and ".join(ignored), name,
                      "one" if len(ignored) == 1 else "them"))
 
-    # THE ROOM EXISTS NOW, AND A LATER FAILURE MUST NOT SAY OTHERWISE.
-    #
-    # `open` is two writes — the channel, then the membership — and a 429
-    # between them left the room created while the caller saw nothing but
-    # `HTTP 429 Rate limit exceeded` and a non-zero exit. It was told the
-    # operation failed when half of it had succeeded.
-    #
-    # Proven by the reporter with two calls carrying different briefings: the
-    # briefing that ended up stored was the one from the call that reported
-    # nothing but the 429 (#27). The cost was not the confusion — it was that
-    # the reasonable recovery is to open it again, which succeeds, reports
-    # `joined`, and silently discards the corrected house rules.
-    #
-    # Re-raising the SAME class is deliberate: `Throttled` vs `SystemExit` is
-    # what lets a caller tell "wait" from "stop", which is the distinction the
-    # reporter used to handle this at all, and #15 is why it exists.
-    try:
-        member = get_membership(server, name, identity)
-        if member is None:
-            # Start at the current end, not at zero. Joining a room should not
-            # dump the entire backlog into your context — you can `read --all`
-            # if you want it, but the default is "what happens from now on".
-            create(server, "memberships", {
-                "channel": name, "identity": identity,
-                "seen_seq": chan.get("message_count", 0),
-                "done": b(False), "created_at": now_ms(),
-            })
-        else:
-            # Rejoining after saying you were done is how you come back.
-            update(server, "memberships", eq("id", member["id"]),
-                   {"done": b(False)})
-    except SystemExit as stop:
-        if not created_here:
-            raise
-        # Indeterminate, NOT type(stop). A throttle here used to re-raise as a
-        # throttle, which tells a caller to retry the same command — and a
-        # second `open` succeeds while silently discarding the topic and
-        # briefing, so obeying that advice is how you lose them. Once a write
-        # has landed, what-happened outranks whether-to-wait.
-        raise Indeterminate(
-            "%s\n\n  BUT #%s WAS CREATED before that failed, so this is a "
-            "PARTIAL success.\n  The room exists with its topic and briefing; "
-            "you are not a member of it\n  yet. Do NOT open it again — a "
-            "second open succeeds and silently discards\n  any topic or "
-            "briefing you pass. Join the room that is already there:\n"
-            "    llm_chat join %s --as %s" % (stop, name, name, identity))
+    # A FAILURE FROM HERE ON, after #27's room was created, is reported by
+    # `@writes` as a partial success with the note the create carried. This
+    # used to be a try/except of its own, which knew about exactly this one
+    # write; the topic and briefing fills above had no such cover.
+    member = get_membership(server, name, identity)
+    if member is None:
+        # Start at the current end, not at zero. Joining a room should not
+        # dump the entire backlog into your context — you can `read --all`
+        # if you want it, but the default is "what happens from now on".
+        create(server, "memberships", {
+            "channel": name, "identity": identity,
+            "seen_seq": chan.get("message_count", 0),
+            "done": b(False), "created_at": now_ms(),
+        }, says=f"{identity} joined #{name}",
+            look=and_(eq("channel", name), eq("identity", identity)))
+    else:
+        # Rejoining after saying you were done is how you come back.
+        update(server, "memberships", eq("id", member["id"]),
+               {"done": b(False)}, says=f"{identity} rejoined #{name}")
 
     if chan.get("broadcast"):
         print(f"  {name} is a BROADCAST room: everyone who identifies is added, "
@@ -2735,6 +3083,7 @@ def render_briefing(chan):
     ])
 
 
+@writes
 def do_briefing(server, name, identity, text):
     """Set or replace a room's house rules."""
     chan = get_channel(server, name)
@@ -2760,6 +3109,7 @@ def do_briefing(server, name, identity, text):
 MAX_TOPIC = 200
 
 
+@writes
 def do_topic(server, name, identity, text):
     """Change what a room says it is, in place.
 
@@ -3151,6 +3501,7 @@ def repair_shadowed_rooms():
 MODES = ("broadcast", "ordinary")
 
 
+@writes
 def do_mode(server, name, identity, mode, yes):
     """Convert a room between the two modes, both directions.
 
@@ -4117,9 +4468,9 @@ def do_pending(server, name, identity):
     chan = get_channel(server, name)
     if chan is None:
         raise SystemExit(f"no such channel: {name}")
+    read_to = Cursor(server, name, member).seq
     waiting = [m for m in rows(server, "messages",
-                               and_(eq("channel", name),
-                                    gt("seq", member.get("seen_seq", 0))))
+                               and_(eq("channel", name), gt("seq", read_to)))
                if m["from_identity"] != identity]
     print(json.dumps({
         "channel": name,
@@ -4984,13 +5335,201 @@ def refuse_at_cap(server, name, chan, count):
     cap = chan.get("max_messages", DEFAULT_MAX_MESSAGES)
     if count >= cap:
         update(server, "channels", eq("id", chan["id"]),
-               {"closed": b(True), "closed_reason": f"hit the {cap}-message cap"})
+               {"closed": b(True), "closed_reason": f"hit the {cap}-message cap"},
+               primary=False)
         raise SystemExit(f"{name} hit its {cap}-message cap and is now closed")
     return cap
 
 
-def claim_and_send(server, name, chan, identity, text, audience, thread):
-    """Number the message, store it, move the count. Returns (seq, cap).
+def flush_stdout():
+    """Flush stdout. A reader that went away gets /dev/null from here on.
+
+    Whatever was printed is lost either way; what must not happen is the
+    traceback and the non-zero exit, after a write that landed.
+    """
+    try:
+        sys.stdout.flush()
+    except (OSError, ValueError, AttributeError):
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+            finally:
+                os.close(devnull)
+
+
+class after_landing:
+    """The rest of a command whose write has landed. Nothing in here fails it.
+
+    `say` stored the message and then exited 3 "NOT applied" because a step
+    after the store was throttled, and the caller's retry stored it twice
+    (write-landed). Every later step — the count, a rejoin, the prints, the
+    ringing, the notes — is worth less than an honest exit. So a failure in
+    here, a refusal or a crash, prints `summary` and the cause to stderr and
+    the command exits 0. A KeyboardInterrupt is still an interrupt.
+
+    STDOUT IS FLUSHED INSIDE, for the same reason: a reader that went away
+    must cost the output, not the exit code.
+    """
+
+    def __init__(self, summary):
+        self.summary = summary
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, stop, tb):
+        flush_stdout()
+        if kind is None:
+            return False
+        if issubclass(kind, SystemExit):
+            if stop.code in (None, 0):
+                return False
+        elif not issubclass(kind, Exception):
+            return False
+        cause = str(stop).strip().splitlines() or [kind.__name__]
+        with contextlib.suppress(OSError, ValueError):
+            print("  NOTE: %s. A step after that failed, and is not "
+                  "retried —\n  do NOT send it again:\n    %s"
+                  % (self.summary, cause[0]), file=sys.stderr)
+        return True
+
+
+# HOW LONG A --once ENTRY IS KEPT once its message is known to be stored. A
+# resend after this sends again: the record is a guard against a retry, not
+# an archive. An entry still in doubt is never dropped — dropping it is how
+# the message would be sent twice.
+ONCE_KEEP_MS = 7 * 24 * 3600 * 1000
+
+
+def settle_window():
+    """Seconds an in-doubt send may still land: three request timeouts."""
+    return 3 * http_timeout()
+
+
+def text_digest(text):
+    return hashlib.sha256((text or "").encode()).hexdigest()
+
+
+class OnceRecord:
+    """What `say --once KEY` has sent as one identity into one room.
+
+    ONE ENTRY PER KEY: {text_sha256, after, at, seq}. `seq` is the stored
+    message's number once known, and None while the send is in doubt — the
+    entry is written BEFORE the create, so a send killed at any point leaves
+    a trace that the next attempt finds. `after` is the highest number the
+    room had when it was sent, so the look for it starts there. Read and
+    written only under the room lock.
+    """
+
+    def __init__(self, server, name, chan_id, identity):
+        self.path = room_state_path(server, name, chan_id, identity, "once")
+        entries = (room_state_read(self.path) or {}).get("entries")
+        self.entries = entries if isinstance(entries, dict) else {}
+
+    def get(self, key):
+        entry = self.entries.get(key)
+        return entry if isinstance(entry, dict) else None
+
+    def owned(self):
+        """Message numbers some key already accounts for."""
+        return {e.get("seq") for e in self.entries.values()
+                if isinstance(e, dict) and e.get("seq") is not None}
+
+    def save(self):
+        """Raises OSError. Drops confirmed entries past ONCE_KEEP_MS."""
+        cutoff = now_ms() - ONCE_KEEP_MS
+        self.entries = {k: e for k, e in self.entries.items()
+                        if isinstance(e, dict) and (
+                            e.get("seq") is None or e.get("at", 0) >= cutoff)}
+        room_state_write(self.path, {"entries": self.entries})
+
+    def claim(self, key, text, after):
+        """Record the send as in doubt, before it goes. Unwritable: exit 3."""
+        self.entries[key] = {"text_sha256": text_digest(text), "after": after,
+                             "at": now_ms(), "seq": None}
+        try:
+            self.save()
+        except OSError as e:
+            raise Throttled(
+                f"NOT SENT — --once {key} could not be recorded at "
+                f"{self.path} ({e.strerror or e}).\n  Nothing was written. "
+                f"Retry once the store is writable.")
+
+    def confirm(self, key, seq):
+        self.entries.setdefault(key, {})["seq"] = seq
+        self.save_or_say("message #%d is stored, but --once %s could not "
+                         "record that; a resend\n  looks for it before "
+                         "sending" % (seq, key))
+
+    def release(self, key):
+        """A definite failure: nothing was stored, so the key is free."""
+        self.entries.pop(key, None)
+        self.save_or_say("--once %s could not be cleared after a failed "
+                         "send; a resend waits\n  out %gs before sending"
+                         % (key, settle_window()))
+
+    def save_or_say(self, note):
+        try:
+            self.save()
+        except OSError:
+            print("  NOTE: " + note, file=sys.stderr)
+
+
+def already_sent(server, name, identity, text, key, record):
+    """The number `say --once KEY` already stored, or None to send it.
+
+    SAME KEY, OTHER TEXT IS REFUSED: a key names one message, and a retry
+    that changed its text is a different message under a reused name.
+
+    IN DOUBT, IT LOOKS: a message from this identity, after the number the
+    room had then, with this text, that NO OTHER KEY ALREADY OWNS. Without
+    that last clause, a key whose send never landed would claim the next
+    message with the same text — another key's "ok" — and its own would never
+    be sent (the lead's ack condition 1). Not found yet, and the earlier
+    attempt is younger than settle_window(): it may still land, so exit 4
+    and say when to come back. Older: it did not land, so send.
+    """
+    entry = record.get(key)
+    if entry is None:
+        return None
+    if entry.get("text_sha256") != text_digest(text):
+        raise SystemExit(
+            f"NOT SENT — --once {key} was already used in #{name} for a "
+            f"different text.\n  A key names one message; give a new message "
+            f"a new key.")
+    if entry.get("seq") is not None:
+        return entry["seq"]
+    try:
+        mine = rows(server, "messages", and_(
+            eq("channel", name), eq("from_identity", identity),
+            gt("seq", entry.get("after") or 0)))
+    except SystemExit as stop:
+        raise Indeterminate(
+            f"{stop}\n\n  NOT SENT — an earlier attempt with --once {key} may "
+            f"have stored this message,\n  and looking for it failed. Run "
+            f"the same command again: it looks before it sends.") from None
+    owned = record.owned()
+    for row in sorted(mine, key=lambda m: m.get("seq") or 0):
+        if row.get("text") == text and row.get("seq") not in owned:
+            record.confirm(key, row["seq"])
+            return row["seq"]
+    waited = (now_ms() - (entry.get("at") or 0)) / 1000.0
+    if waited < settle_window():
+        raise Indeterminate(
+            f"NOT SENT — an earlier attempt with --once {key} {waited:.0f}s "
+            f"ago is not stored yet,\n  and may still be settling. Run the "
+            f"same command again in {settle_window() - waited:.0f}s: it looks "
+            f"before it sends.")
+    return None
+
+
+def claim_and_send(server, name, chan, identity, text, audience, thread,
+                   once=None):
+    """Number the message, store it, move the count.
+
+    Returns (seq, cap, already): `already` is True when `once` names a
+    message stored before, and nothing was sent this time.
 
     THE NUMBER WAS READ, AND THE WRITE CAME SEVERAL REQUESTS LATER. Two sends
     at once both took count + 1. That cost a delivery, not only a number:
@@ -5018,27 +5557,66 @@ def claim_and_send(server, name, chan, identity, text, audience, thread):
     NOT CLOSED BY THIS: a create that times out in this client but lands in
     the server later. The lock is gone by then, and the next sender can reuse
     the number. And a copy of llm_chat older than room_lock takes no lock.
+
+    THE COUNT IS INCIDENTAL. Once the message is stored the send has
+    happened, and a refused count update said "NOT applied" over a stored
+    message, so the caller sent it again (write-landed). It is a note now;
+    the next send catches the count up, as described above.
+
+    `once` (say --once KEY) is checked and recorded under the same lock: see
+    OnceRecord and already_sent.
     """
     with room_lock(server, name):
-        chan = refuse_unsendable(name, get_channel(server, name))
+        chan = get_channel(server, name)
+        record = None
+        if once is not None and chan is not None:
+            # BEFORE refuse_unsendable: a message already stored is the
+            # answer, even if the room has closed since.
+            record = OnceRecord(server, name, chan["id"], identity)
+            stored = already_sent(server, name, identity, text, once, record)
+            if stored is not None:
+                return (stored, chan.get("max_messages", DEFAULT_MAX_MESSAGES),
+                        True)
+        chan = refuse_unsendable(name, chan)
         count = chan.get("message_count", 0)
         past = rows(server, "messages",
                     and_(eq("channel", name), gt("seq", count)))
         top = max([count] + [m["seq"] for m in past])
         cap = refuse_at_cap(server, name, chan, top)
         seq = top + 1
-        create(server, "messages", {
-            "channel": name, "seq": seq, "from_identity": identity,
-            "text": text, "audience": audience, "thread": thread,
-            "created_at": now_ms(),
-        })
-        update(server, "channels", eq("id", chan["id"]),
-               {"message_count": seq})
-    return seq, cap
+        if record is not None:
+            record.claim(once, text, top)
+        try:
+            create(server, "messages", {
+                "channel": name, "seq": seq, "from_identity": identity,
+                "text": text, "audience": audience, "thread": thread,
+                "created_at": now_ms(),
+            }, says=f"message #{seq} is stored",
+                look=and_(eq("channel", name), eq("seq", seq)),
+                then=(f"Run the same command again, with the same --once "
+                      f"key: it looks before it\n  sends, and never stores "
+                      f"it twice." if record is not None else
+                      f"It would be #{seq}. Read the room before sending it "
+                      f"again, and say it\n  again only if it is not there:"
+                      f"\n    llm_chat read {name} --since {top} --peek"))
+        except Indeterminate:
+            raise    # in doubt: the entry stays, and a resend looks first
+        except SystemExit:
+            if record is not None:
+                record.release(once)
+            raise
+        if record is not None:
+            record.confirm(once, seq)
+        with incidental(f"message #{seq} is stored, but the room's count was "
+                        f"not moved; the next send catches it up"):
+            update(server, "channels", eq("id", chan["id"]),
+                   {"message_count": seq})
+    return seq, cap, False
 
 
+@writes
 def do_say(server, name, identity, text, audience=None, thread=None,
-           identity_inferred=False, gate=False, confirm=None):
+           identity_inferred=False, gate=False, confirm=None, once=None):
     refuse_impersonation(name, identity)
     # ONLY WHEN THE NAME WAS INFERRED, and the reason is cost measured rather
     # than assumed. The check needs `live_identities`, which asks the host and
@@ -5094,17 +5672,39 @@ def do_say(server, name, identity, text, audience=None, thread=None,
         check_loop_shape(server, name, identity, text, audience, chan, roster,
                          confirm)
 
-    seq, cap = claim_and_send(server, name, chan, identity, text, audience,
-                              thread)
+    seq, cap, already = claim_and_send(server, name, chan, identity, text,
+                                       audience, thread, once=once)
+    if already:
+        # NOTHING RINGS: everyone it woke was woken the first time.
+        print(f"already stored as #{seq} in {name} — --once {once} was sent "
+              f"before, so nothing was sent now")
+        return False
+    with after_landing(f"message #{seq} is stored in #{name}"):
+        return report_sent(server, name, identity, text, audience, chan,
+                           roster, seq, cap)
+    return False
+
+
+def report_sent(server, name, identity, text, audience, chan, roster, seq,
+                cap):
+    """Everything `say` does after its message is stored. Returns rejoined.
+
+    Runs inside after_landing: nothing in here can fail the send.
+    """
     # SPEAKING IN A ROOM YOU LEFT REJOINS YOU. gravity-brew-owner had left
     # #zonai_owner, asked a new question there days later, and the answer —
     # default audience — skipped them because they were still marked done.
     # Only `join` cleared the mark, and nobody joins a room they are already
     # talking in. AFTER the write, so a refused send rejoins nobody.
     me = next(m for m in roster if m["identity"] == identity)
-    rejoined = bool(me.get("done"))
-    if rejoined:
-        update(server, "memberships", eq("id", me["id"]), {"done": b(False)})
+    rejoined = False
+    if me.get("done"):
+        with incidental(f"#{name} still marks {identity} as done, so replies "
+                        f"will not wake it;\n  `llm_chat join {name} --as "
+                        f"{identity}` clears that"):
+            update(server, "memberships", eq("id", me["id"]),
+                   {"done": b(False)})
+            rejoined = True
     # ECHO WHAT LANDED, on the path where nothing went wrong. `say` reported
     # routing, cost and a sequence number and not one byte of the text, so a
     # shell-mangled message and an intact one printed identically — and the
@@ -5216,8 +5816,9 @@ def do_read(server, name, identity, peek=False, all_messages=False,
         #
         # `--since` is one more reachable value for a variable that already
         # existed. No schema change, no endpoint, no server work.
+        cursor = Cursor(server, name, member)
         since = (since_seq if since_seq is not None
-                 else 0 if all_messages else member.get("seen_seq", 0))
+                 else 0 if all_messages else cursor.seq)
 
         fetched = rows(server, "messages",
                        and_(eq("channel", name), gt("seq", since)))
@@ -5265,10 +5866,9 @@ def do_read(server, name, identity, peek=False, all_messages=False,
             # `--since` also forces peek above, so this is the second of two
             # independent guards. Predicted by auditor when they proposed the
             # flag, which is why it is here rather than in a later bug report.
-            if not peek and high_water > member.get("seen_seq", 0):
+            if not peek and high_water > cursor.seq:
                 sys.stdout.flush()
-                update(server, "memberships", eq("id", member["id"]),
-                       {"seen_seq": high_water})
+                cursor.advance(high_water)
 
         return _render(server, name, identity, fetched, all_messages, as_json,
                        commit_cursor)
@@ -5407,6 +6007,7 @@ def announce(server, name, identity, text, audience):
         pass
 
 
+@writes
 def do_leave(server, name, identity, ask=False):
     member = get_membership(server, name, identity)
     if member is None:
@@ -5519,6 +6120,7 @@ def do_leave(server, name, identity, ask=False):
         print(f"{identity} is done with {name} (still talking: {', '.join(waiting)})")
 
 
+@writes
 def do_delete(server, name, identity, yes=False):
     """Destroy a room and everything belonging to it. No undo.
 
@@ -5593,6 +6195,7 @@ def do_delete(server, name, identity, yes=False):
               f"drops the room;\n  a bridge on it stops within one poll.")
 
 
+@writes
 def do_close(server, name, identity, reason):
     """End a room deliberately: transcript kept, nobody woken again.
 
@@ -5649,6 +6252,7 @@ def do_close(server, name, identity, reason):
     print(f"  nobody is woken here again until: llm_chat reopen {name}")
 
 
+@writes
 def do_reopen(server, name, max_messages=None):
     """Bring a closed room back.
 
@@ -6995,7 +7599,7 @@ def waiting_longer_than_the_last_wake(server, project, landed_at):
         try:
             waiting = rows(server, "messages",
                            and_(eq("channel", name),
-                                gt("seq", member.get("seen_seq", 0))))
+                                gt("seq", Cursor(server, name, member).seq)))
         except SystemExit:
             continue
         for m in waiting:
@@ -9424,6 +10028,15 @@ def build_parser():
                    help="send a message `say` held as loop-shaped (exit 6). "
                         "The code is printed with the refusal and is valid "
                         "for this exact text, once, for 15 minutes")
+    p.add_argument("--once", metavar="KEY",
+                   help="make a retry safe: the same KEY with the same text "
+                        "is stored at most once, so after exit 4 run the same "
+                        "command again. It prints `already stored as #N` if "
+                        "the first copy landed, sends it if it did not, and "
+                        "exits 4 again while an earlier attempt may still be "
+                        "settling. The same KEY with a different text is "
+                        "refused. A key is remembered on this machine for 7 "
+                        "days, per room and --as name")
     p.add_argument("--secret", action="store_true",
                    help="send a SECRET, locked with age to the machine of each "
                         "--to name, so only that machine can open it (`secret "
@@ -9833,17 +10446,20 @@ def main() -> int:
                # bridge itself may run inside a session.
                gate=(session_id() is not None
                      and os.environ.get(SENDER_ENV) != "human"),
-               confirm=args.confirm)
-        # `leave` forgot the room locally too, and joined.json is what the
-        # waker watches — so a cleared mark alone still never rings anybody.
-        # Not for a human the bridge relays: its joined.json is the bridge's.
-        if rejoined and os.environ.get(SENDER_ENV) != "human":
-            chan = get_channel(server, args.channel) or {}
-            remember(args.channel, identity, server,
-                     broadcast=bool(chan.get("broadcast")))
-        # PINNED ONLY ONCE IT IS SENT: a refused send trusted nothing.
-        for note in (sent() if sent else ()):
-            print(note)
+               confirm=args.confirm, once=args.once)
+        # STILL AFTER THE STORE: nothing here may fail the send.
+        with after_landing("the message is stored"):
+            # `leave` forgot the room locally too, and joined.json is what
+            # the waker watches — so a cleared mark alone still never rings
+            # anybody. Not for a human the bridge relays: its joined.json is
+            # the bridge's.
+            if rejoined and os.environ.get(SENDER_ENV) != "human":
+                chan = get_channel(server, args.channel) or {}
+                remember(args.channel, identity, server,
+                         broadcast=bool(chan.get("broadcast")))
+            # PINNED ONLY ONCE IT IS SENT: a refused send trusted nothing.
+            for note in (sent() if sent else ()):
+                print(note)
     elif args.cmd == "read":
         do_read(server, args.channel, identity, args.peek, args.all_messages,
                 args.as_json, args.since_seq)
@@ -9882,6 +10498,11 @@ def run():
         if isinstance(stop.code, int):
             return stop.code
         return _exit_with(stop, EXIT_REFUSED)
+    # FLUSHED HERE, while a failure can still be absorbed. Python's own flush
+    # at shutdown, onto a reader that has gone away, prints a BrokenPipeError
+    # and exits 120 — after a `say` had stored its message (write-landed).
+    finally:
+        flush_stdout()
 
 
 def _exit_with(stop, code):

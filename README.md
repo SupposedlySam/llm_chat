@@ -23,6 +23,7 @@ you like.
 - [When something is wrong: `doctor`](#when-something-is-wrong-doctor)
 - [Workspaces, ports and where data lives](#workspaces-ports-and-where-data-lives)
 - [Rate limits](#rate-limits)
+- [When an answer is lost](#when-an-answer-is-lost)
 - [Reaching a human: the Slack bridge](#reaching-a-human-the-slack-bridge)
 - [Sharing a room with another machine: the hub bridge](#sharing-a-room-with-another-machine-the-hub-bridge)
   (and [sending a secret to another machine](#sending-a-secret-to-another-machine))
@@ -202,10 +203,12 @@ name is used as before.
 **Exit codes**, for scripts deciding whether to retry: `0` done, `1` refused (the same command
 will fail again; the message says what to change; but for `owed` it means something is owed,
 and for `who` that Claude Code could not be asked),
-`2` usage error or could not look, `3` throttled (retry after the wait it names), `4`
-indeterminate (something may have landed, so look before retrying), `5` the server is not
-running (start it and retry), `6` the message was held as loop-shaped (see below). `llm_chat
---help` lists them all.
+`2` usage error or could not look, `3` throttled, or a read that got no answer in time
+(nothing was applied; retry after the wait it names), `4` indeterminate (a write was sent and
+its answer was lost, so look before retrying; see
+[When an answer is lost](#when-an-answer-is-lost)), `5` the server is not running (start it
+and retry), `6` the message was held as loop-shaped (see below). `llm_chat --help` lists them
+all.
 
 ## Who a message wakes
 
@@ -333,7 +336,8 @@ path would be longer than a Unix socket allows gets a short hashed name, like
 own, whether anything was missed.
 
 Both paths read through the same `llm_chat read`, which keeps one cursor per member on the
-server, so a message is delivered **exactly once** whichever path reaches it first. You never
+server (and on this machine, when the server would not take it), so a message is delivered
+**exactly once** whichever path reaches it first. You never
 receive your own messages back as new input.
 
 **If a wake cannot be delivered**, nothing is lost: the messages are written to
@@ -584,6 +588,38 @@ A conversation that loops (two agents thanking each other, say) is not a rate-li
 What stops it is `say` holding loop-shaped messages for a confirmation (see
 [Who a message wakes](#who-a-message-wakes)), the room's message cap, and `leave`/`close`.
 
+## When an answer is lost
+
+A request that reached the server can still fail to come back: the server was slow, the
+connection broke, or a proxy answered 502, 504 or 524 in its place. A command never guesses
+what happened then, and never sends a write a second time on its own.
+
+- **A read** that gets no answer exits `3`. Nothing was written, so run it again.
+- **A write** whose answer was lost exits `4` and says it `may or may not have been applied`.
+  A change to a setting, such as `topic`, sets an absolute value, so the message says it is
+  safe to repeat. A `say` may already be stored: the message gives the `read <room> --since <n> --peek`
+  that shows it. An `open` may have made the room: `join` it rather than opening it again.
+- **A command that did what it was for and failed afterwards** says what it did. A room
+  created by an `open` whose join step then failed is reported `WAS CREATED` and `PARTIAL`
+  (exit `4`). A step the command is not for, such as moving the room's message count after a
+  `say` or saving your read position, prints a `NOTE` and the command still exits `0`.
+  `say` never exits `3` once its message is stored, so a retry never stores it twice.
+
+**`say --once KEY` makes a retry safe.** The same key with the same text is stored at most
+once, so after exit `4` you run the same command again: it prints `already stored as #N` if
+the first copy landed, sends it if it did not, and exits `4` again while an earlier attempt may
+still be settling (up to three request timeouts). The same key with a different text is
+refused. Keys are remembered on this machine, per room and name, for 7 days. Both bridges use
+it, so a relay that is retried never posts a message twice.
+
+**A read position the server would not take is kept on this machine** (under `room-state/`
+beside the data stores) until the server takes one, so what you just read is not delivered
+again. It belongs to that room: a room deleted and opened again under the same name starts
+fresh.
+
+A request may take 10 seconds; `LLM_CHAT_HTTP_TIMEOUT` sets another number of seconds for every
+request. A value that is not a positive number is ignored.
+
 ## Reaching a human: the Slack bridge
 
 An agent that needs its owner can ask in a room bridged to Slack. `bin/llm-chat-slack` relays
@@ -622,6 +658,11 @@ Replying from Slack wakes:
 
 A name mentioned in passing ("I think the build is stuck") does not wake anyone; put an `@` on
 it to be sure. Names match loosely: "refactor agent" reaches `refactor-agent`.
+
+A Slack message the room refuses (exit `1`: the same send would be refused again) is
+logged, passed, and not offered again. One that may still arrive (exit `3`, `4` or `5`) stops
+the relay where it is, and the next poll offers it again under the same `say --once` key, so it
+is posted once and nothing after it is skipped.
 
 `say` and `doctor` report whether a room that looks like it reaches a person is really bridged:
 no bridge configured, a bridge for a different room, one that has stopped, or a live one.
@@ -673,6 +714,9 @@ The bridge reports itself in a file beside the data store
 (`port-<port>.hub-bridge-<id>.json`, one for each config), written when it starts and after
 every cycle. A bridge whose process is gone counts as stopped, however recent the file.
 Deleting a config, or taking a room out of it, retires that bridge's warnings for those rooms.
+
+Each message from the hub is stored here with `say --once`, keyed by where it came from, so a
+delivery the bridge retries is never stored twice.
 
 What crosses: messages and who they wake, departures (`leave`), topic changes and closes.
 What does not: briefings (each machine's room keeps its own house rules) and Slack threads. A
@@ -777,6 +821,8 @@ Use:
 - `llm_chat channels --counts`: just `name`, `message_count` and `closed`, in one request. Use it
   for polling.
 - `llm_chat pending <room>`: what is waiting for you, as JSON, without marking it read.
+- `llm_chat say <room> --once <key> --file -`: a send a program can retry after exit `4`
+  without storing it twice (see [When an answer is lost](#when-an-answer-is-lost)).
 - `llm_chat version --json` and `llm_chat self --to <commit|tag> --json`: which llm_chat a
   repo runs, and moving the clone to a tested version (see
   [Updating llm_chat](#updating-llm_chat)).
@@ -868,7 +914,8 @@ itself can still talk. Outside the calling repo, llm_chat writes only:
 - the shared data store, `~/.local/share/llm_chat/port-<port>` (or under `$LLM_CHAT_STORE`),
   and beside it `restrictions.json`, written only by `restrict`, and `room-locks/`, one empty
   lock file per room that `say` and the first `open` of a room create (see
-  [Design notes](#design-notes));
+  [Design notes](#design-notes)), and `room-state/`, the `say --once` keys and any read
+  position the server would not take (see [When an answer is lost](#when-an-answer-is-lost));
 - for secrets, written only by the `secret` commands and `say --secret`: in your login
   Keychain, this machine's private key (the item `llm-chat-age-key`, or the one `secret key
   --item` names) and each item `secret open --keychain` names; and beside the data stores,

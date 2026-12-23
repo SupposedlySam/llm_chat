@@ -15,8 +15,8 @@ zonai wire: `GET /db/list?body=`, `POST /db`, `PATCH /db`, `DELETE /db`, with
 `eq`/`gt`/`and` where-clauses and the `{"data": ...}` envelope. It is strict
 about columns: a column the Dart schema (lib/src/schemas/*.dart, the server's
 published schema) does not declare is a 500, as an unknown column is against
-the real server. It takes faults (throttle, fail, delay) so exit codes 3 and 4
-can be produced on demand, which a real server cannot do.
+the real server. It takes faults (throttle, fail, delay, reset, cut) so exit
+codes 3 and 4 can be produced on demand, which a real server cannot do.
 
 `LLM_CHAT_CONFORMANCE_SERVER=<url>` runs the non-fault cases against a real
 server instead. Port 7717 is refused, so the live server is never touched.
@@ -28,6 +28,7 @@ import re
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -114,6 +115,16 @@ class Fault(Exception):
         self.status, self.body, self.headers = status, body, headers or {}
 
 
+class Dropped(Exception):
+    """The connection is torn down instead of answered.
+
+    `cut` sends the headers and only part of the body, so the client sees a
+    short answer; otherwise the socket is reset with no answer at all."""
+
+    def __init__(self, payload=None, cut=False):
+        self.payload, self.cut = payload, cut
+
+
 class FakeZonai:
     """An in-memory zonai behind a real socket. One per case."""
 
@@ -157,6 +168,15 @@ class FakeZonai:
 
     def delay(self, table, op, seconds, times=99):
         self.faults.append([table, op, times, "delay", seconds])
+
+    def reset(self, table, op, apply=True, times=1):
+        """Reset the connection with no answer, after applying the request
+        (apply=True: it landed) or before (apply=False: it did not)."""
+        self.faults.append([table, op, times, "reset", apply])
+
+    def cut(self, table, op, times=1):
+        """Apply the request, then send an answer shorter than it says."""
+        self.faults.append([table, op, times, "cut", None])
 
     def _fault(self, table, op):
         with self._lock:
@@ -207,6 +227,8 @@ class FakeZonai:
                 raise Fault(fault[4], {"error": "injected"})
             if kind == "delay":
                 time.sleep(fault[4])
+            if kind == "reset" and not fault[4]:
+                raise Dropped()
         columns = schema()[table]
         named = _where_columns(request.get("where"))
         if op == "create":
@@ -219,7 +241,10 @@ class FakeZonai:
             self.unknown.append((table, bad))
             raise Fault(500, {"error": "no such column: %s" % ", ".join(bad)})
         with self._lock:
-            return self._apply(table, op, request)
+            answer = self._apply(table, op, request)
+        if fault and fault[3] in ("reset", "cut"):
+            raise Dropped(answer, cut=fault[3] == "cut")
+        return answer
 
     def _apply(self, table, op, request):
         rows = self.tables[table]
@@ -287,6 +312,9 @@ def _handler_for(fake):
                     self.command, split.path, query, body), {}
             except Fault as fault:
                 status, payload, headers = fault.status, fault.body, fault.headers
+            except Dropped as drop:
+                self._drop(drop)
+                return
             data = json.dumps(payload).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -295,6 +323,23 @@ def _handler_for(fake):
                 self.send_header(key, value)
             self.end_headers()
             self.wfile.write(data)
+
+        def _drop(self, drop):
+            self.close_connection = True
+            if drop.cut:
+                data = json.dumps(drop.payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data[:len(data) // 2])
+                self.wfile.flush()
+                self.connection.shutdown(socket.SHUT_RDWR)
+                return
+            # SO_LINGER 0: close() sends RST, not FIN.
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                       struct.pack("ii", 1, 0))
+            self.connection.close()
 
         do_GET = do_POST = do_PATCH = do_DELETE = _serve
     return Handler
@@ -403,10 +448,7 @@ class Case(unittest.TestCase):
         already carry `--as`, so a case reads as what it does:
         `self.cli("say", room, "hi", agent="bob")`. agent=None adds nothing.
         """
-        args = list(args)
-        if agent and "--as" not in args and args and args[0] in AS_COMMANDS:
-            args += ["--as", agent]
-        argv = [exe(), "--server", server or self.url] + args
+        argv = self.argv(args, agent, server)
         try:
             done = subprocess.run(
                 argv, input=stdin, capture_output=True, text=True,
@@ -417,6 +459,26 @@ class Case(unittest.TestCase):
             self.fail("timed out after %ss: %s" % (timeout, " ".join(argv)))
             raise e
         return Result(argv, done.returncode, done.stdout, done.stderr)
+
+    def argv(self, args, agent="acme", server=None):
+        args = list(args)
+        if agent and "--as" not in args and args and args[0] in AS_COMMANDS:
+            args += ["--as", agent]
+        return [exe(), "--server", server or self.url] + args
+
+    def started(self, *args, agent="acme", env=None, piped=False):
+        """The executable as a running process, for a case that kills it or
+        holds its pipes. The caller waits for it; cleanup kills a straggler.
+
+        `piped`: stdout and stderr are text pipes the case reads or closes;
+        otherwise both go to /dev/null."""
+        out = subprocess.PIPE if piped else subprocess.DEVNULL
+        process = subprocess.Popen(
+            self.argv(args, agent), env=self.env(env, agent or "acme"),
+            cwd=self.project(agent or "acme"), stdin=subprocess.DEVNULL,
+            stdout=out, stderr=out, text=True)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        return process
 
     # helpers that state the common arrangements
     def ok(self, *args, **kw):

@@ -737,9 +737,56 @@ def route(message, threads, members=()):
     return ["--to-none"]
 
 
-def say(room, identity, text, addressing=None, thread=None):
+class _Skipped:
+    """A relay that will never succeed: not delivered, and not retried."""
+
+    def __bool__(self):
+        return False
+
+
+SKIPPED = _Skipped()
+
+# What `say`'s exit code means for the Slack cursor. 3 THROTTLED, 4
+# INDETERMINATE and 5 UNREACHABLE can change by the next poll; so can a say
+# that was killed. 0 is delivered. Anything else — 1 REFUSED above all — is the
+# same answer on every poll.
+EXIT_RETRY_LATER = (3, 4, 5)
+
+
+def relay_outcome(code):
+    """ONE PLACE decides whether the cursor may pass a message: True when it
+    was relayed, False to stop and keep the cursor here, SKIPPED to log it
+    and move on. `code` is say's exit code, or None when it was killed or
+    never ran.
+
+    STOP, because the message may still arrive: the next poll offers it
+    again, and `--once` makes that resend look before it stores (an exit 4 or
+    a killed say may already have stored it). MOVE ON, because a refusal
+    repeats forever: one message the room can never take — a closed room, a
+    cap — would otherwise wedge every message behind it (write-landed,
+    condition 2).
+    """
+    if code == 0:
+        return True
+    if code is None or code in EXIT_RETRY_LATER:
+        return False
+    return SKIPPED
+
+
+def relay_key(config, message):
+    """`say --once` key for one Slack message: its channel and ts, and the
+    edit's ts when it was edited, so an edit is a message of its own."""
+    key = "slack:%s:%s" % (config["slack"]["channel"], message.get("ts"))
+    edited = (message.get("edited") or {}).get("ts")
+    return key + (":%s" % edited if edited else "")
+
+
+def say(room, identity, text, addressing=None, thread=None, key=None):
     """Post as the human. Via --file, so shell metacharacters in a Slack
     message cannot be eaten before the CLI sees them.
+
+    Returns relay_outcome's answer: True, False (retry later) or SKIPPED.
+    `key` is passed as `--once`, so a retry never stores the message twice.
 
     STAMPS THE THREAD IT CAME FROM. That is what lets an agent answer the
     conversation it is actually in: it reads the `thread` field back out of
@@ -756,6 +803,8 @@ def say(room, identity, text, addressing=None, thread=None):
                    "--as", identity] + list(addressing or [])
         if thread:
             command += ["--thread", thread]
+        if key:
+            command += ["--once", key]
         # A PERSON IS SPEAKING. `say` holds loop-shaped agent messages for a
         # confirmation code; a human on a phone saying "thanks" must never be
         # told to resend it with one.
@@ -765,7 +814,7 @@ def say(room, identity, text, addressing=None, thread=None):
     except Exception as problem:
         print("could not relay into #%s: %s" % (room, problem),
               file=sys.stderr)
-        return False
+        return relay_outcome(None)
     # THE EXIT CODE IS THE ANSWER, and this ignored it. `subprocess.run` does
     # not raise on a non-zero exit, so a `say` refused for any of the reasons
     # it refuses — a closed room, the message cap, a server that went away —
@@ -775,13 +824,15 @@ def say(room, identity, text, addressing=None, thread=None):
     # acme relayed the framing from the gents owner, and it is the right one:
     # an effector that silently no-ops yields FALSE CONFIDENCE rather than
     # zero output. That is why this was invisible — the count went up.
-    if done.returncode != 0:
+    outcome = relay_outcome(done.returncode)
+    if not outcome:
         why = (done.stderr or done.stdout or "").strip().splitlines()
-        print("could not relay into #%s (exit %d): %s"
-              % (room, done.returncode, why[0] if why else "no reason given"),
+        print("could not relay into #%s (exit %d): %s%s"
+              % (room, done.returncode, why[0] if why else "no reason given",
+                 " — SKIPPED, it will not be offered again"
+                 if outcome is SKIPPED else ""),
               file=sys.stderr)
-        return False
-    return True
+    return outcome
 
 
 def is_from_a_human(message):
@@ -903,10 +954,18 @@ def pump_in(config, slack):
             # opens a thread ON it rather than replying beside it in the
             # channel. That is the second thing a human wants and there was no
             # way to express it.
-            if say(config["room"], config["identity"], message["text"],
-                   addressing, message.get("thread_ts") or message.get("ts")):
+            outcome = say(config["room"], config["identity"], message["text"],
+                          addressing, message.get("thread_ts")
+                          or message.get("ts"), key=relay_key(config, message))
+            if outcome:
                 note_question(message, addressing)
                 relayed += 1
+            elif outcome is not SKIPPED:
+                # THE CURSOR MUST NOT PASS A MESSAGE THAT MAY STILL ARRIVE.
+                # It used to advance after any say, so a throttled or
+                # unreachable relay lost the human's message for good. Stop
+                # here: the next poll offers it again, with the same key.
+                break
         if ts:
             write_cursor(ts)
     # Handed on so a poll that already asked does not ask twice. Still None
@@ -979,11 +1038,13 @@ def pump_threads(config, slack, messages, threads, members=None):
                 if members is None:
                     members = members_of(config["room"])
                 addressing = route(reply, threads, members)
-                if say(config["room"], config["identity"], reply["text"],
-                       addressing, ts):
+                outcome = say(config["room"], config["identity"],
+                              reply["text"], addressing, ts,
+                              key=relay_key(config, reply))
+                if outcome:
                     note_question(reply, addressing)
                     relayed += 1
-                else:
+                elif outcome is not SKIPPED:
                     # THE MARK MUST NOT PASS A MESSAGE THAT DID NOT ARRIVE.
                     # This advance used to sit outside the success branch, so
                     # a failed relay moved the high-water mark and the reply
@@ -996,6 +1057,9 @@ def pump_threads(config, slack, messages, threads, members=None):
                     # exactly the case that matters. Stopping here keeps them
                     # the same value honestly, by never reading past a failure.
                     # The next poll re-fetches from `last` and tries again.
+                    # A refusal (SKIPPED) is the one failure the mark passes:
+                    # it would be refused on every poll, and stopping on it
+                    # would wedge every reply behind it (relay_outcome).
                     stuck = True
                     break
             if float(at) > float(newest):

@@ -68,10 +68,10 @@ class RoomTest(unittest.TestCase):
         real = cli.create
         state = {"made": False}
 
-        def once(server, table, fields):
+        def once(server, table, fields, **said):
             if table == "channels":
                 state["made"] = True
-                return real(server, table, fields)
+                return real(server, table, fields, **said)
             raise kind("HTTP 429  Rate limit exceeded")
 
         cli.create = once

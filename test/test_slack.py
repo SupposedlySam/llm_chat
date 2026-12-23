@@ -8,6 +8,7 @@ that wakes every agent in the room forever.
 """
 import io
 import json
+import subprocess
 import os
 import sys
 import tempfile
@@ -48,7 +49,10 @@ class FakeSlack:
                                          if float(m["ts"]) > float(oldest)]}
 
 
-class BridgeTest(unittest.TestCase):
+class BridgeFixture(unittest.TestCase):
+    """The bridge module loaded into a temp state dir, with `say` and the CLI
+    stubbed. Tests live in subclasses."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.mod = load("llm-chat-slack")
@@ -66,7 +70,8 @@ class BridgeTest(unittest.TestCase):
         self.config = {"room": "human", "identity": "me",
                        "slack": {"bot_token": "x", "channel": "C1"}}
         self.said = []
-        self.mod.say = lambda room, identity, text, addressing=None, thread=None: (
+        self.real_say = self.mod.say
+        self.mod.say = lambda room, identity, text, addressing=None, thread=None, key=None: (
             self.said.append((room, identity, text, addressing, thread)) or True)
         # The room-still-exists lookup shells out to the CLI, so without a stub
         # every loop test queries the LIVE server. It answered — with the real
@@ -88,6 +93,8 @@ class BridgeTest(unittest.TestCase):
             result = fn(*a)
         return result, out.getvalue() + err.getvalue()
 
+
+class BridgeTest(BridgeFixture):
     # ── the loop that would eat itself ──────────────────────────────────────
     def test_the_bridges_own_posts_are_never_relayed_back(self):
         """Without this every relay returns from Slack, is posted into
@@ -811,7 +818,7 @@ class ThreadRepliesTest(BridgeTest):
         self.quiet(self.mod.pump_in, self.config, slack)
         self.assertEqual(self.said, [])
 
-        self.mod.say = lambda room, identity, text, addressing=None, thread=None: (
+        self.mod.say = lambda room, identity, text, addressing=None, thread=None, key=None: (
             self.said.append((room, identity, text, addressing, thread)) or True)
         self.quiet(self.mod.pump_in, self.config, slack)
         self.assertEqual([t for _, _, t, _, _ in self.said],
@@ -985,6 +992,94 @@ class ThreadRepliesTest(BridgeTest):
         slack = self.threaded(replies=[self.human(1, "@here look")])
         self.quiet(self.mod.pump_in, self.config, slack)
         self.assertEqual(self.said[0][3], ["--to-all"])
+
+
+class RelayOutcomeTest(BridgeFixture):
+    """What `say`'s exit code does to the cursor (write-landed, condition 2).
+
+    The real `say`, with the CLI answering through a scripted subprocess: a
+    refusal (1) is logged and passed, because it would be refused on every
+    poll and wedge the room; 3, 4, 5 and a killed say stop with the cursor
+    kept, and the next poll sends the same message with the same --once key.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.mod.say = self.real_say
+        self.mod.REPLIES = os.path.join(self.tmp.name, "slack-replies.json")
+        self.codes = []          # say's exit codes, in order; then 0
+        self.says = []           # each say's argv and the text it carried
+        rooms = json.dumps([{"name": self.config["room"], "members": []}])
+
+        def run(command, **kw):
+            if "say" not in command:
+                return type("R", (), {"returncode": 0, "stderr": "",
+                                      "stdout": rooms})()
+            with open(command[command.index("--file") + 1]) as f:
+                self.says.append((command, f.read()))
+            code = self.codes.pop(0) if self.codes else 0
+            if code is None:
+                raise subprocess.TimeoutExpired(command, 15)
+            return type("R", (), {"returncode": code, "stderr": "why",
+                                  "stdout": ""})()
+        self.mod.subprocess = type("S", (), {
+            "run": staticmethod(run),
+            "TimeoutExpired": subprocess.TimeoutExpired})
+
+    def human(self, ts, text, **extra):
+        return dict({"ts": "%.6f" % ts, "user": "U1", "text": text}, **extra)
+
+    def texts(self):
+        return [text for _, text in self.says]
+
+    def keys(self):
+        return [command[command.index("--once") + 1]
+                for command, _ in self.says]
+
+    def test_a_REFUSED_message_is_passed_and_the_next_one_relayed(self):
+        slack = FakeSlack([self.human(1, "never"), self.human(2, "fine")])
+        self.codes = [1, 0]
+        _, log = self.quiet(self.mod.pump_in, self.config, slack)
+        self.assertEqual(self.texts(), ["never", "fine"])
+        self.assertIn("SKIPPED", log)
+        self.assertEqual(self.mod.read_cursor(), "2.000000")
+        self.quiet(self.mod.pump_in, self.config, slack)
+        self.assertEqual(self.texts(), ["never", "fine"])
+
+    def test_a_message_that_may_still_arrive_STOPS_and_is_sent_again(self):
+        for code in (3, 4, 5, None):
+            with self.subTest(code=code):
+                self.says.clear()
+                os.path.exists(self.mod.CURSOR) and os.remove(self.mod.CURSOR)
+                slack = FakeSlack([self.human(1, "first"),
+                                   self.human(2, "second")])
+                self.codes = [code]
+                self.quiet(self.mod.pump_in, self.config, slack)
+                self.assertEqual(self.texts(), ["first"])
+                self.assertIsNone(self.mod.read_cursor())
+                self.quiet(self.mod.pump_in, self.config, slack)
+                self.assertEqual(self.texts(), ["first", "first", "second"])
+                self.assertEqual(self.keys()[0], self.keys()[1])
+
+    def test_the_key_is_the_channel_and_ts_and_an_edit_is_its_own(self):
+        slack = FakeSlack([self.human(1, "a"),
+                           self.human(2, "b", edited={"ts": "3.5"})])
+        self.quiet(self.mod.pump_in, self.config, slack)
+        self.assertEqual(self.keys(), ["slack:C1:1.000000",
+                                       "slack:C1:2.000000:3.5"])
+
+    def test_a_REFUSED_thread_reply_is_passed_too(self):
+        base = time.time()
+        parent = "%.6f" % base
+        self.mod.remember_thread(parent, "asker")
+        slack = ThreadRepliesTest.Threaded(parent_ts=parent, replies=[
+            self.human(base + 1, "never", thread_ts=parent),
+            self.human(base + 2, "fine", thread_ts=parent)])
+        self.codes = [1, 0]
+        self.quiet(self.mod.pump_in, self.config, slack)
+        self.assertEqual(self.texts(), ["never", "fine"])
+        seen = self.mod.read_reply_state().get(parent, {})
+        self.assertEqual(seen.get("seen_ts"), "%.6f" % (base + 2))
 
 
 class OutboundThreadingTest(BridgeTest):
