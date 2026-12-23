@@ -136,6 +136,9 @@ class ListenerFollowsMembershipTest(RejoinBase):
         for channel in ("a", "b"):
             self.cli.ring(channel, "me", self.server)
         self.thread.join(5)
+        # Process exit closes these in real use; a test thread has none.
+        for bell in list(self.mod.BOUND):
+            self.mod.close_doorbell(bell)
 
     def test_A_ROOM_JOINED_AFTER_THE_LISTENER_STARTED_WAKES_IT(self):
         """The issue's own test. The project's shared file lists `a`, the
