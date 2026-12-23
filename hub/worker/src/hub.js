@@ -7,20 +7,31 @@
 //   roomLog(room)         -> {append(room, origin, message), since(room, seq)}
 //   directory             -> {setPresence, presence, setKey, allKeys}
 //   clock                 -> milliseconds, like Date.now
+//   welcome(headers)      -> the welcome page's HTML, or throws Refused;
+//                            null for no page
 
 import { ageKey, liveNames, message, Refused, roomName, sinceParam } from "./rules.js";
+import { wantsHtml } from "./welcome.js";
 
 export class Hub {
-  constructor({ namespaceFor, rooms = null, roomLog, directory, clock = Date.now }) {
+  constructor({ namespaceFor, rooms = null, roomLog, directory, clock = Date.now,
+                welcome = null }) {
     this.namespaceFor = namespaceFor;
+    this.welcome = welcome;
     this.rooms = rooms;
     this.roomLog = roomLog;
     this.directory = directory;
     this.clock = clock;
   }
 
-  /** {status, payload}. Every refusal is a thrown Refused with its status. */
+  /** {status, payload}, or {status, html} for the welcome page. Every refusal
+   * is a thrown Refused with its status. */
   async handle({ method, path, query, headers, body }) {
+    // A browser at the root. ONLY here does a credential with no namespace
+    // get an answer: everything below asks namespaceFor.
+    if (this.welcome && method === "GET" && path === "/" && wantsHtml(headers)) {
+      return { status: 200, html: await this.welcome(headers) };
+    }
     const ns = await this.namespaceFor(headers);
     const parts = path.split("/").filter(Boolean);
     const route = parts.join("/");

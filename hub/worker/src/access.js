@@ -10,6 +10,7 @@
 // (milliseconds, like Date.now).
 
 import { Refused } from "./rules.js";
+import { welcomePage } from "./welcome.js";
 
 export const CERTS_TTL_MS = 3600 * 1000;
 
@@ -120,16 +121,30 @@ export class AccessVerifier {
   }
 }
 
+/** The verified claims of the request's Access JWT, or Refused(401). */
+export async function accessClaims(verifier, headers) {
+  const token = headers.get("Cf-Access-Jwt-Assertion");
+  if (!token) {
+    throw new Refused(401, "no Access token: this hub is only reachable " +
+                           "through Cloudflare Access");
+  }
+  return verifier.claims(token);
+}
+
+/** headers -> the welcome page, for any JWT that verifies, a person's or a
+ * machine's. The page names no namespace, so it needs none. */
+export function accessWelcome(verifier, contact) {
+  return async function welcome(headers) {
+    await accessClaims(verifier, headers);
+    return welcomePage(contact);
+  };
+}
+
 /** headers -> namespace, or Refused. `mapping` is a Map of client id to
  * namespace, so a client id like `__proto__` maps to nothing. */
 export function accessNamespaces(verifier, mapping) {
   return async function namespaceFor(headers) {
-    const token = headers.get("Cf-Access-Jwt-Assertion");
-    if (!token) {
-      throw new Refused(401, "no Access token: this hub is only reachable " +
-                             "through Cloudflare Access");
-    }
-    const claims = await verifier.claims(token);
+    const claims = await accessClaims(verifier, headers);
     const clientId = typeof claims.common_name === "string" ? claims.common_name : "";
     const ns = mapping.get(clientId);
     if (!ns) {

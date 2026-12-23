@@ -861,6 +861,26 @@ MUTATIONS = [
      '    if not NAMESPACE_OK.match(ns):',
      '    if False:',
      "a request with no namespace is served as the empty namespace"),
+    ("a request with no Access token is told so", "hub/llm_chat_hub.py",
+     '    if not token:',
+     '    if False:',
+     "a browser or bridge that never went through Access is told its token "
+     "is malformed, which sends whoever reads it after the wrong thing"),
+
+    # ── the welcome page, for a person's browser (#56) ───────────────────────
+    ("the welcome page needs a JWT that verifies", "hub/llm_chat_hub.py",
+     '        access_claims(verifier, headers)\n        return welcome_page(contact)',
+     '        return welcome_page(contact)',
+     "anyone who reaches the hub's origin past Access gets the page, and "
+     "with it HUB_CONTACT"),
+    ("the contact is shown as text, never as markup", "hub/llm_chat_hub.py",
+     '"contact": html.escape(contact) if contact else NO_CONTACT',
+     '"contact": contact if contact else NO_CONTACT',
+     "a HUB_CONTACT with `<` in it is written into the page as tags"),
+    ("only a request that asks for HTML gets the page", "hub/llm_chat_hub.py",
+     '    return "text/html" in (headers.get("Accept") or "").lower()',
+     '    return True',
+     "a bridge's GET / answers a page in place of its JSON refusal"),
 
     # ── the key directory: age public keys, for secrets ──────────────────────
     ("the hub stores only an age public key", "hub/llm_chat_hub.py",

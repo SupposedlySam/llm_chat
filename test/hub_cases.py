@@ -39,9 +39,18 @@ def _tampered(now):
     return ".".join(parts)
 
 
+def _person(now):
+    """What Access forwards for a PERSON who signed in through the team's
+    identity provider: an `email`, and no `common_name` at all."""
+    claims = tokens.claims(now, email="bob@acme.example")
+    del claims["common_name"]
+    return tokens.token(claims)
+
+
 # Credential name -> the Cf-Access-Jwt-Assertion to send (None: send none).
 CREDENTIALS = {
     None: lambda now: None,
+    "person": _person,
     "jonah": lambda now: tokens.token(tokens.claims(now, common_name="jonah.access")),
     "bob": lambda now: tokens.token(tokens.claims(now, common_name="bob.access")),
     "unmapped": lambda now: tokens.token(tokens.claims(now, common_name="new.access")),
@@ -73,14 +82,48 @@ class AnyInt:
 
 
 class Contains:
-    def __init__(self, text):
-        self.text = text
+    """A string holding every one of `texts`."""
+
+    def __init__(self, *texts):
+        self.texts = texts
 
     def check(self, actual, saved):
-        return isinstance(actual, str) and self.text in actual
+        return isinstance(actual, str) and all(t in actual for t in self.texts)
 
     def __repr__(self):
-        return "<contains %r>" % self.text
+        return "<contains %s>" % ", ".join(map(repr, self.texts))
+
+
+class Lacks:
+    """A string holding none of `texts`."""
+
+    def __init__(self, *texts):
+        self.texts = texts
+
+    def check(self, actual, saved):
+        return isinstance(actual, str) and not any(t in actual for t in self.texts)
+
+    def __repr__(self):
+        return "<lacks %s>" % ", ".join(map(repr, self.texts))
+
+
+class Page:
+    """An HTML answer (the driver hands one back as a Page, a JSON one as
+    the value it decodes to) that every matcher in `checks` accepts."""
+
+    def __init__(self, *checks):
+        self.checks = checks
+
+    def check(self, actual, saved):
+        return isinstance(actual, Html) and all(
+            c.check(str(actual), saved) for c in self.checks)
+
+    def __repr__(self):
+        return "<html page: %s>" % ", ".join(map(repr, self.checks))
+
+
+class Html(str):
+    """A response body served as text/html, as the drivers return it."""
 
 
 class Save:
@@ -152,13 +195,15 @@ def mismatch(expected, actual, saved, where="body"):
 # ── the table ────────────────────────────────────────────────────────────────
 class Step:
     """One request. `body` is JSON to send; `raw` is bytes sent as they are.
-    `expect` is the whole JSON answer, or None to check the status alone."""
+    `expect` is the whole JSON answer, or None to check the status alone.
+    `accept` is the Accept header (None: send none)."""
 
     def __init__(self, method, path, status, expect=None, body=ABSENT,
-                 raw=None, as_="jonah"):
+                 raw=None, as_="jonah", accept=None):
         self.method, self.path, self.status = method, path, status
         self.expect, self.body, self.raw, self.credential = \
             expect, body, raw, as_
+        self.accept = accept
 
     def payload(self):
         if self.raw is not None:
@@ -173,8 +218,11 @@ class Step:
 
 
 class Case:
-    def __init__(self, name, steps, rooms=None):
+    """`contact` is the hub's HUB_CONTACT, unset when None."""
+
+    def __init__(self, name, steps, rooms=None, contact=None):
         self.name, self.steps, self.rooms = name, steps, rooms
+        self.contact = contact
 
 
 def msg(origin_seq, text="hi", sender="jonah.acme", **over):
@@ -191,6 +239,22 @@ def stored(seq, origin_seq, text="hi", sender="jonah.acme", origin="jonah",
 
 
 R = "/v1/rooms/r/messages"
+
+# What a browser sends, so the welcome page is tested against the real thing.
+BROWSER = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+# Markup on purpose: the page must show it as text, never as tags.
+CONTACT = "bob <bob@acme.example> or #hub-help"
+CONTACT_SHOWN = "bob &lt;bob@acme.example&gt; or #hub-help"
+SETUP_LINK = "hub/README.md#3-join-a-machine"
+NO_CONTACT = "No contact is configured on this hub"
+# Every route a bridge uses, each with a body it would accept.
+API = (("GET", "/v1/whoami", ABSENT),
+       ("GET", R, ABSENT),
+       ("POST", R, msg(1, sender="bob.acme")),
+       ("GET", "/v1/presence", ABSENT),
+       ("PUT", "/v1/presence", {"live": []}),
+       ("GET", "/v1/keys", ABSENT),
+       ("PUT", "/v1/keys", {"age": KEY_A}))
 
 CASES = [
     # ── who you are ──────────────────────────────────────────────────────────
@@ -225,6 +289,43 @@ CASES = [
         Step("GET", "/v1/whoami", 403, {"error": Contains("new.access")},
              as_="unmapped"),
     ]),
+
+    # ── a person, in a browser ───────────────────────────────────────────────
+    Case("a signed-in person asking for HTML at / gets the welcome page", [
+        Step("GET", "/", 200, Page(
+            Contains("llm_chat hub", "llm-chat-bridge --check", SETUP_LINK,
+                     CONTACT_SHOWN),
+            Lacks(CONTACT, NO_CONTACT)), as_="person", accept=BROWSER),
+        # A machine's token verifies too, and the page names no namespace.
+        Step("GET", "/", 200, Page(Contains(CONTACT_SHOWN)), accept="text/html"),
+    ], contact=CONTACT),
+    Case("with no HUB_CONTACT the page still renders and says so", [
+        Step("GET", "/", 200, Page(Contains("llm_chat hub", SETUP_LINK,
+                                            NO_CONTACT)),
+             as_="person", accept=BROWSER),
+    ]),
+    Case("a person's token reaches no API route, even asking for HTML", [
+        Step(method, path, 403, {"error": Contains("has no namespace")},
+             as_="person", body=body, accept=accept)
+        for method, path, body in API for accept in (None, BROWSER)
+    ], contact=CONTACT),
+    Case("the page is only for a GET of / that asks for HTML", [
+        Step("GET", "/", 403, {"error": Contains("has no namespace")},
+             as_="person"),
+        Step("GET", "/", 403, as_="person", accept="application/json"),
+        Step("POST", "/", 403, body={}, as_="person", accept=BROWSER),
+        Step("GET", "/index.html", 403, as_="person", accept=BROWSER),
+        Step("GET", "/", 404, {"error": "no such endpoint"}),
+    ], contact=CONTACT),
+    Case("without a token that verifies, / is refused as before", [
+        Step("GET", "/", 401, {"error": Contains("no Access token")},
+             as_=None, accept=BROWSER),
+    ] + [
+        Step("GET", "/", 401, {"error": ANY_STR}, as_=credential,
+             accept=BROWSER)
+        for credential in ("tampered", "other app", "other team", "expired",
+                           "no expiry", "alg none", "unknown key", "junk")
+    ], contact=CONTACT),
 
     # ── who may say what ─────────────────────────────────────────────────────
     Case("a machine may speak ONLY for its own namespace", [

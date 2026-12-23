@@ -31,6 +31,7 @@
   //   CF_TEAM_DOMAIN   <team>.cloudflareaccess.com
   //   CF_ACCESS_AUD    the Access application's AUD tag
   //   HUB_NAMESPACES   {"<jonah client id>": "jonah", "<bob client id>": "bob"}
+  //   HUB_CONTACT      optional: whom the welcome page tells a person to ask
 
   "durable_objects": {
     "bindings": [
