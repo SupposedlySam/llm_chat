@@ -1,0 +1,257 @@
+"""The suite's own rules, checked rather than remembered.
+
+1. THE RULE. No file in this package reaches into the implementation: every
+   import is the standard library or this package, nothing executes code it
+   loaded by path, nothing names `bin/`, `triggers/` or `hub/` except the one
+   default in harness.py, and only harness.py starts a process.
+2. THE IDS. Every test names the behavior IDs it proves; every named ID exists
+   in docs/behaviors.md; every ID marked covered there has a test, and an ID a
+   test proves is not marked "not yet covered".
+3. THE SETTING. LLM_CHAT_CONFORMANCE_EXE is what the harness runs.
+"""
+import ast
+import os
+import re
+import subprocess
+import sys
+import sysconfig
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+BEHAVIORS = os.path.join(ROOT, "docs", "behaviors.md")
+
+IMPLEMENTATION = ("bin", "triggers", "hub")
+# Calls that run code loaded at run time, the ways round an import check.
+DYNAMIC_CALLS = {"exec", "eval", "compile", "__import__", "execfile"}
+DYNAMIC_NAMES = {"importlib", "runpy", "imp", "SourceFileLoader",
+                 "spec_from_file_location", "module_from_spec", "load_source",
+                 "zipimport", "pkgutil"}
+# Where this package may name the implementation's directories: the one
+# default, and this checker's own list of what to look for.
+ALLOWED_LITERALS = {("harness.py", "DEFAULT_EXE"),
+                    ("test_meta.py", "IMPLEMENTATION")}
+# The modules that may start a process: the harness, through exe(), and this
+# checker, which runs the harness itself (never the executable) to test the
+# setting.
+PROCESS_OK = {"harness.py", "test_meta.py"}
+PROCESS_MODULES = {"subprocess", "multiprocessing", "pty"}
+PROCESS_CALLS = {"system", "popen", "execv", "execve", "execvp", "spawnv",
+                 "spawnl", "posix_spawn", "fork"}
+
+
+def stdlib_names():
+    """The standard library's top-level module names. Python 3.10 lists
+    them; before that, they are what sits in the stdlib directory."""
+    if hasattr(sys, "stdlib_module_names"):
+        return set(sys.stdlib_module_names)
+    lib = sysconfig.get_paths()["stdlib"]
+    names = set(sys.builtin_module_names)
+    for entry in os.listdir(lib):
+        stem = entry.split(".")[0]
+        if entry.endswith(".py") or os.path.isfile(os.path.join(lib, entry, "__init__.py")):
+            names.add(stem)
+    dynload = os.path.join(lib, "lib-dynload")
+    if os.path.isdir(dynload):
+        names |= {entry.split(".")[0] for entry in os.listdir(dynload)}
+    return names - {"site-packages"}
+
+
+def package_files():
+    return sorted(name for name in os.listdir(HERE) if name.endswith(".py"))
+
+
+def violations(name, source):
+    """Every way `source` (the file `name`) breaks THE RULE, as strings."""
+    found = []
+    tree = ast.parse(source, name)
+    allowed_nodes = set()
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and (name, t.id) in ALLOWED_LITERALS
+                        for t in node.targets)):
+            allowed_nodes |= {id(n) for n in ast.walk(node)}
+    stdlib = stdlib_names()
+    for node in ast.walk(tree):
+        where = "%s:%s" % (name, getattr(node, "lineno", "?"))
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                if top not in stdlib:
+                    found.append("%s imports %s" % (where, alias.name))
+                if top in DYNAMIC_NAMES:
+                    found.append("%s uses %s" % (where, top))
+                if top in PROCESS_MODULES and name not in PROCESS_OK:
+                    found.append("%s starts processes outside harness.py" % where)
+        elif isinstance(node, ast.ImportFrom):
+            top = (node.module or "").split(".")[0]
+            if node.level == 0 and top not in stdlib:
+                found.append("%s imports from %s" % (where, node.module))
+            if top in DYNAMIC_NAMES:
+                found.append("%s uses %s" % (where, top))
+            if node.level == 0 and top in PROCESS_MODULES and name not in PROCESS_OK:
+                found.append("%s starts processes outside harness.py" % where)
+            for alias in node.names:
+                if alias.name in DYNAMIC_NAMES:
+                    found.append("%s imports %s" % (where, alias.name))
+        elif isinstance(node, ast.Call):
+            func = node.func
+            called = (func.id if isinstance(func, ast.Name)
+                      else func.attr if isinstance(func, ast.Attribute) else None)
+            # `compile` only as the builtin: re.compile is not a loader.
+            if called in DYNAMIC_CALLS and (isinstance(func, ast.Name)
+                                            or called != "compile"):
+                found.append("%s calls %s" % (where, called))
+            if called in PROCESS_CALLS and name not in PROCESS_OK:
+                found.append("%s calls %s" % (where, called))
+        elif isinstance(node, ast.Name) and node.id in DYNAMIC_NAMES:
+            found.append("%s uses %s" % (where, node.id))
+        elif isinstance(node, ast.Attribute):
+            if node.attr in DYNAMIC_NAMES:
+                found.append("%s uses %s" % (where, node.attr))
+            if (node.attr == "path" and isinstance(node.value, ast.Name)
+                    and node.value.id == "sys"):
+                found.append("%s touches sys.path" % where)
+        elif (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                and id(node) not in allowed_nodes and names_implementation(node.value)):
+            found.append("%s names the implementation: %r" % (where, node.value))
+    return found
+
+
+def names_implementation(text):
+    """True for a literal that is, or is a path into, bin/ triggers/ hub/."""
+    for part in IMPLEMENTATION:
+        if text == part or text.startswith(part + "/") or text.startswith(part + os.sep):
+            return True
+        if (os.sep + part + os.sep) in text and ROOT in text:
+            return True
+    return False
+
+
+# ── behavior IDs ────────────────────────────────────────────────────────────
+
+ROW = re.compile(r"^\|\s*`?([A-Z]+-\d+[a-z]?)`?\s*\|.*\|\s*([a-z ]+?)\s*\|\s*$")
+STATUSES = {"covered", "not yet covered", "questionable"}
+
+
+def documented():
+    """{id: status} from the tables in docs/behaviors.md."""
+    table = {}
+    with open(BEHAVIORS) as f:
+        for line in f:
+            match = ROW.match(line.rstrip("\n"))
+            if match:
+                table.setdefault(match.group(1), []).append(match.group(2))
+    return table
+
+
+def proved():
+    """{id: [test]} from every @proves(...) in this package, and the tests
+    that name none."""
+    ids, bare = {}, []
+    for name in package_files():
+        if not name.startswith("test_") or name == "test_meta.py":
+            continue
+        with open(os.path.join(HERE, name)) as f:
+            tree = ast.parse(f.read(), name)
+        for cls in (n for n in tree.body if isinstance(n, ast.ClassDef)):
+            for fn in cls.body:
+                if not (isinstance(fn, ast.FunctionDef) and fn.name.startswith("test")):
+                    continue
+                named = []
+                for deco in fn.decorator_list:
+                    if (isinstance(deco, ast.Call) and isinstance(deco.func, ast.Name)
+                            and deco.func.id == "proves"):
+                        named += [a.value for a in deco.args
+                                  if isinstance(a, ast.Constant)]
+                label = "%s:%s.%s" % (name, cls.name, fn.name)
+                if not named:
+                    bare.append(label)
+                for behavior in named:
+                    ids.setdefault(behavior, []).append(label)
+    return ids, bare
+
+
+class RuleTest(unittest.TestCase):
+    def test_no_file_in_the_package_reaches_into_the_implementation(self):
+        found = []
+        for name in package_files():
+            with open(os.path.join(HERE, name)) as f:
+                found += violations(name, f.read())
+        self.assertEqual(found, [])
+
+    def test_the_rule_check_catches_each_way_round_it(self):
+        # A guard that cannot fire is not a guard: each of these must be seen.
+        broken = {
+            "import support": "imports support",
+            "from bin import llm_chat": "imports from bin",
+            "import importlib": "uses importlib",
+            "from importlib.machinery import SourceFileLoader": "imports SourceFileLoader",
+            "exec(open('x').read())": "calls exec",
+            "__import__('llm_chat')": "calls __import__",
+            "import runpy": "uses runpy",
+            "import sys\nsys.path.insert(0, 'x')": "touches sys.path",
+            "p = 'bin/llm_chat'": "names the implementation",
+            "p = os.path.join(ROOT, 'triggers')": "names the implementation",
+            "p = 'hub'": "names the implementation",
+            "import subprocess": "starts processes outside harness.py",
+            "import os\nos.system('x')": "calls system",
+        }
+        for source, expected in broken.items():
+            with self.subTest(source=source):
+                found = violations("test_x.py", source)
+                self.assertTrue(any(expected in v for v in found), found)
+        # ...and the one allowed literal is allowed only where it lives.
+        allowed = "DEFAULT_EXE = os.path.join(ROOT, 'bin', 'llm_chat')"
+        self.assertEqual(violations("harness.py", allowed), [])
+        self.assertNotEqual(violations("test_x.py", allowed), [])
+        # A system path that merely contains /bin is not the implementation.
+        self.assertEqual(violations("harness.py", "PATH = ':/usr/bin:/bin'"), [])
+
+
+class IdTest(unittest.TestCase):
+    def test_every_documented_id_is_unique_with_a_known_status(self):
+        table = documented()
+        self.assertGreater(len(table), 50, "docs/behaviors.md has too few rows")
+        dupes = sorted(i for i, s in table.items() if len(s) > 1)
+        self.assertEqual(dupes, [], "IDs listed twice")
+        unknown = sorted("%s: %s" % (i, s[0]) for i, s in table.items()
+                         if s[0] not in STATUSES)
+        self.assertEqual(unknown, [])
+
+    def test_every_test_names_the_behavior_it_proves(self):
+        _, bare = proved()
+        self.assertEqual(bare, [])
+
+    def test_every_named_id_is_documented(self):
+        ids, _ = proved()
+        missing = sorted(i for i in ids if i not in documented())
+        self.assertEqual(missing, [], "tests name IDs docs/behaviors.md lacks")
+
+    def test_every_covered_id_has_a_test(self):
+        ids, _ = proved()
+        table = documented()
+        untested = sorted(i for i, s in table.items()
+                          if s[0] == "covered" and i not in ids)
+        self.assertEqual(untested, [], "marked covered, but no test proves it")
+
+    def test_an_id_with_a_test_is_not_marked_not_yet_covered(self):
+        ids, _ = proved()
+        table = documented()
+        stale = sorted(i for i in ids if table.get(i, [""])[0] == "not yet covered")
+        self.assertEqual(stale, [])
+
+
+class SettingTest(unittest.TestCase):
+    def test_the_harness_runs_what_the_one_setting_names(self):
+        env = dict(os.environ, LLM_CHAT_CONFORMANCE_EXE="/nowhere/llm_chat-x")
+        done = subprocess.run(
+            [sys.executable, "-m", "conformance.harness"],
+            cwd=os.path.dirname(HERE), env=env, capture_output=True,
+            text=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("judging /nowhere/llm_chat-x", done.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

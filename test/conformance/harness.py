@@ -1,0 +1,477 @@
+"""The conformance harness: drive an llm_chat executable from the outside.
+
+THE RULE. Nothing here imports, loads or patches anything from `bin/`,
+`triggers/` or `hub/`. The executable under test is a path, run as a child
+process; everything a case knows about it comes from argv, stdin, env,
+stdout/stderr, the exit code, `--json` output, documented files on disk and the
+HTTP wire. test_meta.py enforces that for every file in this package.
+
+THE ONE SETTING. `LLM_CHAT_CONFORMANCE_EXE` names the executable to judge. Its
+default is this repo's own CLI. Point it at another implementation, or at a
+deliberately broken wrapper, and the same cases judge that instead.
+
+THE SERVER. `FakeZonai` is a real HTTP server on a free port speaking the
+zonai wire: `GET /db/list?body=`, `POST /db`, `PATCH /db`, `DELETE /db`, with
+`eq`/`gt`/`and` where-clauses and the `{"data": ...}` envelope. It is strict
+about columns: a column the Dart schema (lib/src/schemas/*.dart, the server's
+published schema) does not declare is a 500, as an unknown column is against
+the real server. It takes faults (throttle, fail, delay) so exit codes 3 and 4
+can be produced on demand, which a real server cannot do.
+
+`LLM_CHAT_CONFORMANCE_SERVER=<url>` runs the non-fault cases against a real
+server instead. Port 7717 is refused, so the live server is never touched.
+"""
+import functools
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+
+# The one setting. The default is the only place this package names the CLI's
+# location, and test_meta.py allows exactly this one literal.
+EXE_SETTING = "LLM_CHAT_CONFORMANCE_EXE"
+DEFAULT_EXE = os.path.join(ROOT, "bin", "llm_chat")
+SERVER_SETTING = "LLM_CHAT_CONFORMANCE_SERVER"
+LIVE_PORT = 7717
+
+# The commands that take `--as`, per their documented usage.
+AS_COMMANDS = {"open", "join", "setup", "say", "mode", "pending", "read",
+               "leave", "close", "owed", "delete", "topic", "briefing"}
+
+
+def exe():
+    """The executable under judgement, from the one setting."""
+    return os.environ.get(EXE_SETTING) or DEFAULT_EXE
+
+
+def parsed(text):
+    """stdout as JSON, or None. A value, never an exception."""
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
+        return None
+
+
+# ── behavior IDs ────────────────────────────────────────────────────────────
+
+def proves(*ids):
+    """Name the behavior IDs (docs/behaviors.md) a test method proves."""
+    def mark(fn):
+        fn.proves = tuple(ids)
+        return fn
+    return mark
+
+
+# ── the schema the fake enforces ────────────────────────────────────────────
+
+_COLUMN = re.compile(r"\$\.\w+\(\s*['\"]([a-z_][a-z0-9_]*)['\"]")
+_TABLE = re.compile(r"\btable\(\s*['\"]([a-z_][a-z0-9_]*)['\"]")
+
+
+@functools.lru_cache(maxsize=1)
+def schema():
+    """{table: {column}} as the server publishes it in lib/src/schemas."""
+    found = {}
+    directory = os.path.join(ROOT, "lib", "src", "schemas")
+    for name in sorted(os.listdir(directory)):
+        if name.endswith(".dart"):
+            with open(os.path.join(directory, name)) as f:
+                source = f.read()
+            tables = _TABLE.findall(source)
+            if tables:
+                found[tables[0]] = frozenset(_COLUMN.findall(source))
+    return found
+
+
+def _where_columns(where):
+    if not where:
+        return set()
+    if where.get("type") == "and":
+        out = set()
+        for clause in where.get("conditions", []):
+            out |= _where_columns(clause)
+        return out
+    return {where.get("column")}
+
+
+# ── the fake server, on the real wire ───────────────────────────────────────
+
+class Fault(Exception):
+    def __init__(self, status, body, headers=None):
+        self.status, self.body, self.headers = status, body, headers or {}
+
+
+class FakeZonai:
+    """An in-memory zonai behind a real socket. One per case."""
+
+    def __init__(self):
+        self.tables = {name: [] for name in schema()}
+        self.wire = []              # (method, table, op, payload) per request
+        self.faults = []            # [table, op, remaining, kind, arg]
+        self.unknown = []           # columns the client named that do not exist
+        self._lock = threading.RLock()
+        self._next_id = 0
+        self._server = None
+        self.url = None
+
+    # lifecycle
+    def start(self):
+        handler = _handler_for(self)
+        try:
+            server = _V6Server(("::1", 0), handler)
+            host = "localhost"
+        except OSError:
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            host = "127.0.0.1"
+        server.daemon_threads = True
+        self._server = server
+        self.url = "http://%s:%d" % (host, server.server_address[1])
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return self
+
+    def stop(self):
+        if self._server:
+            self._server.shutdown()
+            self._server.server_close()
+
+    # faults
+    def throttle(self, table, op, times=99):
+        """429, as zonai 0.9.1 sends it: JSON body, Retry-After, X-RateLimit-*."""
+        self.faults.append([table, op, times, "throttle", None])
+
+    def fail(self, table, op, status=500, times=1):
+        self.faults.append([table, op, times, "fail", status])
+
+    def delay(self, table, op, seconds, times=99):
+        self.faults.append([table, op, times, "delay", seconds])
+
+    def _fault(self, table, op):
+        with self._lock:
+            for fault in self.faults:
+                if fault[0] in (table, "*") and fault[1] in (op, "*") \
+                        and fault[2] > 0:
+                    fault[2] -= 1
+                    return fault
+        return None
+
+    # arranging and inspecting state
+    def rows(self, table, **eq):
+        with self._lock:
+            return [dict(r) for r in self.tables.get(table, [])
+                    if all(r.get(k) == v for k, v in eq.items())]
+
+    def channel(self, name):
+        found = self.rows("channels", name=name)
+        return found[0] if found else None
+
+    def wrote(self, table, op=None):
+        return [w for w in self.wire if w[1] == table and w[2] != "list"
+                and (op is None or w[2] == op)]
+
+    # the endpoints
+    def handle(self, method, path, query, body):
+        if method == "GET" and path == "/db/list":
+            request = parsed(query.get("body", [""])[0]) or {}
+            table, op = request.get("table"), "list"
+        else:
+            request = parsed(body) or {}
+            table = request.get("table")
+            op = {"POST": "create", "PATCH": "update",
+                  "DELETE": "delete"}.get(method)
+            if path != "/db" or op is None:
+                raise Fault(404, {"error": "no route %s %s" % (method, path)})
+        self.wire.append((method, table, op, request))
+        if table not in self.tables:
+            raise Fault(404, {"error": "unknown collection %r" % table})
+        fault = self._fault(table, op)
+        if fault:
+            kind = fault[3]
+            if kind == "throttle":
+                raise Fault(429, {"collection": table, "operation": op},
+                            {"Retry-After": "0", "X-RateLimit-Limit": "60",
+                             "X-RateLimit-Reset": "0"})
+            if kind == "fail":
+                raise Fault(fault[4], {"error": "injected"})
+            if kind == "delay":
+                time.sleep(fault[4])
+        columns = schema()[table]
+        named = _where_columns(request.get("where"))
+        if op == "create":
+            named |= set(request.get("object") or {})
+        if op == "update":
+            for update in request.get("updates") or []:
+                named |= set(update.get("object") or {})
+        bad = sorted(c for c in named if c not in columns)
+        if bad:
+            self.unknown.append((table, bad))
+            raise Fault(500, {"error": "no such column: %s" % ", ".join(bad)})
+        with self._lock:
+            return self._apply(table, op, request)
+
+    def _apply(self, table, op, request):
+        rows = self.tables[table]
+        where = request.get("where")
+        if op == "list":
+            return {"data": {"items": [dict(r) for r in rows
+                                       if _matches(r, where)]}}
+        if op == "create":
+            self._next_id += 1
+            now = int(time.time() * 1000)
+            row = {c: None for c in schema()[table]}
+            row.update({"id": "%s-%d" % (table, self._next_id),
+                        "created_at": now})
+            row.update(request.get("object") or {})
+            if "updated_at" in row:
+                row["updated_at"] = now
+            rows.append(row)
+            return {"data": dict(row)}
+        if op == "update":
+            fields = {}
+            for update in request.get("updates") or []:
+                fields.update(update.get("object") or {})
+            hit = 0
+            for row in rows:
+                if _matches(row, where):
+                    row.update(fields)
+                    hit += 1
+            return {"data": {"updated": hit}}
+        keep = [r for r in rows if not _matches(r, where)]
+        gone = len(rows) - len(keep)
+        rows[:] = keep
+        return {"data": {"deleted": gone}}
+
+
+def _matches(row, where):
+    if not where:
+        return True
+    kind = where.get("type")
+    if kind == "eq":
+        return row.get(where["column"]) == where["value"]
+    if kind == "gt":
+        value = row.get(where["column"])
+        return value is not None and value > where["value"]
+    if kind == "and":
+        return all(_matches(row, c) for c in where["conditions"])
+    raise Fault(400, {"error": "unsupported clause %r" % kind})
+
+
+class _V6Server(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+def _handler_for(fake):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _serve(self):
+            split = urllib.parse.urlsplit(self.path)
+            query = urllib.parse.parse_qs(split.query)
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length).decode("utf-8") if length else ""
+            try:
+                status, payload, headers = 200, fake.handle(
+                    self.command, split.path, query, body), {}
+            except Fault as fault:
+                status, payload, headers = fault.status, fault.body, fault.headers
+            data = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(data)
+
+        do_GET = do_POST = do_PATCH = do_DELETE = _serve
+    return Handler
+
+
+def closed_port():
+    """A port on localhost with nothing listening: the unreachable server."""
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+# ── one invocation's result ─────────────────────────────────────────────────
+
+class Result:
+    def __init__(self, argv, code, out, err):
+        self.argv, self.code, self.out, self.err = argv, code, out, err
+        self.json = parsed(out)
+
+    @property
+    def both(self):
+        return self.out + self.err
+
+    def __repr__(self):
+        return ("<exit %s for %s>\n--- stdout\n%s--- stderr\n%s"
+                % (self.code, " ".join(self.argv[1:]), self.out, self.err))
+
+
+# ── the base case: a sandbox, a server, and a way to run the executable ─────
+
+class Case(unittest.TestCase):
+    """Each test gets its own home, project, store, temp dir and server."""
+
+    needs_faults = False       # a case that injects faults skips on a real server
+    maxDiff = None
+
+    def setUp(self):
+        path = exe()
+        if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+            self.fail("%s=%s is not an executable file" % (EXE_SETTING, path))
+        self.sandbox = tempfile.mkdtemp(prefix="llm_chat-conf-")
+        self.addCleanup(shutil.rmtree, self.sandbox, True)
+        for part in ("home", "projects", "store", "tmp", "stubs"):
+            os.makedirs(os.path.join(self.sandbox, part))
+        # `claude` on PATH is a stub that fails, so asking the host which
+        # sessions are live finds none and can never reach a real one.
+        stub = os.path.join(self.sandbox, "stubs", "claude")
+        with open(stub, "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(stub, 0o755)
+        # `python3` on PATH is the interpreter running this suite, so an
+        # executable that starts with `#!/usr/bin/env python3` is judged on the
+        # Python CI chose, not on whatever /usr/bin happens to hold.
+        os.symlink(sys.executable, os.path.join(self.sandbox, "stubs", "python3"))
+        real = os.environ.get(SERVER_SETTING)
+        if real:
+            if self.needs_faults:
+                self.skipTest("injects faults; %s names a real server" % SERVER_SETTING)
+            port = urllib.parse.urlsplit(real).port
+            if port == LIVE_PORT:
+                self.fail("refusing %s=%s: port %d is the live server"
+                          % (SERVER_SETTING, real, LIVE_PORT))
+            self.server, self.url = None, real.rstrip("/")
+        else:
+            self.server = FakeZonai().start()
+            self.addCleanup(self.server.stop)
+            self.url = self.server.url
+        self.session = None
+        # Fresh room names on a shared real server; plain ones on the fake.
+        self.suffix = "" if self.server else "-" + secrets.token_hex(3)
+
+    def room(self, name="acme"):
+        return name + self.suffix
+
+    def project(self, agent="acme"):
+        """Each agent is its own project, as two agents in two repos are."""
+        path = os.path.join(self.sandbox, "projects", agent)
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def env(self, extra=None, agent="acme"):
+        """An allowlist, not a copy of os.environ: nothing real leaks in."""
+        env = {
+            "PATH": os.path.join(self.sandbox, "stubs") + ":/usr/bin:/bin",
+            "HOME": os.path.join(self.sandbox, "home"),
+            "TMPDIR": os.path.join(self.sandbox, "tmp"),
+            "XDG_CONFIG_HOME": os.path.join(self.sandbox, "home", ".config"),
+            "CLAUDE_PROJECT_DIR": self.project(agent),
+            "LLM_CHAT_STORE": os.path.join(self.sandbox, "store"),
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        if self.session:
+            env["CLAUDE_CODE_SESSION_ID"] = self.session
+        env.update(extra or {})
+        return {k: v for k, v in env.items() if v is not None}
+
+    def cli(self, *args, agent="acme", stdin=None, env=None, server=None,
+            timeout=30):
+        """Run the executable as `agent`, from that agent's own project.
+
+        `--as <agent>` is appended to a command that takes it unless the args
+        already carry `--as`, so a case reads as what it does:
+        `self.cli("say", room, "hi", agent="bob")`. agent=None adds nothing.
+        """
+        args = list(args)
+        if agent and "--as" not in args and args and args[0] in AS_COMMANDS:
+            args += ["--as", agent]
+        argv = [exe(), "--server", server or self.url] + args
+        try:
+            done = subprocess.run(
+                argv, input=stdin, capture_output=True, text=True,
+                env=self.env(env, agent or "acme"),
+                cwd=self.project(agent or "acme"), timeout=timeout,
+                stdin=None if stdin is not None else subprocess.DEVNULL)
+        except subprocess.TimeoutExpired as e:
+            self.fail("timed out after %ss: %s" % (timeout, " ".join(argv)))
+            raise e
+        return Result(argv, done.returncode, done.stdout, done.stderr)
+
+    # helpers that state the common arrangements
+    def ok(self, *args, **kw):
+        result = self.cli(*args, **kw)
+        self.assertEqual(result.code, 0, result)
+        return result
+
+    def opened(self, *extra, room=None, agent="acme"):
+        room = room or self.room()
+        self.ok("open", room, *extra, agent=agent)
+        return room
+
+    def joined(self, room, agent):
+        return self.ok("join", room, agent=agent)
+
+    # OBSERVING THROUGH THE EXECUTABLE, so a case reads the same against the
+    # fake and against a real server: the transcript and the room listing are
+    # both documented `--json` outputs.
+    def transcript(self, room, agent="acme"):
+        """Every message in the room, via `read --all --peek --json`."""
+        result = self.ok("read", room, "--all", "--peek", "--json", agent=agent)
+        self.assertIsInstance(result.json, list, result)
+        return result.json
+
+    def room_info(self, room):
+        """The room's record from `channels --json` (closed ones included)."""
+        result = self.ok("channels", "--json", agent=None)
+        found = [r for r in (result.json or []) if r.get("name") == room]
+        self.assertEqual(len(found), 1, result)
+        return found[0]
+
+    def assert_no_write(self, table):
+        """Nothing was written to `table`. Wire-level, so the fake only."""
+        if self.server:
+            self.assertEqual(self.server.wrote(table, "create"), [],
+                             "the executable wrote to %s" % table)
+
+    def joined_file(self, agent="acme"):
+        """The documented on-disk record of joined rooms, parsed."""
+        base = os.path.join(self.project(agent), ".llm_chat")
+        if self.session:
+            base = os.path.join(base, "sessions", self.session)
+        path = os.path.join(base, "joined.json")
+        if not os.path.exists(path):
+            return None
+        with open(path) as f:
+            return parsed(f.read())
+
+
+def describe():
+    """One line naming what this run judges, for a red run's reader."""
+    where = os.environ.get(SERVER_SETTING) or "a fake zonai on a free port"
+    return "conformance: judging %s against %s" % (exe(), where)
+
+
+if __name__ == "__main__":
+    print(describe())
+    sys.exit(0)
