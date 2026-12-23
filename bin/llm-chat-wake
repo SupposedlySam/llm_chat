@@ -77,10 +77,28 @@ STATE = os.path.join(PROJECT, ".llm_chat")
 # is joining and stay silent while messages arrive.
 _SID = (os.environ.get("CLAUDE_CODE_SESSION_ID") or "").strip()
 SESSION_STATE = os.path.join(STATE, "sessions", _SID) if _SID else STATE
-JOINED = (os.path.join(SESSION_STATE, "joined.json")
-          if _SID and os.path.isfile(os.path.join(SESSION_STATE,
-                                                  "joined.json"))
-          else os.path.join(STATE, "joined.json"))
+PROJECT_JOINED = os.path.join(STATE, "joined.json")
+
+
+def joined_path():
+    """The membership file to read NOW: the CLI's `read_joined()` rule.
+
+    The session's own file if it EXISTS, else the project's. Existence, not
+    emptiness, for the CLI's reason: a session that left every room has an
+    empty file, and falling back then would re-inherit the rooms it left.
+
+    ASKED ON EVERY READ, NEVER ONCE (#58). This used to be a constant picked
+    at import. A listener that started before the session's first join, in a
+    project whose shared file lists rooms, read the shared file for the rest
+    of its life, so the rooms the session joined got no doorbell. Every turn
+    end starts a fresh listener, which hid it, but a long tool call or a long
+    `claude -p` turn after the join was deaf to the new rooms throughout.
+    """
+    if _SID:
+        own = os.path.join(SESSION_STATE, "joined.json")
+        if os.path.isfile(own):
+            return own
+    return PROJECT_JOINED
 # THE WAKER'S OWN FILES ARE THIS SESSION'S, not the checkout's (issue #48).
 # They lived in the project's .llm_chat/, so "newest waker wins" SIGTERMed
 # every OTHER session's waker in a shared checkout and only the session that
@@ -552,7 +570,44 @@ def open_doorbell(channel, identity, server=None):
     except OSError:
         bell.close()
         return None
+    try:
+        st = os.stat(path)
+        BOUND[bell] = (path, st.st_dev, st.st_ino)
+    except OSError:
+        BOUND[bell] = (path, None, None)
     return bell
+
+
+# WHAT EACH BELL THIS PROCESS BOUND IS, AS A FILE: {socket: (path, dev, ino)}.
+# Recorded at bind so that closing a bell removes its socket file only while
+# that path is still OUR socket. A newer listener may have rebound the same
+# path since (newest wins), and unlinking its file would leave it holding a
+# socket nobody can reach: deaf, while every check says it is listening.
+BOUND = {}
+
+
+def close_doorbell(bell):
+    """Stop listening on one bell, and remove its file only if it is still ours.
+
+    The file is compared by inode with the one recorded at bind, so a path
+    another process has rebound (new inode) is left alone. The window between
+    the stat and the unlink stays open, because POSIX has no compare-and-
+    unlink. Using it needs another listener to rebind this exact path in that
+    window, and a rebind needs our socket file to be stale first.
+    """
+    path, dev, ino = BOUND.pop(bell, (None, None, None))
+    try:
+        bell.close()
+    except OSError:
+        pass
+    if path is None or ino is None:
+        return
+    try:
+        st = os.stat(path)
+        if (st.st_dev, st.st_ino) == (dev, ino):
+            os.unlink(path)
+    except OSError:
+        pass
 
 
 def wait_for_ring(bells, seconds):
@@ -578,7 +633,14 @@ def wait_for_ring(bells, seconds):
     # those as rings made every probe cost the holder a full pass — and since
     # #52 every waker probes its missing bells on every pass, two wakers
     # holding each other's could ring each other indefinitely.
+    #
+    # A REFRESH CARRIES `r` (#58). The CLI's join and leave send it to the
+    # bells this session held before, so a running listener re-reads its rooms
+    # now instead of at the next heartbeat. It is kept apart from a ring so it
+    # costs a reconcile, not a poll of every room. Any other byte, or a mix,
+    # is a ring.
     rang = False
+    refresh = False
     for bell in ready:
         try:
             conn, _ = bell.accept()
@@ -589,17 +651,27 @@ def wait_for_ring(bells, seconds):
             continue
         try:
             conn.settimeout(0.5)
-            rang = bool(conn.recv(64)) or rang
+            data = conn.recv(64)
+            if data and set(data) == set(REFRESH_RING):
+                refresh = True
+            elif data:
+                rang = True
         except OSError:
             pass
         finally:
             conn.close()
-    return rang
+    if rang:
+        return True
+    return REFRESH if refresh else False
+
+
+REFRESH_RING = b"r"     # MIRRORED in bin/llm_chat, which sends it
+REFRESH = "refresh"     # what wait_for_ring returns for one
 
 
 def joined_rooms():
     try:
-        with open(JOINED) as f:
+        with open(joined_path()) as f:
             return json.load(f) or {}
     except (OSError, ValueError):
         return {}
@@ -640,6 +712,38 @@ def open_missing_doorbells(rooms, bells):
         if bell is not None:
             found[bell] = channel
     return found
+
+
+def reconcile_doorbells(rooms, bells):
+    """Make `bells` match `rooms` in both directions. Returns the channels newly bound.
+
+    Opens a bell for every room that has none (open_missing_doorbells), and
+    closes every held bell whose path no current room expects. That covers a
+    room that was left, and one re-joined under another name or on another
+    server. Holding a left room's bell cost more than a wasted pass per ring:
+    it stopped another session in this checkout, answering to that name in
+    that room, from binding the bell.
+    """
+    expected = set()
+    for channel, entry in rooms.items():
+        identity = entry.get("identity")
+        if identity:
+            server = entry.get("server")
+            expected.add(os.path.join(doorbell_dir(server),
+                                      doorbell_name(channel, identity, server)))
+    for bell in list(bells):
+        path = BOUND.get(bell, (None,))[0]
+        if path is None:
+            try:
+                path = bell.getsockname()
+            except OSError:
+                path = None
+        if path not in expected:
+            bells.pop(bell, None)
+            close_doorbell(bell)
+    found = open_missing_doorbells(rooms, bells)
+    bells.update(found)
+    return sorted(found.values())
 
 
 def inbox_pid_path(sock):
@@ -1530,8 +1634,17 @@ def listen(rooms, box):
         # I woke, I looked, there was nothing — rather than only recording
         # that something once started.
         record_alive(_polling_server())
-        bells.update(open_missing_doorbells(joined_rooms(), bells))
-        wait_for_ring(bells, HEARTBEAT_SEC)
+        # A REFRESH (#58) is a join or leave in this session. Reconcile and go
+        # back to waiting, unless it bound a NEW bell: then pass once now,
+        # because a message sent between the join and the bind rang nobody.
+        # The same holds for the reconcile before the wait. A join made while
+        # this pass was polling is bound HERE, and the refresh it sent is then
+        # heard with nothing left to bind, so waiting would hold a message
+        # that is already waiting until the heartbeat.
+        if not reconcile_doorbells(joined_rooms(), bells):
+            while wait_for_ring(bells, HEARTBEAT_SEC) == REFRESH:
+                if reconcile_doorbells(joined_rooms(), bells):
+                    break
         # DEFERRED WORK GOES HERE AND NOWHERE ELSE. This is the only process
         # that exists precisely BECAUSE nothing is happening — it is asleep on
         # a doorbell during exactly the silence the queue is waiting for, and

@@ -2089,6 +2089,7 @@ def remember(channel, identity, server, broadcast=False):
     path = joined_path()
     with joined_lock(path):
         joined = read_joined()          # INSIDE the lock, or it is not one
+        before = dict(joined)
         joined[channel] = {"identity": identity, "server": server}
         if broadcast:
             # Recorded locally so the waker can skip it without a query per
@@ -2096,6 +2097,7 @@ def remember(channel, identity, server, broadcast=False):
             joined[channel]["broadcast"] = True
         write_joined(path, joined)
     clear_left(channel)
+    nudge_listeners(before)
 
 
 def forget(channel):
@@ -2115,9 +2117,11 @@ def forget(channel):
     path = joined_path()
     with joined_lock(path):
         joined = read_joined()
+        before = dict(joined)
         if joined.pop(channel, None) is None:
             return False
         write_joined(path, joined)
+    nudge_listeners(before)
     return True
 
 
@@ -4069,13 +4073,41 @@ def ring(channel, identity, server=None):
     here is silent by design — but it is the only silent path in the send, so
     it returns whether it reached anyone and `say` reports the count.
     """
+    return ring_bell(channel, identity, server, b"1")
+
+
+REFRESH_RING = b"r"     # MIRRORED in bin/llm-chat-wake, which reads it
+
+
+def nudge_listeners(rooms):
+    """Tell this session's running listener its rooms changed (#58).
+
+    `rooms` is the membership as it stood BEFORE the join or leave, because
+    those are the bells the listener holds: it reads the same file this CLI
+    read. A refresh makes it re-read now and bind or close bells, instead of
+    staying deaf to a new room until its next heartbeat or the turn's end.
+    It is not a ring: the listener reconciles without polling every room.
+
+    No rooms before means no listener to tell. One with no rooms exits
+    "in no rooms", and the next turn end starts a fresh one that reads the
+    new file. Silent and local, like `ring`: one Unix connect per room, and a
+    bell nobody holds refuses at once.
+    """
+    for channel, entry in (rooms or {}).items():
+        if isinstance(entry, dict) and entry.get("identity"):
+            ring_bell(channel, entry["identity"], entry.get("server"),
+                      REFRESH_RING)
+
+
+def ring_bell(channel, identity, server, byte):
+    """Connect to one room's bell and send `byte`. True if anyone answered."""
     path = os.path.join(doorbell_dir(server),
                         doorbell_name(channel, identity, server))
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(2)
     try:
         sock.connect(path)
-        sock.sendall(b"1")
+        sock.sendall(byte)
         return True
     except OSError:
         return False          # no waker, stale socket, or nobody home

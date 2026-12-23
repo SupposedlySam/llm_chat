@@ -1179,12 +1179,100 @@ MUTATIONS = [
 
     ("the waker's liveness mark is a HEARTBEAT", "bin/llm-chat-wake",
      "        record_alive(_polling_server())\n"
-     "        bells.update(open_missing_doorbells(joined_rooms(), bells))\n",
-     "        bells.update(open_missing_doorbells(joined_rooms(), bells))\n",
+     "        # A REFRESH (#58)",
+     "        # A REFRESH (#58)",
      "the mark is written once before the loop, so a waker that armed and then "
      "died — killed, crashed, or wedged after the machine slept — leaves a "
      "file identical to a healthy one, and a dead waker becomes "
      "indistinguishable from a quiet room (gameloop)"),
+
+    # ── #58: a running listener follows the session's rooms ────────────────
+    ("the membership file is resolved on EVERY read", "bin/llm-chat-wake",
+     "        with open(joined_path()) as f:",
+     '        with open(joined_rooms.__dict__.setdefault("p", joined_path())) '
+     "as f:",
+     "the file is picked once, the first time it is read, which is #58: a "
+     "listener that started before the session's first join reads the "
+     "project's shared file for life, and the rooms the session joins get no "
+     "doorbell until a turn end replaces it"),
+
+    ("the session's OWN file wins once it exists", "bin/llm-chat-wake",
+     "        if os.path.isfile(own):\n            return own\n",
+     "        if False:\n            return own\n",
+     "the waker always reads the project's file, so a session whose rooms "
+     "differ from the shared list is deaf to its own and listens to rooms it "
+     "never joined"),
+
+    ("a LEFT room's bell is closed", "bin/llm-chat-wake",
+     "        if path not in expected:\n",
+     "        if False:\n",
+     "a left room keeps its bell, so it costs a wasted pass per ring and keeps "
+     "the bell from another session in this checkout answering to that name "
+     "there"),
+
+    ("closing a bell removes the file ONLY if it is still ours",
+     "bin/llm-chat-wake",
+     "        if (st.st_dev, st.st_ino) == (dev, ino):\n",
+     "        if True:\n",
+     "a path a newer listener has rebound is unlinked from under it, and that "
+     "listener holds a socket nobody can reach: deaf, while every check says "
+     "it is listening"),
+
+    ("a REFRESH is not a ring", "bin/llm-chat-wake",
+     "            if data and set(data) == set(REFRESH_RING):\n",
+     "            if False:\n",
+     "every join and leave makes the listener poll every room instead of "
+     "re-reading its bells"),
+
+    ("a REFRESH is heard at all", "bin/llm-chat-wake",
+     "    return REFRESH if refresh else False\n",
+     "    return False\n",
+     "a join's refresh is dropped, and the new room stays deaf until the next "
+     "heartbeat"),
+
+    ("a refresh that bound a NEW bell polls now", "bin/llm-chat-wake",
+     "                if reconcile_doorbells(joined_rooms(), bells):\n"
+     "                    break\n",
+     "                reconcile_doorbells(joined_rooms(), bells)\n",
+     "a message sent between the join and the bind rang nobody, and it waits "
+     "for the heartbeat"),
+
+    ("a join bound before the wait polls now", "bin/llm-chat-wake",
+     "        if not reconcile_doorbells(joined_rooms(), bells):\n",
+     "        reconcile_doorbells(joined_rooms(), bells)\n"
+     "        if True:\n",
+     "a join made while the listener polled is bound before the wait, its "
+     "refresh then binds nothing, and a message already waiting in the new "
+     "room waits for the heartbeat"),
+
+    ("a JOIN nudges the running listener", "bin/llm_chat",
+     "    clear_left(channel)\n    nudge_listeners(before)\n",
+     "    clear_left(channel)\n",
+     "the listener hears about the join only at its next heartbeat or when the "
+     "turn ends, so a long tool call after the join is deaf to the new room"),
+
+    ("a LEAVE nudges the running listener", "bin/llm_chat",
+     "        write_joined(path, joined)\n    nudge_listeners(before)\n"
+     "    return True",
+     "        write_joined(path, joined)\n    return True",
+     "the left room's bell stays bound until the next heartbeat"),
+
+    ("a leave nudges the bells held BEFORE it", "bin/llm_chat",
+     "        before = dict(joined)\n        if joined.pop(channel, None)",
+     "        before = joined\n        if joined.pop(channel, None)",
+     "the nudge goes to the rooms left after the leave, which never include "
+     "the room being left, so leaving your only room tells nobody"),
+
+    ("a nudge actually rings", "bin/llm_chat",
+     '            ring_bell(channel, entry["identity"], entry.get("server"),\n'
+     "                      REFRESH_RING)\n",
+     "            pass\n",
+     "join and leave tell no listener anything"),
+
+    ("a bell is rung with the byte it was given", "bin/llm_chat",
+     "        sock.sendall(byte)\n",
+     '        sock.sendall(b"1")\n',
+     "a refresh arrives as a ring, so every join and leave polls every room"),
 
     ("a stale heartbeat is named even though the pid is alive", "bin/llm_chat",
      "            elif beat > 3 * WAKER_HEARTBEAT_SEC:",
@@ -1336,8 +1424,10 @@ MUTATIONS = [
      "all but one room is lost while every join prints 'joined'"),
 
     ("leaving holds the joined.json lock across read and write", "bin/llm_chat",
-     "    with joined_lock(path):\n        joined = read_joined()\n        if joined.pop",
-     "    if True:\n        joined = read_joined()\n        if joined.pop",
+     "    with joined_lock(path):\n        joined = read_joined()\n"
+     "        before = dict(joined)\n        if joined.pop",
+     "    if True:\n        joined = read_joined()\n"
+     "        before = dict(joined)\n        if joined.pop",
      "parallel leaves resurrect each other's rooms, which are then polled "
      "forever"),
 
