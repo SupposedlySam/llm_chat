@@ -110,6 +110,12 @@ def _where_columns(where):
 
 # ── the fake server, on the real wire ───────────────────────────────────────
 
+# The server stamps created_at itself. Its clock is kept apart from the
+# client's here: on one machine both can land in the same millisecond, and a
+# client that compares the two would then pass by luck.
+SERVER_CLOCK_AHEAD_MS = 25
+
+
 class Fault(Exception):
     def __init__(self, status, body, headers=None):
         self.status, self.body, self.headers = status, body, headers or {}
@@ -121,8 +127,8 @@ class Dropped(Exception):
     `cut` sends the headers and only part of the body, so the client sees a
     short answer; otherwise the socket is reset with no answer at all."""
 
-    def __init__(self, payload=None, cut=False):
-        self.payload, self.cut = payload, cut
+    def __init__(self, payload=None, cut=False, status=200):
+        self.payload, self.cut, self.status = payload, cut, status
 
 
 class FakeZonai:
@@ -178,6 +184,10 @@ class FakeZonai:
         """Apply the request, then send an answer shorter than it says."""
         self.faults.append([table, op, times, "cut", None])
 
+    def fail_cut(self, table, op, status, times=1):
+        """Refuse with `status`, sending only part of the error's body."""
+        self.faults.append([table, op, times, "fail_cut", status])
+
     def _fault(self, table, op):
         with self._lock:
             for fault in self.faults:
@@ -225,6 +235,8 @@ class FakeZonai:
                              "X-RateLimit-Reset": "0"})
             if kind == "fail":
                 raise Fault(fault[4], {"error": "injected"})
+            if kind == "fail_cut":
+                raise Dropped({"error": "injected"}, cut=True, status=fault[4])
             if kind == "delay":
                 time.sleep(fault[4])
             if kind == "reset" and not fault[4]:
@@ -254,11 +266,13 @@ class FakeZonai:
                                        if _matches(r, where)]}}
         if op == "create":
             self._next_id += 1
-            now = int(time.time() * 1000)
+            now = int(time.time() * 1000) + SERVER_CLOCK_AHEAD_MS
             row = {c: None for c in schema()[table]}
+            row.update(request.get("object") or {})
+            # AFTER the client's fields: the real server ignores the
+            # created_at it is sent and stamps its own (measured on 0.9.1).
             row.update({"id": "%s-%d" % (table, self._next_id),
                         "created_at": now})
-            row.update(request.get("object") or {})
             if "updated_at" in row:
                 row["updated_at"] = now
             rows.append(row)
@@ -328,7 +342,7 @@ def _handler_for(fake):
             self.close_connection = True
             if drop.cut:
                 data = json.dumps(drop.payload).encode("utf-8")
-                self.send_response(200)
+                self.send_response(drop.status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()

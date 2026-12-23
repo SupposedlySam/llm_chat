@@ -1696,6 +1696,20 @@ def http_timeout():
 UNKNOWN_OUTCOME_STATUS = (502, 504, 524)
 
 
+def error_body(error):
+    """The start of an HTTP error's body, or "" when it does not arrive.
+
+    THE STATUS HAS ALREADY ANSWERED: whether the write landed is judged from
+    it alone. A gateway's 504 whose body stalls or is cut short raised here,
+    inside the handler, and left as a traceback and exit 1 — "never retry" —
+    over a write that may be stored.
+    """
+    try:
+        return error.read().decode("utf-8", "replace")[:300]
+    except (OSError, http.client.HTTPException):
+        return ""
+
+
 def call(server, method, path, body=None, query=None, timeout=None):
     """One request. A failure comes back as a dict, and says what it knows.
 
@@ -1741,7 +1755,7 @@ def call(server, method, path, body=None, query=None, timeout=None):
                 time.sleep(min(offered, wait) if offered else wait)
                 continue
             found = {"error": f"HTTP {e.code}",
-                     "body": e.read().decode()[:300], "landed": False}
+                     "body": error_body(e), "landed": False}
             if e.code in UNKNOWN_OUTCOME_STATUS:
                 found["unanswered"] = True
                 if method != "GET":
@@ -2146,10 +2160,12 @@ def create(server, table, obj, says=None, then=None, look=None):
     """Store one row. `look`: where to find it if the answer is lost.
 
     A CREATE WHOSE ANSWER WAS LOST IS LOOKED FOR ONCE, when the caller says
-    where. A row with every field this sent — created_at included, which no
-    other sender shares — is this row, so the create landed and the command
-    carries on as if the answer had come. Nothing found, or the look itself
-    failing, leaves it unknown: exit 4. The look is never a resend.
+    where. A row there with every field this sent is this row, so the create
+    landed and the command carries on as if the answer had come. The caller
+    must have seen that place empty just before: that, not the match, is what
+    keeps an older row from being taken for this one. Nothing found, or the
+    look itself failing, leaves it unknown: exit 4. The look is never a
+    resend.
     """
     res = call(server, "POST", "/db", {"table": table, "object": obj})
     if "error" in res:
@@ -2162,6 +2178,12 @@ def create(server, table, obj, says=None, then=None, look=None):
     return res.get("data", {})
 
 
+# Columns the server fills in itself, whatever a create sends. zonai 0.9.1
+# stamps created_at with its own clock, so a match that included it never
+# succeeded on a real server, only on a fake that kept the client's value.
+SERVER_STAMPED = frozenset({"created_at"})
+
+
 def found_after_all(server, table, obj, look, res, then):
     """The row a lost create stored, or Indeterminate if it cannot be seen."""
     try:
@@ -2169,7 +2191,8 @@ def found_after_all(server, table, obj, look, res, then):
     except SystemExit:
         stored = []
     for row in stored:
-        if all(row.get(column) == value for column, value in obj.items()):
+        if all(row.get(column) == value for column, value in obj.items()
+               if column not in SERVER_STAMPED):
             print("  NOTE: the answer to storing that was lost, but it is "
                   "there: it landed.", file=sys.stderr)
             return row
@@ -2638,7 +2661,7 @@ class Cursor:
         target = max(high_water, self.kept)
         with incidental(f"read up to #{target}, but the server did not take "
                         f"the cursor; it is kept\n  on this machine and sent "
-                        f"with the next read") as step:
+                        f"with the next read that shows something new") as step:
             update(self.server, "memberships", eq("id", self.member["id"]),
                    {"seen_seq": target})
         if step.failed is None:
@@ -5524,6 +5547,33 @@ def already_sent(server, name, identity, text, key, record):
     return None
 
 
+def sent_earlier(server, name, identity, text, once):
+    """The number `once` already stored here, or None. Sends nothing.
+
+    ASKED BEFORE ANY REFUSAL, because they are all about sending and a stored
+    message needs no sending. Asked only at the send, a resend was refused by
+    a room that had closed since, or that this very message had filled, and
+    held for confirmation as a loop — exit 1 or 6 for a message that is
+    there, and the hub bridge, which retries until it hears 0, stuck on it.
+
+    claim_and_send asks again under the lock it sends under: two sends with
+    one key at the same time both get None here.
+    """
+    with room_lock(server, name):
+        chan = get_channel(server, name)
+        if chan is None:
+            return None
+        return already_sent(server, name, identity, text, once,
+                            OnceRecord(server, name, chan["id"], identity))
+
+
+def report_already(seq, name, once):
+    """NOTHING RINGS: everyone it woke was woken the first time."""
+    print(f"already stored as #{seq} in {name} — --once {once} was sent "
+          f"before, so nothing was sent now")
+    return False
+
+
 def claim_and_send(server, name, chan, identity, text, audience, thread,
                    once=None):
     """Number the message, store it, move the count.
@@ -5570,8 +5620,9 @@ def claim_and_send(server, name, chan, identity, text, audience, thread,
         chan = get_channel(server, name)
         record = None
         if once is not None and chan is not None:
-            # BEFORE refuse_unsendable: a message already stored is the
-            # answer, even if the room has closed since.
+            # AGAIN, under the lock the send holds: another send with this
+            # key may have stored it since sent_earlier looked. Before
+            # refuse_unsendable, for the reason given there.
             record = OnceRecord(server, name, chan["id"], identity)
             stored = already_sent(server, name, identity, text, once, record)
             if stored is not None:
@@ -5638,6 +5689,10 @@ def do_say(server, name, identity, text, audience=None, thread=None,
     if identity_inferred:
         refuse_inherited_if_held(name, identity, "post in")
         warn_if_another_session_holds(name, identity)
+    if once is not None:
+        stored = sent_earlier(server, name, identity, text, once)
+        if stored is not None:
+            return report_already(stored, name, once)
     chan = refuse_unsendable(name, get_channel(server, name))
     # THE ROSTER, ONCE, FOR ALL FOUR USES. This channel's membership rows were
     # fetched four separate times on an addressed send — the sender check
@@ -5675,10 +5730,7 @@ def do_say(server, name, identity, text, audience=None, thread=None,
     seq, cap, already = claim_and_send(server, name, chan, identity, text,
                                        audience, thread, once=once)
     if already:
-        # NOTHING RINGS: everyone it woke was woken the first time.
-        print(f"already stored as #{seq} in {name} — --once {once} was sent "
-              f"before, so nothing was sent now")
-        return False
+        return report_already(seq, name, once)
     with after_landing(f"message #{seq} is stored in #{name}"):
         return report_sent(server, name, identity, text, audience, chan,
                            roster, seq, cap)

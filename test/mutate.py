@@ -3843,6 +3843,29 @@ MUTATIONS = [
     # ── write-landed: a failed command must not lie about whether its write
     # landed (WRITE-001..004, READ-010/011, SAY-015/016, SLACK-002, HUB-002,
     # ENV-002) ──
+    ("a keyed send looks for its message before any refusal", "bin/llm_chat",
+     "        return already_sent(server, name, identity, text, once,\n"
+     "                            OnceRecord(",
+     "        return (lambda *_: None)(server, name, identity, text, once,\n"
+     "                            OnceRecord(",
+     "a resend of a stored message is refused by a room that closed since or "
+     "that it filled, and the hub bridge retries it forever (SAY-015)"),
+
+    ("the look for a lost create skips what the server stamps itself",
+     "bin/llm_chat",
+     "               if column not in SERVER_STAMPED):",
+     "               ):",
+     "created_at never matches on a real server, so a create that landed is "
+     "always reported as unknown (WRITE-001)"),
+
+    ("an error whose body never arrives keeps its status", "bin/llm_chat",
+     "    except (OSError, http.client.HTTPException):\n"
+     '        return ""\n\n\ndef call(',
+     "    except ZeroDivisionError:\n"
+     '        return ""\n\n\ndef call(',
+     "a 504 cut short is a traceback and exit 1, never retry, over a write "
+     "that may be stored (WRITE-001)"),
+
     ("a write whose answer was lost is not called unapplied", "bin/llm_chat",
      '                    "landed": False if method == "GET" else None}',
      '                    "landed": False}',
@@ -4073,6 +4096,9 @@ NOT_SWEPT = {
         "is what keeps the new room correct, and that is swept",
     "bin/llm_chat:text_digest": "one sha256 call; 'one key is one text' is "
         "swept in already_sent, where it is compared",
+    "bin/llm_chat:report_already": "one line printed and `return False`; "
+        "OnceTest asserts the line. Whether it is reached is swept in "
+        "sent_earlier and already_sent",
     "bin/llm_chat:save": "SHOULD BE SWEPT — the 7-day prune, and the "
         "in-doubt entry it must never drop, are not asserted: a test needs an "
         "aged record, and the --once record has no clock seam yet. The write "

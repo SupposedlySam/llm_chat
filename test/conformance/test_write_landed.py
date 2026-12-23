@@ -7,6 +7,7 @@ that, so a case takes a second or two rather than the default ten.
 """
 import glob
 import os
+import re
 import time
 
 from .harness import Case, proves
@@ -91,6 +92,16 @@ class LostAnswerTest(LandedCase):
         self.server.fail("messages", "create", status=504)
         result = self.run_("say", room, "hello")
         self.assertEqual(result.code, 4, result)
+
+    @proves("WRITE-001")
+    def test_an_error_whose_body_was_cut_short_is_judged_by_its_status(self):
+        for status, code in ((504, 4), (400, 1)):
+            room = self.opened()
+            self.server.fail_cut("messages", "create", status)
+            result = self.run_("say", room, "hello")
+            self.assertEqual(result.code, code, result)
+            self.assertIn("HTTP %d" % status, result.err)
+            self.assertEqual(self.texts(room), [])
 
     @proves("WRITE-001")
     def test_an_open_whose_create_answer_was_lost_says_join_not_open(self):
@@ -317,6 +328,53 @@ class OnceTest(LandedCase):
         self.assertEqual(result.code, 3, result)
         self.assertIn("could not be recorded", result.err)
         self.assertEqual(self.texts(room), [])
+
+    def stored_unanswered(self, room, *args):
+        """Send with a key; the message lands and its answer is lost."""
+        self.server.delay("messages", "create", SLOW, times=1)
+        held = len(self.server.rows("messages", channel=room))
+        result = self.run_("say", room, *args)
+        self.assertEqual(result.code, 4, result)
+        self.until_stored(room, held + 1)
+
+    @proves("SAY-015")
+    def test_a_stored_message_is_the_answer_even_in_a_room_closed_since(self):
+        room = self.opened()
+        self.stored_unanswered(room, "hello", "--once", "k1")
+        self.ok("close", room, "--reason", "done")
+        again = self.run_("say", room, "hello", "--once", "k1")
+        self.assertEqual(again.code, 0, again)
+        self.assertIn("already stored as #1", again.out)
+        # A key that sent nothing is still refused by the closed room.
+        self.assertEqual(self.run_("say", room, "x", "--once", "k2").code, 1)
+        texts = [text for _, text in self.texts(room)]
+        self.assertEqual(texts.count("hello"), 1, texts)
+        self.assertNotIn("x", texts)
+
+    @proves("SAY-015")
+    def test_a_stored_message_that_filled_the_room_is_still_the_answer(self):
+        room = self.room()
+        self.ok("open", room, "--max-messages", "1")
+        self.ok("say", room, "hello", "--once", "k1")
+        again = self.run_("say", room, "hello", "--once", "k1")
+        self.assertEqual(again.code, 0, again)
+        self.assertIn("already stored as #1", again.out)
+        # Asking again did not close the room, which a send past the cap does.
+        self.assertFalse(self.server.channel(room)["closed"])
+
+    @proves("SAY-015")
+    def test_a_stored_message_is_not_held_for_confirmation_again(self):
+        self.session = "conf-session-once"     # only a session is held
+        room = self.opened()
+        self.joined(room, "bob")
+        held = self.run_("say", room, "thanks!", "--once", "k1")
+        self.assertEqual(held.code, 6, held)
+        code = re.search(r"--confirm (\S+)", held.err).group(1)
+        self.stored_unanswered(room, "thanks!", "--once", "k1",
+                               "--confirm", code)
+        again = self.run_("say", room, "thanks!", "--once", "k1")
+        self.assertEqual(again.code, 0, again)
+        self.assertIn("already stored as #1", again.out)
 
     @proves("SAY-016")
     def test_the_look_never_claims_a_message_another_key_sent(self):
