@@ -2512,6 +2512,30 @@ MUTATIONS = [
      "a request Slack could not parse — which may be the bridge's own bug — "
      "drops the message as if its content were at fault"),
 
+    ("a payload error is tried without the stamp first", "bin/llm-chat-slack",
+     '        if kind in ("metadata", "payload") and stamped:',
+     '        if kind == "metadata" and stamped:',
+     "a stamp Slack cannot parse holds the whole room, for an extra the "
+     "message does not need"),
+
+    ("the text fallback matches the WHOLE line", "bin/llm-chat-slack",
+     "    return re.fullmatch(head + re.escape(line), body) is not None",
+     "    return body.endswith(line)",
+     "after a restart, 'ok' is taken for an earlier 'not ok' and claimed "
+     "without ever reaching Slack"),
+
+    ("a refused look names the fix", "bin/llm-chat-slack",
+     '                operator = classify(failed.answer) == "operator"',
+     "                operator = False",
+     "a revoked token found at startup reads as a passing outage and names "
+     "nothing to fix"),
+
+    ("a rate-limited look waits as asked", "bin/llm-chat-slack",
+     '        _OUT["not_before"] = now() + float(answer.get("retry_after") or 0)',
+     "        pass",
+     "the bridge keeps asking a Slack that told it to wait, which extends "
+     "the limit"),
+
     ("a thread that refuses gets the post at top level", "bin/llm-chat-slack",
      '        if kind in ("thread", "payload") and target:',
      "        if False:",
@@ -2556,8 +2580,8 @@ MUTATIONS = [
      "on restart"),
 
     ("a look that fails is LATER, not a blind post", "bin/llm-chat-slack",
-     "            if found is None:\n                stopped",
-     "            if False:\n                stopped",
+     "        raise LookFailed(exception_answer(problem)) from problem",
+     "        return False",
      "a Slack that cannot be read is posted to blind, and a post that "
      "landed before the outage is sent twice"),
 
@@ -2599,9 +2623,9 @@ MUTATIONS = [
      "report it bridged"),
 
     ("an HTTP 429 is a rate limit, not a crash", "bin/llm-chat-slack",
-     '                    "error": ("ratelimited" if problem.code == 429\n'
-     '                              else "http_%d" % problem.code),',
-     '                    "error": "http_%d" % problem.code,',
+     '                "error": ("ratelimited" if problem.code == 429\n'
+     '                          else "http_%d" % problem.code),',
+     '                "error": "http_%d" % problem.code,',
      "Slack's rate limit is read as an unknown error and its Retry-After "
      "ignored"),
 

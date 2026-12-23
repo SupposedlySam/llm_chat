@@ -235,12 +235,7 @@ class Slack:
         try:
             return self._call("chat.postMessage", body=body)
         except urllib.error.HTTPError as problem:
-            headers = problem.headers or {}
-            return {"ok": False,
-                    "error": ("ratelimited" if problem.code == 429
-                              else "http_%d" % problem.code),
-                    "http_status": problem.code,
-                    "retry_after": headers.get("Retry-After")}
+            return exception_answer(problem)
 
     def history(self, oldest=None, include_metadata=False):
         params = {"channel": self.channel, "limit": 50}
@@ -1019,6 +1014,10 @@ OPERATOR_FIX = {
     "missing_argument": _REQUEST_FIX, "invalid_arguments": _REQUEST_FIX,
     "invalid_charset": _REQUEST_FIX,
 }
+# Looking needs a different scope from posting.
+LOOK_FIX = {"missing_scope": "add the history scope for the channel's type "
+                             "(channels:history, groups:history or "
+                             "im:history), then REINSTALL the app"}
 for _thread_error in THREAD_ERRORS:
     # Reached only at top level, where a thread error means the channel
     # itself will not take a root post.
@@ -1048,9 +1047,15 @@ def classify(posted):
 
 
 def exception_answer(problem):
-    """A post that raised, in chat.postMessage's shape. A refused connection
+    """A call that raised, in the shape Slack answers in. A refused connection
     or a name that did not resolve never reached Slack; anything else (a
     timeout above all) may have, so it is UNSURE and gets a look first."""
+    if isinstance(problem, urllib.error.HTTPError):
+        return {"ok": False,
+                "error": ("ratelimited" if problem.code == 429
+                          else "http_%d" % problem.code),
+                "http_status": problem.code,
+                "retry_after": (problem.headers or {}).get("Retry-After")}
     reason = getattr(problem, "reason", problem)
     reached = not isinstance(reason, (ConnectionRefusedError, socket.gaierror))
     return {"ok": False, "error": "%s: %s" % (type(problem).__name__, problem),
@@ -1102,9 +1107,30 @@ def unescape(text):
             .replace("&amp;", "&"))
 
 
+class LookFailed(Exception):
+    """The bridge could not look in Slack. Carries Slack's `answer`, because
+    a revoked token shows up here first after a restart, and "could not look"
+    alone names neither the error nor the fix."""
+
+    def __init__(self, answer):
+        super().__init__(answer.get("error") or "no reason given")
+        self.answer = answer
+
+
+def said_the_same(body, sender, line):
+    """Is this Slack post this sender's line, and all of it? The marks render
+    adds ("said 3 h ago") may differ between two tries, so they are skipped.
+
+    THE WHOLE LINE, not its end: "ok" is the end of "not ok", and taking one
+    for the other claims a message nobody in Slack ever saw."""
+    head = r"\*%s\*(?: \([^)]*\))?: " % re.escape(sender) if sender else (
+        r"(?:\([^)]*\): )?")
+    return re.fullmatch(head + re.escape(line), body) is not None
+
+
 def already_posted(config, slack, record, parent):
-    """Is this message in Slack already? Its ts, False, or None for "could
-    not look" (which is LATER: posting blind could post it twice).
+    """Is this message in Slack already? Its ts, or False. Raises LookFailed
+    when it could not look: posting blind could post it twice.
 
     THE STAMP DECIDES WHEN THERE IS ONE. Each relay carries the room and seq
     it came from as message metadata. If any bot post in the window shows our
@@ -1125,7 +1151,7 @@ def already_posted(config, slack, record, parent):
     try:
         payload = slack.history(oldest=oldest, include_metadata=True)
         if not isinstance(payload, dict) or not payload.get("ok"):
-            return None
+            raise LookFailed(payload if isinstance(payload, dict) else {})
         candidates = list(payload.get("messages") or [])
         if parent:
             thread = slack.replies(parent, include_metadata=True)
@@ -1133,8 +1159,10 @@ def already_posted(config, slack, record, parent):
                 candidates += thread.get("messages") or []
             # A thread Slack will not show cannot hold the post: a post the
             # thread refused went to top level, which history covers.
-    except Exception:
-        return None
+    except LookFailed:
+        raise
+    except Exception as problem:
+        raise LookFailed(exception_answer(problem)) from problem
     bots = [m for m in candidates
             if m.get("bot_id") or m.get("subtype") == "bot_message"]
     stamped = [m for m in bots
@@ -1152,9 +1180,7 @@ def already_posted(config, slack, record, parent):
         if message.get("ts") in _OUT["mine"]:
             continue
         body = unescape(message.get("text") or "").strip()
-        if sender and not body.startswith("*%s*" % sender):
-            continue
-        if body.endswith(line):
+        if said_the_same(body, sender, line):
             return message.get("ts") or True
     return False
 
@@ -1167,9 +1193,11 @@ def deliver(config, slack, record, parent):
     line = record.get("text") or ""
     note = None
     target = parent
+    stamped = _OUT["metadata"]
+    refused = None
     for _ in range(4):
         options = {"thread_ts": target}
-        if _OUT["metadata"]:
+        if stamped:
             options["metadata"] = stamp(config, record)
         try:
             posted = slack.post(render(sender, line, record.get("created_at"),
@@ -1179,12 +1207,14 @@ def deliver(config, slack, record, parent):
         if not isinstance(posted, dict):
             posted = {"ok": False, "error": "no answer", "unsure": True}
         kind = classify(posted)
-        if kind == "metadata":
+        if refused and kind != "payload":
+            # The same post without its stamp got further, so the stamp was
+            # what Slack could not take.
             _OUT["metadata"] = False
             print("Slack refused the relay stamp (%s) — posting without it "
                   "from now on; a lost answer is matched by text instead"
-                  % posted.get("error"), file=sys.stderr)
-            continue
+                  % refused, file=sys.stderr)
+            refused = None
         if kind in ("thread", "payload") and target:
             print("Slack refused #%s in thread %s (%s) — posting it at top "
                   "level" % (record.get("seq"), target, posted.get("error")),
@@ -1192,10 +1222,24 @@ def deliver(config, slack, record, parent):
             note = "its thread could not take it"
             target = None
             continue
+        if kind in ("metadata", "payload") and stamped:
+            # Either error can be the stamp's doing. Holding the whole room
+            # for an optional extra would be the worse failure.
+            stamped = False
+            refused = posted.get("error")
+            continue
         if kind in ("thread", "payload"):
             kind = "operator"
         return kind, posted, target
     return "later", posted, target
+
+
+def honour_retry_after(answer):
+    """Send nothing before the time Slack asked for, if it asked."""
+    try:
+        _OUT["not_before"] = now() + float(answer.get("retry_after") or 0)
+    except (TypeError, ValueError):
+        pass
 
 
 def settle(config, seq):
@@ -1316,10 +1360,17 @@ def pump_out(config, slack):
             parent_for(owed, sender) if sender else None)
         resend = _OUT["unsure"] == seq
         if resend or not _OUT["looked"]:
-            found = already_posted(config, slack, record, parent)
-            if found is None:
-                stopped = ("later", "could not look in Slack for #%s" % seq,
-                           None)
+            try:
+                found = already_posted(config, slack, record, parent)
+            except LookFailed as failed:
+                error = str(failed)
+                honour_retry_after(failed.answer)
+                operator = classify(failed.answer) == "operator"
+                stopped = ("operator" if operator else "later",
+                           "could not look in Slack for #%s: %s"
+                           % (seq, error),
+                           LOOK_FIX.get(error) or OPERATOR_FIX.get(error)
+                           if operator else None)
                 break
             _OUT["looked"] = True
             if found:
@@ -1361,12 +1412,7 @@ def pump_out(config, slack):
         if kind == "unsure":
             _OUT["unsure"] = seq
             kind = "later"
-        retry = posted.get("retry_after")
-        if retry:
-            try:
-                _OUT["not_before"] = now() + float(retry)
-            except (TypeError, ValueError):
-                pass
+        honour_retry_after(posted)
         stopped = (kind, error, OPERATOR_FIX.get(error)
                    if kind == "operator" else None)
         break

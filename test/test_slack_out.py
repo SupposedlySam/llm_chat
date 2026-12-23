@@ -50,6 +50,7 @@ class ScriptedSlack:
         self.posts = []
         self.looks = 0
         self.look_fails = False
+        self.look_answer = None
         self.metadata_visible = metadata_visible
 
     def _store(self, text, thread_ts, metadata):
@@ -84,6 +85,8 @@ class ScriptedSlack:
         self.looks += 1
         if self.look_fails:
             raise DOWN
+        if self.look_answer:
+            return self.look_answer
         return {"ok": True, "messages": [
             self._shown(m, include_metadata) for m in self.stored
             if not m.get("thread_ts")
@@ -330,14 +333,14 @@ class HeldTest(OutFixture):
 
     def test_invalid_arguments_at_top_level_HOLDS_rather_than_skips(self):
         self.room(record(1))
-        self.slack({"ok": False, "error": "invalid_arguments"})
+        self.slack(*[{"ok": False, "error": "invalid_arguments"}] * 2)
         self.poll()
         self.assertEqual(self.fake_room.commits, [])
         self.assertIsNotNone(self.mod._OUT["held"])
 
     def test_invalid_charset_HOLDS_too(self):
         self.room(record(1))
-        self.slack({"ok": False, "error": "invalid_charset"})
+        self.slack(*[{"ok": False, "error": "invalid_charset"}] * 2)
         self.poll()
         self.assertEqual(self.fake_room.commits, [])
 
@@ -477,6 +480,43 @@ class LookTest(OutFixture):
         self.assertEqual(self.fake_room.commits, [1, 2])
         self.assertIn("metadata", text)
 
+    def test_a_payload_error_the_STAMP_caused_does_not_hold_the_room(self):
+        """invalid_arguments may be about the stamp. It is an extra; the
+        message is not, so the message is tried without it first."""
+        self.room(record(1), record(2))
+        self.slack({"ok": False, "error": "invalid_arguments"})
+        _, text = self.poll()
+        self.assertEqual([m for _, _, m in self.fake_slack.posts][1:],
+                         [None, None])
+        self.assertEqual(self.fake_room.commits, [1, 2])
+        self.assertIn("refused the relay stamp (invalid_arguments)", text)
+
+    def test_a_payload_error_the_stamp_did_NOT_cause_keeps_the_stamp(self):
+        bad = {"ok": False, "error": "invalid_arguments"}
+        self.room(record(1))
+        self.slack(bad, bad)
+        self.poll()
+        self.assertEqual(self.fake_room.commits, [])
+        self.assertTrue(self.mod._OUT["metadata"])
+
+    def test_text_fallback_needs_the_WHOLE_line_to_match(self):
+        """After a restart nothing in memory says which posts are ours. "ok"
+        is how "not ok" ends; taking one for the other claims a message that
+        was never sent."""
+        self.room(record(5, text="ok", created_at=self.NOW * 1000))
+        self.slack(stored=[{"ts": "%f" % (self.NOW - 30), "bot_id": "B1",
+                            "text": "*bob*: not ok"}])
+        self.poll()
+        self.assertEqual(self.posted_texts(), ["*bob*: ok"])
+
+    def test_text_fallback_sees_past_the_LATE_mark(self):
+        self.room(record(5, text="ok", created_at=self.NOW * 1000))
+        self.slack(stored=[{"ts": "%f" % self.NOW, "bot_id": "B1",
+                            "text": "*bob* (said 12 min ago): ok"}])
+        self.poll()
+        self.assertEqual(self.posted_texts(), [])
+        self.assertEqual(self.fake_room.commits, [5])
+
     # ── the first post after a start ────────────────────────────────────────
 
     def test_the_STARTUP_look_finds_a_post_from_before_a_restart(self):
@@ -502,6 +542,34 @@ class LookTest(OutFixture):
         self.poll()
         self.assertEqual((self.fake_slack.posts, self.fake_room.commits),
                          ([], []))
+
+    def test_a_look_refused_for_a_REVOKED_TOKEN_holds_and_names_the_fix(self):
+        """After a restart the look is the first call made, so a dead token
+        shows up here and not on a post."""
+        self.room(record(1))
+        self.slack()
+        self.fake_slack.look_answer = {"ok": False, "error": "invalid_auth"}
+        _, text = self.poll()
+        self.assertIn("HELD", text)
+        self.assertIn("invalid_auth", self.alive()["held"]["reason"])
+        self.assertIn("bot token", self.alive()["held"]["fix"])
+        self.assertEqual(self.fake_room.commits, [])
+
+    def test_a_look_missing_its_scope_names_the_HISTORY_scope(self):
+        self.room(record(1))
+        self.slack()
+        self.fake_slack.look_answer = {"ok": False, "error": "missing_scope"}
+        self.poll()
+        self.assertIn("channels:history", self.alive()["held"]["fix"])
+
+    def test_a_RATE_LIMITED_look_waits_as_long_as_Slack_asked(self):
+        self.room(record(1))
+        self.slack()
+        self.fake_slack.look_answer = {"ok": False, "error": "ratelimited",
+                                       "retry_after": "60"}
+        self.poll()
+        self.poll()
+        self.assertEqual(self.fake_slack.looks, 1)
 
     def test_the_look_reaches_back_BEFORE_the_message_was_said(self):
         """Clocks differ. A window starting at the record's own time would
