@@ -45,7 +45,7 @@ BIN = os.path.join(ROOT, "bin")
 # a completeness check that has drifted reports completeness about the wrong
 # set. That is the whole family of failures this file exists to talk about.
 import mutate
-from mutate import discover_sources, FAILED_IDS  # noqa: E402
+from mutate import discover_sources, FAILED_IDS, ERRORED_IDS  # noqa: E402
 
 
 def sweep_in_progress():
@@ -403,13 +403,31 @@ def run_tests(name_failures=False):
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite())
     if name_failures:
-        # FAILURES ONLY, not errors. A test that ERRORED did not measure the
-        # behaviour — that is this project's whole crash-versus-kill
-        # distinction — so an errored test is not a killer and must not be
-        # recorded as one.
-        print(FAILED_IDS + json.dumps(sorted(test.id() for test, _
-                                             in result.failures)))
+        for line in named_results(result):
+            print(line)
     return result.wasSuccessful()
+
+
+def named_results(result):
+    """The two machine-readable lines `--name-failures` prints: which tests
+    FAILED, and, on a line of its own, which ERRORED.
+
+    FAILED-IDS IS FAILURES ONLY, not errors. A test that ERRORED did not
+    measure the behaviour — that is this project's whole crash-versus-kill
+    distinction — so an errored test is not a killer and must not be recorded
+    as one. The killer ledger reads that line and nothing else.
+
+    ERRORED-IDS IS FOR THE REFUSAL, issue #53. The nightly refused twice with
+    "the suite is already red (0 failed, 1 errored)" and "It did not report
+    WHICH tests", because the only line naming anybody was the one that
+    leaves errors out on purpose: right for the ledger, blind for the one
+    reader that needed the name. A separate marker keeps both true. The
+    ledger still cannot see an errored test, and the refusal can.
+    """
+    return [FAILED_IDS + json.dumps(sorted(test.id() for test, _
+                                           in result.failures)),
+            ERRORED_IDS + json.dumps(sorted(test.id() for test, _
+                                            in result.errors))]
 
 
 def body_spans(relative):

@@ -551,6 +551,41 @@ class VerdictTest(unittest.TestCase):
         self.assertNotIn("DID NOT FINISH", said)
         self.assertIn("test_a.B.c", said)
 
+    # #53: the nightly refused twice with "0 failed, 1 errored" and no name.
+    # The sixth slot of a baseline names the tests that RAISED.
+
+    def test_an_ERRORED_only_control_names_the_test_that_raised(self):
+        """Issue #53 as it happened: nothing failed, one test errored. The
+        refusal must name it, labelled as ERRORED, and must not also say it
+        named nobody."""
+        said = self.mutate.red_suite_refusal(
+            (False, 0, 1, [], None, ["test_cli.HubTest.test_flaky"]))
+        self.assertIn("0 failed, 1 errored", said)
+        self.assertIn("Already ERRORED BEFORE", said)
+        self.assertIn("    test_cli.HubTest.test_flaky", said)
+        self.assertNotIn("Already failing BEFORE", said,
+                         "an errored test is not a failed one")
+        self.assertNotIn("did not report WHICH", said,
+                         "it named the test, then said it named nobody")
+
+    def test_FAILED_and_ERRORED_are_listed_under_their_OWN_labels(self):
+        said = self.mutate.red_suite_refusal(
+            (False, 1, 1, ["test_a.F.failed"], None, ["test_b.E.errored"]))
+        failing = said.index("Already failing BEFORE")
+        erroring = said.index("Already ERRORED BEFORE")
+        self.assertLess(failing, said.index("test_a.F.failed"))
+        self.assertLess(said.index("test_a.F.failed"), erroring,
+                        "the failed test is listed under the ERRORED heading")
+        self.assertLess(erroring, said.index("test_b.E.errored"))
+        self.assertNotIn("did not report WHICH", said)
+
+    def test_NEITHER_named_still_says_so_with_six_slots(self):
+        """'Did not report WHICH' survives for the run that named nobody, and
+        only for that one."""
+        said = self.mutate.red_suite_refusal((False, 0, 1, [], None, []))
+        self.assertIn("did not report WHICH", said)
+        self.assertNotIn("Already ERRORED BEFORE", said)
+
     def test_counts_are_a_DELTA_not_a_total(self):
         """The structural reason gameloop's failure cannot occur here. A
         control run that is already red does not let its own failures be
@@ -1163,6 +1198,89 @@ class KillerLedgerTest(unittest.TestCase):
             self.mutate.failing_ids(self.mutate.FAILED_IDS + '{"a": 1}'), [])
         self.assertEqual(self.mutate.failing_ids("no such line"), [])
         self.assertEqual(self.mutate.failing_ids(None), [])
+
+    # #53: run.py prints ERRORED-IDS beside FAILED-IDS. Two lines, two
+    # readers: the ledger reads only the first, the refusal reads both.
+
+    BOTH = ('noise\nFAILED-IDS: ["t.F.test_failed"]\n'
+            'ERRORED-IDS: ["t.E.test_raised"]\nmore')
+
+    def test_ERRORED_IDS_are_read_off_their_own_line(self):
+        self.assertEqual(
+            self.mutate.failing_ids(self.BOTH, self.mutate.ERRORED_IDS),
+            ["t.E.test_raised"])
+
+    def test_the_DEFAULT_still_reads_failures_only(self):
+        """The ledger calls failing_ids with no marker. An errored test in
+        that answer would be recorded as a killer."""
+        self.assertEqual(self.mutate.failing_ids(self.BOTH),
+                         ["t.F.test_failed"])
+
+    def test_a_bad_ERRORED_line_names_nobody(self):
+        marker = self.mutate.ERRORED_IDS
+        self.assertEqual(self.mutate.failing_ids(marker + "{bad", marker), [])
+        self.assertEqual(self.mutate.failing_ids("FAILED-IDS: []", marker), [])
+
+    def run_suite_on(self, text, code=1):
+        real = self.mutate.subprocess
+
+        class Fake:
+            TimeoutExpired = real.TimeoutExpired
+
+            @staticmethod
+            def run(argv, **kw):
+                return type("R", (), {"stdout": text, "stderr": "",
+                                      "returncode": code})()
+        self.mutate.subprocess = Fake
+        self.addCleanup(lambda: setattr(self.mutate, "subprocess", real))
+        return self.mutate.run_suite()
+
+    def test_run_suite_hands_back_ERRORED_ids_APART_from_failures(self):
+        """The fourth slot feeds note_killers and the sixth feeds the
+        refusal. Merging them either way is a defect: one caches a crash as
+        a kill, the other leaves the refusal blind (#53)."""
+        got = self.run_suite_on(
+            "Ran 3 tests in 1.0s\n\nFAILED (errors=1)\n"
+            'FAILED-IDS: []\nERRORED-IDS: ["t.E.test_raised"]\n')
+        self.assertEqual(got[2], 1)
+        self.assertEqual(got[3], [], "an errored test reached the killer slot")
+        self.assertEqual(got[5], ["t.E.test_raised"])
+
+    def test_a_HUNG_suite_has_six_slots_too(self):
+        real = self.mutate.subprocess
+
+        class Slow:
+            TimeoutExpired = real.TimeoutExpired
+
+            @staticmethod
+            def run(argv, **kw):
+                raise real.TimeoutExpired(argv, 1)
+        self.mutate.subprocess = Slow
+        self.addCleanup(lambda: setattr(self.mutate, "subprocess", real))
+        got = self.mutate.run_suite()
+        self.assertIsNone(got[0])
+        self.assertEqual(got[5], [])
+
+    def test_run_py_PRINTS_both_lines_and_keeps_them_apart(self):
+        """The producer end of the same contract. A result with one failure
+        and one error: FAILED-IDS must name only the failure, ERRORED-IDS
+        only the error."""
+        class T:
+            def __init__(self, name):
+                self.name = name
+
+            def id(self):
+                return self.name
+
+        result = type("Result", (), {
+            "failures": [(T("t.F.test_failed"), "trace")],
+            "errors": [(T("t.E.test_raised"), "trace")]})()
+        lines = gate.named_results(result)
+        self.assertEqual(self.mutate.failing_ids("\n".join(lines)),
+                         ["t.F.test_failed"])
+        self.assertEqual(self.mutate.failing_ids("\n".join(lines),
+                                                 self.mutate.ERRORED_IDS),
+                         ["t.E.test_raised"])
 
 
 class AskTheKillersTest(unittest.TestCase):
