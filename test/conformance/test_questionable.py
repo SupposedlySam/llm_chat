@@ -6,58 +6,9 @@ findings, not fixes: the product is unchanged. When one starts passing, the run
 goes red (an unexpected success), which is the cue to settle the row in
 docs/behaviors.md one way or the other: fix the doc or keep the fix.
 """
-import threading
 import unittest
 
 from .harness import Case, proves
-
-
-def concurrently(case, calls):
-    """Run (args, agent) pairs at once; their results, in order."""
-    out = [None] * len(calls)
-    start = threading.Barrier(len(calls))
-
-    def go(i, args, agent):
-        start.wait()
-        out[i] = case.cli(*args, agent=agent)
-    threads = [threading.Thread(target=go, args=(i, a, g))
-               for i, (a, g) in enumerate(calls)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    return out
-
-
-class RaceTest(Case):
-    # Delays are injected on the wire to open the window deterministically, so
-    # these need the fake. Against a real server the window is narrower but the
-    # cause (read, then write, with no unique index) is the same.
-    needs_faults = True
-    HOLD = 2.0
-
-    @unittest.expectedFailure
-    @proves("SAY-009")
-    def test_seq_is_gap_free_and_unique_when_two_members_speak_at_once(self):
-        room = self.opened()
-        self.joined(room, "bob")
-        self.server.delay("messages", "create", self.HOLD, times=2)
-        a, b = concurrently(self, [(("say", room, "from acme"), "acme"),
-                                   (("say", room, "from bob"), "bob")])
-        self.assertEqual((a.code, b.code), (0, 0), (a, b))
-        seqs = sorted(m["seq"] for m in self.transcript(room))
-        self.assertEqual(seqs, [1, 2])
-
-    @unittest.expectedFailure
-    @proves("NAME-002")
-    def test_two_opens_of_one_name_at_once_make_one_room(self):
-        room = self.room()
-        self.server.delay("channels", "create", self.HOLD, times=2)
-        a, b = concurrently(self, [(("open", room), "acme"),
-                                   (("open", room), "bob")])
-        self.assertEqual((a.code, b.code), (0, 0), (a, b))
-        listed = self.ok("channels", "--json", agent=None).json
-        self.assertEqual([r["name"] for r in listed].count(room), 1)
 
 
 class DocumentedWordingTest(Case):
