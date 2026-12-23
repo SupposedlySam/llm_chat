@@ -1112,6 +1112,60 @@ class ChannelsAndInviteTest(unittest.TestCase):
         self.assertIn("here: alive", text)
         self.assertIn("away: gone", text)
 
+    def listeners(self, answering):
+        """Stub the bell probe: `answering` is {room: {names}}. Records each
+        room asked, so a test can see whether probing happened at all."""
+        asked = []
+        saved = cli.room_listeners
+
+        def probe(room, names, server, deadline=None):
+            asked.append(room)
+            return set(answering.get(room, ())) & set(names)
+        cli.room_listeners = probe
+        self.addCleanup(lambda: setattr(cli, "room_listeners", saved))
+        return asked
+
+    def test_a_member_LISTENING_under_another_agent_is_here(self):
+        """#57: the host lists only Claude sessions, so a member whose
+        listener runs under Codex read `away` while its bell answered."""
+        self.fake.channel("room")
+        for who in ("codex", "gone"):
+            self.fake.membership("room", who)
+        self.listeners({"room": {"codex"}})
+        text = self.with_live({})
+        self.assertIn("here: codex", text)
+        self.assertIn("away: gone", text)
+        self.assertNotIn("away: codex", text)
+
+    def test_the_json_puts_a_listening_member_under_here(self):
+        self.fake.channel("room")
+        for who in ("codex", "gone"):
+            self.fake.membership("room", who)
+        self.listeners({"room": {"codex"}})
+        saved = cli.live_identities
+        cli.live_identities = lambda: {}
+        out = io.StringIO()
+        try:
+            with redirect_stdout(out):
+                cli.do_channels("http://127.0.0.1:1", as_json=True, live=True)
+        finally:
+            cli.live_identities = saved
+        row = parsed(out.getvalue())[0]
+        self.assertEqual(row["here"], ["codex"])
+        self.assertEqual(row["away"], ["gone"])
+
+    def test_bells_are_probed_ONLY_under_live(self):
+        """The bridge and Slack poll `channels --json` every cycle and the
+        hooks poll `--counts`; none of them asked who is listening."""
+        self.fake.channel("room")
+        self.fake.membership("room", "codex")
+        asked = self.listeners({"room": {"codex"}})
+        with redirect_stdout(io.StringIO()):
+            cli.do_channels("http://127.0.0.1:1", as_json=True)
+            cli.do_channels("http://127.0.0.1:1")
+            cli.do_channels("http://127.0.0.1:1", counts=True)
+        self.assertEqual(asked, [])
+
     def test_an_UNREACHABLE_HOST_is_not_an_empty_room(self):
         """The dangerous direction, and the only one worth a test of its own.
 

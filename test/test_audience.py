@@ -13,8 +13,10 @@ off the cursor and drop it — the wallflower would never see it at all.
 import io
 import json
 import os
+import socket
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 
@@ -623,6 +625,56 @@ class StoreTest(ServerTest):
         self.say("hi", audience="bob")
         self.assertEqual(self.server.tables["messages"][0]["audience"], "bob")
 
+    # ── #57: a listener the host does not know about ──────────────────────
+
+    def rung(self, *who):
+        """Stub `ring` so exactly `who` answer, as a Codex listener would:
+        its bell is held, and the host's list of Claude sessions omits it."""
+        real = cli.ring
+        cli.ring = lambda channel, m, server=None: m in who
+        self.addCleanup(lambda: setattr(cli, "ring", real))
+
+    def test_a_RUNG_member_is_not_reported_as_having_no_live_session(self):
+        """#57, the contradiction itself: one send printed "LEFT FOR bob — no
+        live session, so nobody was woken" AND "rang 1 listening now: bob",
+        because the first line asked the host's list of Claude sessions and
+        the second asked bob's listener. The listener is the direct evidence."""
+        self.alive({"alice": [{}]})
+        self.rung("bob")
+        out = self.say("hi", audience="bob")
+        self.assertIn("rang 1 listening now: bob", out)
+        self.assertNotIn("LEFT FOR", out)
+        self.assertNotIn("no live session", out)
+        self.assertIn("wakes bob", self.reach_line(out))
+
+    def test_an_UNRUNG_member_with_no_session_is_still_LEFT_FOR(self):
+        """The pair. Evidence moves only the name it is about; a version that
+        dropped LEFT FOR altogether would pass the test above."""
+        self.alive({"alice": [{}]})
+        self.rung("carol")
+        out = self.say("hi", audience="bob,carol")
+        self.assertIn("LEFT FOR bob —", out)
+        self.assertIn("wakes carol", self.reach_line(out))
+
+    def test_a_rung_member_the_host_lists_WITHOUT_A_PROCESS_wakes(self):
+        """CANNOT TELL is about the host's row. A listener that answered has
+        settled it, so the line does not still say nobody can tell."""
+        self.alive({"alice": [{}],
+                    "bob": [{"sessionId": "g", "llm_chat_unchecked": True}]})
+        self.rung("bob")
+        out = self.say("hi", audience="bob")
+        self.assertNotIn("CANNOT TELL", out)
+        self.assertIn("wakes bob", self.reach_line(out))
+
+    def test_an_unaskable_host_is_unchanged_by_a_ring(self):
+        """Not a new claim in either direction: the line already said
+        "wakes" when the host could not be asked."""
+        self.alive(None)
+        self.rung("bob")
+        out = self.say("hi", audience="bob")
+        self.assertIn("wakes bob", self.reach_line(out))
+        self.assertNotIn("LEFT FOR", out)
+
     def reach_line(self, out):
         """The line about who was woken, found by CONTENT not by index.
 
@@ -1086,6 +1138,100 @@ class WhatOneSendCostsTest(unittest.TestCase):
         tally, _ = self.cost()
         self.assertEqual(tally.get(("messages", "db")), 1)
         self.assertEqual(tally.get(("channels", "db")), 1)
+
+
+class ListenerEvidenceTest(unittest.TestCase):
+    """#57 in `channels --live`: the same host-only answer put a member under
+    `away` while its listener held that room's bell."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        real_dir = cli.doorbell_dir
+        cli.doorbell_dir = lambda server=None: self.tmp.name
+        self.addCleanup(lambda: setattr(cli, "doorbell_dir", real_dir))
+
+    def hold(self, channel, identity):
+        """Bind and listen on a real bell, as llm-chat-wake does."""
+        path = os.path.join(self.tmp.name,
+                            cli.doorbell_name(channel, identity))
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.bind(path)
+        sock.listen(4)
+        self.addCleanup(sock.close)
+        return sock
+
+    def test_a_held_bell_answers(self):
+        self.hold("room", "bob")
+        self.assertTrue(cli.bell_answers("room", "bob"))
+
+    def test_a_missing_bell_does_not(self):
+        self.assertFalse(cli.bell_answers("room", "bob"))
+
+    def test_the_probe_writes_NO_BYTE(self):
+        """A byte is a ring, and a ring costs the listener a turn. The probe
+        must be the same byte-less connect `doctor` already uses."""
+        sock = self.hold("room", "bob")
+        cli.bell_answers("room", "bob")
+        sock.settimeout(1)
+        conn, _ = sock.accept()
+        conn.settimeout(1)
+        try:
+            self.assertEqual(conn.recv(64), b"")
+        finally:
+            conn.close()
+
+    def test_a_listening_member_is_HERE_not_away(self):
+        here, away, unknown = cli.liveness_split(
+            ["bob", "gone"], {"alice": [{}]}, heard={"bob"})
+        self.assertEqual(here, ["bob"])
+        self.assertEqual(away, ["gone"])
+        self.assertEqual(unknown, [])
+
+    def test_a_listening_member_is_not_CANNOT_TELL_either(self):
+        here, away, unknown = cli.liveness_split(
+            ["bob"], {"bob": [{"llm_chat_unchecked": True}]}, heard={"bob"})
+        self.assertEqual((here, away, unknown), (["bob"], [], []))
+
+    def test_without_a_listener_nothing_moves(self):
+        """The pair: no evidence leaves the host's answer as it was."""
+        here, away, unknown = cli.liveness_split(["bob"], {"alice": [{}]})
+        self.assertEqual((here, away, unknown), ([], ["bob"], []))
+
+    def test_an_unaskable_host_still_cannot_tell_about_the_rest(self):
+        """A held bell is evidence about one name. It does not make the host
+        answerable for anybody else."""
+        here, away, unknown = cli.liveness_split(
+            ["bob", "carol"], None, heard={"bob"})
+        self.assertEqual(here, ["bob"])
+        self.assertEqual(away, [])
+        self.assertEqual(unknown, ["carol"])
+
+    def test_room_listeners_probes_THAT_room(self):
+        """A bell is per membership. bob listening in another room says
+        nothing about this one."""
+        self.hold("other", "bob")
+        self.hold("room", "carol")
+        self.assertEqual(cli.room_listeners("room", ["bob", "carol"], None),
+                         {"carol"})
+
+    def test_a_name_left_UNPROBED_by_the_budget_is_not_proven_away(self):
+        """The overall budget keeps stuck listeners from stalling `channels
+        --live`. A name it skipped was never asked, so it falls back to the
+        host's answer, and an unaskable host leaves it CANNOT TELL, not away."""
+        self.hold("room", "bob")
+        spent = time.monotonic() - 1
+        heard = cli.room_listeners("room", ["bob"], None, deadline=spent)
+        self.assertEqual(heard, set())
+        here, away, unknown = cli.liveness_split(["bob"], None, heard=heard)
+        self.assertEqual((here, away, unknown), ([], [], ["bob"]))
+
+    def test_the_budget_is_shared_across_rooms(self):
+        """One deadline for the whole command, not one per room: a hundred
+        rooms of stuck bells must not cost a hundred budgets."""
+        self.hold("room", "bob")
+        self.assertEqual(cli.room_listeners(
+            "room", ["bob"], None, deadline=time.monotonic() + 5), {"bob"})
 
 
 if __name__ == "__main__":
