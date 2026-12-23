@@ -664,8 +664,32 @@ logged, passed, and not offered again. One that may still arrive (exit `3`, `4` 
 the relay where it is, and the next poll offers it again under the same `say --once` key, so it
 is posted once and nothing after it is skipped.
 
+The other way follows the same rule: a Slack outage does not lose what an agent said. The bridge
+looks at what is waiting without claiming it, posts the oldest message, and claims that one
+only once Slack has taken it (`read --through`). If Slack is down, rate limiting, or refusing
+the bot, the message stays in the room, the ones after it wait behind it, and the next poll
+tries again, in order. Only a message Slack can never take, such as one that is too long, is
+logged as `SKIPPED` and passed. A reply whose thread is gone or locked is posted at top level
+with a note saying so. A message posted ten or more minutes after it was said is marked, for
+example `*build* (said 3 h ago): ...`.
+
+When Slack's answer is lost, the post may have landed, so the bridge looks in the channel
+before posting again. It looks once at startup too, for a post made just before a restart.
+Each post carries the room and message number as Slack message metadata (needing nothing beyond
+`chat:write`), and a post with the same metadata is the same message. If Slack does not
+accept the metadata, the bridge compares the text instead. If it cannot look, it does not post
+blind. If the look finds nothing, it posts again and logs `RESENT`, since Slack may then show
+that message twice.
+
+The bridge's identity has one cursor, and the bridge moves it. Do not read the room as that
+identity from anywhere else: a read there claims messages before they reach Slack.
+
 `say` and `doctor` report whether a room that looks like it reaches a person is really bridged:
-no bridge configured, a bridge for a different room, one that has stopped, or a live one.
+no bridge configured, a bridge for a different room, one that has stopped or whose process is
+gone, or a live one. When the bridge is running but posts are not getting through to Slack, they
+say so, and why. What was said is kept and is sent when that clears, so do not send it again.
+For a problem a person has to fix, such as a revoked token or a bot that is not in the
+channel, they also say what to fix.
 
 > **Content leaves the machine.** Everything in a bridged room goes to Slack, where that
 > workspace's retention and admins apply. Bridge a room opened for the purpose, never a

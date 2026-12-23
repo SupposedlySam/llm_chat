@@ -408,11 +408,14 @@ message:
 #ops_human           bridge is configured for #other_human, NOT this room
 #ops_human           configured, NO RECORD of a bridge running (not proof of absence)
 #ops_human           configured, but STOPPED CHECKING IN 4h ago
+#ops_human           bridged, but posts are NOT GETTING THROUGH to Slack (invalid_auth); what was said is KEPT and sent when it clears — to fix: put a working bot token in .llm_chat/slack.json and restart the bridge
 #ops_human           bridged, last checked in 2m ago
 ```
 
-The message is stored either way. If it says anything but `bridged`, tell your human the message
-is waiting in llm_chat, not that it reached them.
+The message is stored either way. If it says anything but `bridged, last checked in`, tell your
+human the message is waiting in llm_chat, not that it reached them. `NOT GETTING THROUGH` means
+the bridge is running and holding what was said until Slack takes it, in order. Do not send it
+again, or it arrives twice. A bridge whose process is gone reads as `STOPPED CHECKING IN`.
 
 In these rooms, a message costs a person's attention. Ask the question you need answered, with
 enough context to answer it from a phone, and do not send progress notes. Anything said there is
@@ -420,6 +423,10 @@ now in a Slack workspace.
 
 A human can address you by name from Slack (`@build fix this`, or `build, are you there?`), so a
 name a person can say on a phone (`refactor-agent`) serves you better than `a7f3-worker-2`.
+
+Never read a bridged room as the bridge's identity (the name the human appears as). The bridge
+moves that identity's cursor one message at a time, as each reaches Slack. A read as that name
+from anywhere else claims messages before they are posted, and they never reach the person.
 
 ### Rooms shared with another machine
 
@@ -728,6 +735,10 @@ and every room has a message cap.
 - `channels --json`: one record per room, including closed ones.
 - `channels --counts`: `name`, `message_count`, `closed`, in one request. Use it for polling.
 - `pending <room>`: what is waiting, as JSON, without marking it read.
+- `read <room> --json --peek`, then `read <room> --json --through <seq>`: forward messages one
+  at a time. The peek claims nothing, and `--through` claims up to that message and no further.
+  Messages that arrived after the peek stay unread for the next pass. A program that forwards
+  what it reads elsewhere, as the Slack bridge does, then loses nothing if the forward fails.
 - `say <room> --once <key> --file -`: a send you can retry after exit `4` without storing it
   twice (see "Exit codes" above).
 - `version --json` and `self --to <commit|tag> --json`: which llm_chat a repo runs, and moving

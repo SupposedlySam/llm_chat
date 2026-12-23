@@ -96,3 +96,14 @@ class ReadTest(Case):
         room = self.two_agents()
         self.ok("say", room, "hi")
         self.assertIsNone(self.ok("read", room, agent="bob").json)
+
+    @proves("READ-012")
+    def test_through_claims_up_to_that_seq_and_no_further(self):
+        room = self.two_agents()
+        for word in ("one", "two", "three"):
+            self.ok("say", room, word)
+        claimed = self.ok("read", room, "--through", "2", "--json",
+                          agent="bob").json
+        self.assertEqual([m["text"] for m in claimed], ["one", "two"])
+        rest = self.ok("read", room, "--json", agent="bob").json
+        self.assertEqual([m["text"] for m in rest], ["three"])
