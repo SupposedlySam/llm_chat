@@ -3621,7 +3621,11 @@ def bridge_for(room):
       ("none",  None)      no bridge config exists at all
       ("other", <room>)    a bridge is configured, for a DIFFERENT room
       ("norecord", None)   configured for this room, no heartbeat ever seen
-      ("stale", age_ms)    configured, and the heartbeat stopped
+      ("stale", age_ms)    configured, and the heartbeat stopped, or its
+                           process is provably gone
+      ("held",  {reason, kind, fix, since, waiting, age})
+                           beating, but posts are NOT getting into Slack;
+                           what was said is kept and sent when it clears
       ("live",  age_ms)    configured, and beating
 
     WHY THIS EXISTS. `say` into a human-named room with nothing serving it
@@ -3685,7 +3689,17 @@ def bridge_for(room):
     if beat.get("room") != room or not isinstance(beat.get("at"), (int, float)):
         return ("norecord", None)
     age = now_ms() - beat["at"]
-    return ("live" if age <= BRIDGE_FRESH_MS else "stale", age)
+    # A DEAD PID IS DEATH HOWEVER FRESH THE BEAT, the rule the hub bridge
+    # already follows. It matters more now the beat can say `held`: a bridge
+    # that died while held left a file promising the sender's words are KEPT,
+    # and nothing is keeping them. Only a provable False counts; a pid this
+    # process cannot judge is not evidence (SLACK-004).
+    if age > BRIDGE_FRESH_MS or pid_alive(beat.get("pid")) is False:
+        return ("stale", age)
+    held = beat.get("held")
+    if isinstance(held, dict) and held.get("reason"):
+        return ("held", dict(held, age=age))
+    return ("live", age)
 
 
 def bridge_note(room):
@@ -3722,7 +3736,54 @@ def bridge_note(room):
         return ("  A bridge is configured for this room and STOPPED CHECKING "
                 "IN %s ago.\n  A configured bridge is what makes this look "
                 "delivered; nothing is carrying it." % human_age(detail))
+    if state == "held":
+        # WHY "DO NOT SEND IT AGAIN". The message is stored and the bridge
+        # sends it once Slack takes posts again; a sender who reads "not
+        # getting through" and resends makes the human read it twice.
+        note = ("  The Slack bridge is running but posts are NOT GETTING "
+                "THROUGH to Slack\n  (%s). What was said here is KEPT and "
+                "is sent when this clears —\n  do not send it again, or it "
+                "arrives twice." % detail.get("reason"))
+        if detail.get("fix"):
+            note += "\n  to fix: %s" % detail["fix"]
+        return note
     return ""
+
+
+def bridge_says(room):
+    """The words `doctor` prints beside a human room, or None to skip it.
+
+    BRANCHES, NOT A DICT OF FORMATTED STRINGS. Written as a dict first, which
+    evaluates EVERY value before looking one up — so `human_age` was handed
+    the room name from the `other` case and `doctor` died with a TypeError.
+    `detail` is deliberately a different type per state (a room name, an age,
+    a hold, or nothing), and a lookup table over values that are not all
+    valid is a crash waiting for whichever state the machine is in.
+    """
+    verdict = bridge_for(room)
+    state, detail = verdict if verdict else (None, None)
+    if state == "unknown":
+        return ("CANNOT TELL — no bridge config in this checkout; the "
+                "bridge runs elsewhere")
+    if state == "none":
+        return "NO BRIDGE CONFIGURED — nothing here leaves llm_chat"
+    if state == "other":
+        return "bridge is configured for #%s, NOT this room" % detail
+    if state == "norecord":
+        return ("configured, NO RECORD of a bridge running "
+                "(not proof of absence)")
+    if state == "stale":
+        return "configured, but STOPPED CHECKING IN %s ago" % human_age(detail)
+    if state == "held":
+        says = ("bridged, but posts are NOT GETTING THROUGH to Slack (%s); "
+                "what was said is KEPT and sent when it clears"
+                % detail.get("reason"))
+        if detail.get("fix"):
+            says += " — to fix: %s" % detail["fix"]
+        return says
+    if state == "live":
+        return "bridged, last checked in %s ago" % human_age(detail)
+    return None
 
 
 def human_age(ms):
@@ -5835,7 +5896,7 @@ def report_sent(server, name, identity, text, audience, chan, roster, seq,
 
 
 def do_read(server, name, identity, peek=False, all_messages=False,
-            as_json=False, since_seq=None):
+            as_json=False, since_seq=None, through_seq=None):
     # Claiming the messages and advancing the cursor is ONE decision and has to
     # be atomic against the other deliverer. Rendering is not, but it now
     # happens inside the lock anyway — see `commit_cursor` below for why the
@@ -5874,6 +5935,15 @@ def do_read(server, name, identity, peek=False, all_messages=False,
 
         fetched = rows(server, "messages",
                        and_(eq("channel", name), gt("seq", since)))
+        # `--through SEQ` CLAIMS ONE MESSAGE AT A TIME. A relay that forwards
+        # what it reads somewhere else (the Slack bridge) must move its cursor
+        # only past what actually arrived there. A plain read claims the
+        # whole backlog at once, so a failure on the third message lost the
+        # rest. Bounding what this read SEES bounds what it claims, because
+        # the cursor only ever moves to the highest seq it saw (below). The
+        # cursor still never moves backwards: a bound below it claims nothing.
+        if through_seq is not None:
+            fetched = [m for m in fetched if m["seq"] <= through_seq]
 
         # The cursor may only ever advance to what this read ACTUALLY saw.
         # Setting it from the channel's live message_count instead steps over
@@ -8086,31 +8156,8 @@ def do_doctor(server):
         everywhere = set()
     for room in sorted({r for r in set(mine) | everywhere
                         if HUMAN_ROOM.search(r)}):
-        verdict = bridge_for(room)
-        state, detail = verdict if verdict else (None, None)
-        # BRANCHES, NOT A DICT OF FORMATTED STRINGS. Written as a dict first,
-        # which evaluates EVERY value before looking one up — so `human_age`
-        # was handed the room name from the `other` case and `doctor` died
-        # with a TypeError. `detail` is deliberately a different type per
-        # state (a room name, an age, or nothing), and a lookup table over
-        # values that are not all valid is a crash waiting for whichever state
-        # the machine happens to be in. This one is live here.
-        if state == "unknown":
-            says = ("CANNOT TELL — no bridge config in this checkout; the "
-                    "bridge runs elsewhere")
-        elif state == "none":
-            says = "NO BRIDGE CONFIGURED — nothing here leaves llm_chat"
-        elif state == "other":
-            says = "bridge is configured for #%s, NOT this room" % detail
-        elif state == "norecord":
-            says = ("configured, NO RECORD of a bridge running "
-                    "(not proof of absence)")
-        elif state == "stale":
-            says = ("configured, but STOPPED CHECKING IN %s ago"
-                    % human_age(detail))
-        elif state == "live":
-            says = "bridged, last checked in %s ago" % human_age(detail)
-        else:
+        says = bridge_says(room)
+        if says is None:
             continue
         # "NOT JOINED" is part of the answer. `say` requires membership, so a
         # room you are not in is one you cannot escalate through yet — and
@@ -10156,6 +10203,10 @@ def build_parser():
                    help="messages after SEQ only — what a passive pointer "
                         "names, instead of the whole room. Never advances "
                         "your cursor")
+    p.add_argument("--through", dest="through_seq", type=int, metavar="SEQ",
+                   help="claim messages up to SEQ and no further, so a "
+                        "program that forwards what it reads can move its "
+                        "cursor one delivered message at a time")
 
     p = sub.add_parser("leave", help="say you are finished")
     p.add_argument("channel")
@@ -10514,7 +10565,7 @@ def main() -> int:
                 print(note)
     elif args.cmd == "read":
         do_read(server, args.channel, identity, args.peek, args.all_messages,
-                args.as_json, args.since_seq)
+                args.as_json, args.since_seq, args.through_seq)
     elif args.cmd == "leave":
         do_leave(server, args.channel, identity, args.ask)
     elif args.cmd == "delete":

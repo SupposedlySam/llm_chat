@@ -31,14 +31,14 @@ class FakeSlack:
         self.error = error
         self.explode = explode
 
-    def post(self, text, thread_ts=None):
+    def post(self, text, thread_ts=None, **kw):
         if self.explode:
             raise OSError("slack is down")
         self.posted.append(text)
         self.threaded.append(thread_ts)
         return {"ok": True}
 
-    def history(self, oldest=None):
+    def history(self, oldest=None, **kw):
         if self.explode:
             raise OSError("slack is down")
         if not self.ok:
@@ -67,6 +67,13 @@ class BridgeFixture(unittest.TestCase):
         self.mod.THREADS = os.path.join(self.tmp.name, "slack-threads.json")
         self.mod.REPLIES = os.path.join(self.tmp.name, "slack-replies.json")
         self.mod.ASKED = os.path.join(self.tmp.name, "slack-asked.json")
+        # A hold writes the heartbeat from inside pump_out (SLACK-004).
+        self.mod.ALIVE = os.path.join(self.tmp.name, "slack-alive.json")
+        # The outbound half peeks and then claims one message at a time
+        # (SLACK-003); `waiting` scripts the peek, and this records claims.
+        self.committed = []
+        self.mod.commit = lambda room, identity, seq: (
+            self.committed.append(seq) or True)
         self.config = {"room": "human", "identity": "me",
                        "slack": {"bot_token": "x", "channel": "C1"}}
         self.said = []
@@ -92,6 +99,19 @@ class BridgeFixture(unittest.TestCase):
         with redirect_stdout(out), redirect_stderr(err):
             result = fn(*a)
         return result, out.getvalue() + err.getvalue()
+
+    def waiting(self, *lines):
+        """What `read --peek --json` shows the bridge: (sender, text,
+        thread) per message, seq 1 up. `waiting(None)` is a read that
+        failed. Claimed messages stop showing, as they would."""
+        if lines == (None,):
+            self.mod.peek_records = lambda room, identity: None
+            return
+        records = [{"seq": n, "from": sender, "text": text, "thread": thread}
+                   for n, (sender, text, thread) in enumerate(lines, 1)]
+        self.mod.peek_records = lambda room, identity: [
+            dict(r) for r in records if r["seq"] > max(self.committed,
+                                                        default=0)]
 
 
 class BridgeTest(BridgeFixture):
@@ -206,25 +226,26 @@ class BridgeTest(BridgeFixture):
 
     # ── outbound ────────────────────────────────────────────────────────────
     def test_agent_messages_are_relayed_to_slack(self):
-        self.mod.waiting_for_human = lambda room, identity: [
-            ("builder", "should I force-push?", None)]
+        self.waiting(("builder", "should I force-push?", None))
         slack = FakeSlack()
         count, _ = self.quiet(self.mod.pump_out, self.config, slack)
         self.assertEqual(slack.posted, ["*builder*: should I force-push?"])
         self.assertEqual(count, 1)
+        self.assertEqual(self.committed, [1])
 
-    def test_a_slack_outage_reports_the_lost_message_rather_than_dropping_it(self):
-        """The message is already off llm_chat's cursor by then, so a silent
-        failure loses it with nobody able to tell."""
-        self.mod.waiting_for_human = lambda room, identity: [
-            ("builder", "hello", None)]
+    def test_a_slack_outage_KEEPS_the_message_rather_than_losing_it(self):
+        """It used to be claimed before the post, so an outage printed LOST
+        and the message was gone. Now it is claimed only once Slack has it
+        (SLACK-003), and the bridge says it is kept."""
+        self.waiting(("builder", "hello", None))
         _, text = self.quiet(self.mod.pump_out, self.config,
                              FakeSlack(explode=True))
-        self.assertIn("LOST", text)
-        self.assertIn("hello", text)
+        self.assertEqual(self.committed, [])
+        self.assertIn("KEPT", text)
+        self.assertNotIn("LOST", text)
 
     def test_nothing_waiting_posts_nothing(self):
-        self.mod.waiting_for_human = lambda room, identity: []
+        self.waiting()
         slack = FakeSlack()
         self.quiet(self.mod.pump_out, self.config, slack)
         self.assertEqual(slack.posted, [])
@@ -1095,14 +1116,14 @@ class OutboundThreadingTest(BridgeTest):
         def __init__(self):
             self.posted = []
 
-        def post(self, text, thread_ts=None):
+        def post(self, text, thread_ts=None, **kw):
             self.posted.append((text, thread_ts))
             return {"ok": True, "ts": "%.6f" % (time.time() + len(self.posted))}
 
-        def history(self, oldest=None):
+        def history(self, oldest=None, **kw):
             return {"ok": True, "messages": []}
 
-        def replies(self, ts):
+        def replies(self, ts, **kw):
             return {"ok": True, "messages": []}
 
     def setUp(self):
@@ -1118,8 +1139,8 @@ class OutboundThreadingTest(BridgeTest):
                                ["--to", sender])
 
     def answer(self, sender="alice", text="the answer", thread=None):
-        self.mod.waiting_for_human = lambda room, identity: [
-            (sender, text, thread)]
+        self.committed[:] = []
+        self.waiting((sender, text, thread))
         slack = self.Recorder()
         self.quiet(self.mod.pump_out, self.config, slack)
         return slack
@@ -1179,17 +1200,19 @@ class OutboundThreadingTest(BridgeTest):
         class Refuses:
             posted = []
 
-            def post(self, text, thread_ts=None):
+            def post(self, text, thread_ts=None, **kw):
                 return {"ok": False, "error": "thread_not_found"}
 
-            def history(self, oldest=None):
+            def history(self, oldest=None, **kw):
                 return {"ok": True, "messages": []}
-        self.mod.waiting_for_human = lambda room, identity: [
-            ("alice", "an answer", "999.0")]
+
+            def replies(self, ts, **kw):
+                return {"ok": True, "messages": []}
+        self.waiting(("alice", "an answer", "999.0"))
         _, text = self.quiet(self.mod.pump_out, self.config, Refuses())
-        self.assertIn("REFUSED by Slack", text)
         self.assertIn("thread_not_found", text)
         self.assertIn("999.0", text, "must name the thread it could not reach")
+        self.assertEqual(self.committed, [], "a refusal is not a delivery")
 
     def test_AN_AGENT_CAN_NAME_THE_THREAD_ITSELF(self):
         """The mechanism that replaces guessing. The agent read the thread off
@@ -1307,7 +1330,7 @@ class DeadReadIsLoudTest(BridgeTest):
         self.addCleanup(self.mod._READ_STATE.update, {"broken": False})
 
     def test_A_FAILED_READ_SAYS_SO(self):
-        self.mod.waiting_for_human = lambda room, identity: None
+        self.waiting(None)
         count, text = self.quiet(self.mod.pump_out, self.config, FakeSlack())
         self.assertEqual(count, 0)
         self.assertIn("CANNOT READ", text)
@@ -1316,7 +1339,7 @@ class DeadReadIsLoudTest(BridgeTest):
     def test_it_says_it_ONCE_not_every_poll(self):
         """Every poll_sec forever would bury the first occurrence — the line
         that says WHEN it started — under hundreds of identical ones."""
-        self.mod.waiting_for_human = lambda room, identity: None
+        self.waiting(None)
         first = self.quiet(self.mod.pump_out, self.config, FakeSlack())[1]
         again = self.quiet(self.mod.pump_out, self.config, FakeSlack())[1]
         self.assertIn("CANNOT READ", first)
@@ -1325,14 +1348,14 @@ class DeadReadIsLoudTest(BridgeTest):
     def test_RECOVERY_is_reported_too(self):
         """Otherwise the last thing in the log is a failure that has since
         fixed itself, and nobody can tell the bridge came back."""
-        self.mod.waiting_for_human = lambda room, identity: None
+        self.waiting(None)
         self.quiet(self.mod.pump_out, self.config, FakeSlack())
-        self.mod.waiting_for_human = lambda room, identity: []
+        self.waiting()
         _, text = self.quiet(self.mod.pump_out, self.config, FakeSlack())
         self.assertIn("reading #human again", text)
 
     def test_a_working_read_is_silent(self):
-        self.mod.waiting_for_human = lambda room, identity: []
+        self.waiting()
         _, text = self.quiet(self.mod.pump_out, self.config, FakeSlack())
         self.assertEqual(text, "")
 

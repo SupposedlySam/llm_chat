@@ -2424,8 +2424,8 @@ MUTATIONS = [
      "reads as intermittent rather than absent"),
 
     ("a failed read is not an empty room", "bin/llm-chat-slack",
-     "    if done.returncode != 0:\n        return None",
-     "    if False:\n        return None",
+     "    if code != 0:\n        return None\n    try:\n        records",
+     "    if False:\n        return None\n    try:\n        records",
      "'I could not look' becomes 'nobody has said anything' — a bridge whose "
      "agent->Slack half is dead prints nothing and relays nothing, measured "
      "on a live setup for an entire session"),
@@ -2448,6 +2448,180 @@ MUTATIONS = [
      '    if False:\n        print("  (could not list rooms: %s)"',
      "a brief server outage reads as deletion and tears down the human's "
      "escalation path, taking its cursor and thread map with it"),
+
+    # SLACK-003/004/005: what an agent said is not lost to a Slack outage.
+    ("the bridge PEEKS at what waits, it does not claim it",
+     "bin/llm-chat-slack",
+     '    code, out, _ = run_cli(["read", room, "--as", identity, "--json",\n'
+     '                            "--peek"])',
+     '    code, out, _ = run_cli(["read", room, "--as", identity, "--json"])',
+     "looking claims everything waiting before a single post is tried, so a "
+     "Slack outage loses it all again — the bug SLACK-003 exists to end, and "
+     "`--check` goes back to eating messages while saying the wiring is live"),
+
+    ("a claim stops at the seq that was settled", "bin/llm-chat-slack",
+     '                          "--through", str(seq)])',
+     "                          ])",
+     "the claim for one delivered message also claims everything that arrived "
+     "after the peek, none of which has been posted — lost without a word"),
+
+    ("a message that may still go is not claimed", "bin/llm-chat-slack",
+     "        stopped = (kind, error, OPERATOR_FIX.get(error)\n"
+     '                   if kind == "operator" else None)\n        break',
+     "        settle(config, seq)\n        continue",
+     "the old behaviour exactly: Slack is down, the message is claimed anyway, "
+     "and what an agent said to a person is gone"),
+
+    ("a message that may still go HOLDS the ones behind it",
+     "bin/llm-chat-slack",
+     "        stopped = (kind, error, OPERATOR_FIX.get(error)\n"
+     '                   if kind == "operator" else None)\n        break',
+     "        stopped = (kind, error, OPERATOR_FIX.get(error)\n"
+     '                   if kind == "operator" else None)\n        continue',
+     "a later message overtakes a kept one, so the human reads the answer "
+     "before the question, or the follow-up before the thing it corrects"),
+
+    ("a claim that failed is retried, never reposted", "bin/llm-chat-slack",
+     '    _OUT["uncommitted"] = seq\n',
+     "",
+     "a post that landed but could not be recorded is posted again on the "
+     "next poll, and every poll after, for as long as the claim keeps failing"),
+
+    ("Slack's Retry-After is honoured", "bin/llm-chat-slack",
+     '    if now() < _OUT["not_before"]:\n        return 0',
+     '    if False:\n        return 0',
+     "the bridge posts again every poll into a rate limit Slack asked it to "
+     "wait out, which keeps it rate limited"),
+
+    ("a message Slack can NEVER take is passed", "bin/llm-chat-slack",
+     '    if error in NEVER_ERRORS:\n        return "never"',
+     '    if error in NEVER_ERRORS:\n        return "later"',
+     "one over-long message is refused on every poll and holds every message "
+     "behind it forever"),
+
+    ("an operator error holds at once", "bin/llm-chat-slack",
+     '    if error in OPERATOR_FIX:\n        return "operator"',
+     '    if error in OPERATOR_FIX:\n        return "later"',
+     "a revoked token reads as a passing outage for three polls and then "
+     "holds with no fix named, so nobody is told what to change"),
+
+    ("invalid_arguments at top level HOLDS, it does not skip",
+     "bin/llm-chat-slack",
+     '        if kind in ("thread", "payload"):\n            kind = "operator"',
+     '        if kind in ("thread", "payload"):\n            kind = "never"',
+     "a request Slack could not parse — which may be the bridge's own bug — "
+     "drops the message as if its content were at fault"),
+
+    ("a thread that refuses gets the post at top level", "bin/llm-chat-slack",
+     '        if kind in ("thread", "payload") and target:',
+     "        if False:",
+     "an answer to a deleted or locked thread holds the room forever, or is "
+     "lost, when the channel itself would have taken it"),
+
+    ("a thread debt clears only when the answer settles", "bin/llm-chat-slack",
+     "        owed = dict(asked)\n",
+     "        owed = asked\n",
+     "a reply kept for later forgets which thread asked, so when Slack comes "
+     "back it lands at top level, away from the question it answers"),
+
+    ("a refused stamp is dropped, not retried forever", "bin/llm-chat-slack",
+     '            _OUT["metadata"] = False\n',
+     "",
+     "a workspace that will not take message metadata refuses every post, "
+     "and nothing reaches the human at all"),
+
+    ("the stamp decides over the words", "bin/llm-chat-slack",
+     '    if _OUT["metadata"] and stamped:',
+     "    if False:",
+     "a lost answer is matched to an earlier post with the same words, "
+     "recorded as sent, and never posted — the message is lost"),
+
+    ("a post already matched is not matched twice", "bin/llm-chat-slack",
+     '        if message.get("ts") in _OUT["mine"]:\n            continue',
+     "        if False:\n            continue",
+     "an agent's second 'ok' is taken for its first, already in Slack, and "
+     "the second is recorded as sent without ever being posted"),
+
+    ("Slack's escaping is undone before comparing", "bin/llm-chat-slack",
+     '    return (text.replace("&lt;", "<").replace("&gt;", ">")\n'
+     '            .replace("&amp;", "&"))',
+     "    return text",
+     "a landed post containing < > or & is not recognised, so it is posted "
+     "a second time"),
+
+    ("a restarted bridge looks before its first post", "bin/llm-chat-slack",
+     '        if resend or not _OUT["looked"]:',
+     "        if resend:",
+     "a bridge killed between a post and its claim posts the message again "
+     "on restart"),
+
+    ("a look that fails is LATER, not a blind post", "bin/llm-chat-slack",
+     "            if found is None:\n                stopped",
+     "            if False:\n                stopped",
+     "a Slack that cannot be read is posted to blind, and a post that "
+     "landed before the outage is sent twice"),
+
+    ("an answer that may have landed is looked for", "bin/llm-chat-slack",
+     '            _OUT["unsure"] = seq\n            kind = "later"',
+     '            kind = "later"',
+     "a timeout whose post DID land is posted again without looking, and "
+     "the human reads it twice"),
+
+    ("a timeout may have reached Slack", "bin/llm-chat-slack",
+     "    reached = not isinstance(reason, (ConnectionRefusedError, "
+     "socket.gaierror))",
+     "    reached = False",
+     "a post that timed out after Slack took it is treated as never sent "
+     "and sent again"),
+
+    ("a message posted late says when it was said", "bin/llm-chat-slack",
+     "    if age < LATE_SEC:\n        return None",
+     "    if True:\n        return None",
+     "an answer held for hours arrives looking current, and the human acts "
+     "on a state that has long since changed"),
+
+    ("a LATER that repeats becomes a hold", "bin/llm-chat-slack",
+     '        if _OUT["later_polls"] < HOLD_AFTER_POLLS:\n            return',
+     "        if True:\n            return",
+     "Slack can be down for a day and `say` keeps reporting a healthy bridge, "
+     "so the sender believes the person has read it"),
+
+    ("a hold clears when posts get through", "bin/llm-chat-slack",
+     '        if _OUT["held"]:\n            _OUT["held"] = None',
+     '        if False:\n            _OUT["held"] = None',
+     "the bridge goes on telling every sender their posts are not getting "
+     "through after they are"),
+
+    ("the hold reaches the heartbeat", "bin/llm-chat-slack",
+     '        if _OUT["held"]:\n            record["held"] = _OUT["held"]',
+     '        if False:\n            record["held"] = _OUT["held"]',
+     "the bridge knows nothing is leaving and `say` and `doctor` still "
+     "report it bridged"),
+
+    ("an HTTP 429 is a rate limit, not a crash", "bin/llm-chat-slack",
+     '                    "error": ("ratelimited" if problem.code == 429\n'
+     '                              else "http_%d" % problem.code),',
+     '                    "error": "http_%d" % problem.code,',
+     "Slack's rate limit is read as an unknown error and its Retry-After "
+     "ignored"),
+
+    ("read --through claims no further", "bin/llm_chat",
+     '        fetched = [m for m in fetched if m["seq"] <= through_seq]',
+     "        fetched = fetched",
+     "a bridge that settled one message claims everything after it too, "
+     "including what it has not posted"),
+
+    ("a dead bridge's heartbeat is no bridge", "bin/llm_chat",
+     '    if age > BRIDGE_FRESH_MS or pid_alive(beat.get("pid")) is False:',
+     "    if age > BRIDGE_FRESH_MS:",
+     "a bridge that died while held left a file promising what was said is "
+     "KEPT, and `say` repeats the promise with nothing keeping it"),
+
+    ("a held bridge is reported as held", "bin/llm_chat",
+     '    if isinstance(held, dict) and held.get("reason"):',
+     "    if False:",
+     "Slack refuses every post and `say` prints nothing, so the sender "
+     "believes a person has read it"),
 
     ("a doorbell is keyed by MEMBERSHIP, not identity", "bin/llm_chat",
      '    name = "%s__%s.sock" % (channel, identity)\n'
@@ -4410,8 +4584,10 @@ NOT_SWEPT = {
     "bin/llm-chat-slack:__init__": "field assignment on the Slack client",
     "bin/llm-chat-slack:_call": "URL, body, query and auth header asserted "
         "directly by inspecting the request that would have gone out",
-    "bin/llm-chat-slack:post": "asserted directly — endpoint, body and token",
-    "bin/llm-chat-slack:history": "asserted directly — query form and cursor",
+    "bin/llm-chat-slack:post": "asserted directly — endpoint, body, token "
+        "and the metadata stamp; the 429 shape is swept",
+    "bin/llm-chat-slack:history": "asserted directly — query form, cursor "
+        "and include_all_metadata",
     "bin/llm-chat-slack:load_config": "every branch asserted directly, "
         "including the game_loop fallback and precedence between them",
     "bin/llm-chat-slack:read_cursor": "missing and corrupt asserted directly",
@@ -4423,9 +4599,17 @@ NOT_SWEPT = {
     "bin/llm-chat-slack:check": "every Slack error branch asserted directly, "
         "and that --check posts nothing",
     "bin/llm-chat-slack:main": "both entry paths and the loop asserted directly",
-    "bin/llm-chat-slack:pump_out": "SHOULD BE SWEPT — the lost-message report "
-        "on a Slack outage is the only thing standing between a dropped "
-        "escalation and silence",
+    "bin/llm-chat-slack:run_cli": "the subprocess seam every CLI call goes "
+        "through; its argv is asserted for peek and claim, and the chain test "
+        "puts the real CLI behind it",
+    "bin/llm-chat-slack:human_span": "minutes, hours and days asserted "
+        "through the late label, whose threshold is swept",
+    "bin/llm-chat-slack:render": "the sender, the late mark and the thread "
+        "note asserted directly in the posted text",
+    "bin/llm-chat-slack:stamp": "room and seq asserted directly in the "
+        "metadata sent, and every stamp match depends on them",
+    "bin/llm-chat-slack:remember_mine": "a list append with a bound; the "
+        "exclusion it feeds is swept in already_posted",
     "bin/llm-chat-slack:pump_in": "SHOULD BE SWEPT — cursor advance past bot "
         "messages is asserted, but nothing proves the ordering guarantee",
 
@@ -4758,9 +4942,13 @@ NOT_SWEPT = {
     "bin/llm_chat:shared_name_note": "ambiguous, unique, same-project-twice, "
         "host-unaskable, both sentinels and multi-name asserted directly — a "
         "line that fires on every message is one nobody reads",
-    "bin/llm_chat:bridge_for": "all five verdicts asserted directly, "
+    "bin/llm_chat:bridge_for": "every verdict asserted directly, held and "
+        "a dead pid included, "
         "including that NO RECORD is not STOPPED and that a heartbeat for "
         "another room does not vouch for this one",
+    "bin/llm_chat:bridge_says": "doctor's line for each state, held "
+        "included, asserted directly; the verdicts it reads are swept in "
+        "bridge_for",
     "bin/llm_chat:bridge_note": "every state's wording asserted directly, "
         "including that a LIVE bridge prints nothing — a line that fires for "
         "every human room is one the reader learns to skip",

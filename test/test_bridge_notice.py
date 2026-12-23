@@ -195,6 +195,86 @@ class BridgeNoteTest(BridgeVerdictTest):
         self.assertIn("not proof of absence", note)
 
 
+class HeldBridgeTest(BridgeVerdictTest):
+    """SLACK-004. A bridge that is running but cannot get posts into Slack
+    says so in its heartbeat, and `say` and `doctor` must pass it on: the
+    sender's words are KEPT and will go when it clears, so resending them
+    would make them arrive twice."""
+
+    HOLD = {"reason": "invalid_auth", "kind": "operator",
+            "fix": "replace the bot token in .llm_chat/slack.json",
+            "since": 0, "waiting": 3}
+
+    def beat_with(self, ago_ms=0, **extra):
+        record = {"room": "acme_human", "at": cli.now_ms() - ago_ms}
+        record.update(extra)
+        with open(cli.BRIDGE_ALIVE, "w") as f:
+            json.dump(record, f)
+
+    def test_a_LIVE_bridge_that_is_HELD_is_its_own_verdict(self):
+        self.configure("acme_human")
+        self.beat_with(pid=os.getpid(), held=self.HOLD)
+        state, detail = cli.bridge_for("acme_human")
+        self.assertEqual(state, "held")
+        self.assertEqual(detail["reason"], "invalid_auth")
+        self.assertIn("age", detail)
+
+    def test_a_beat_from_a_DEAD_process_is_stale_however_fresh(self):
+        """Condition 4: a held heartbeat from a dead bridge is no bridge.
+        Nothing is keeping anything; the file is just what it left behind."""
+        self.configure("acme_human")
+        self.beat_with(pid=2 ** 22 + 12345, held=self.HOLD)
+        real = cli.pid_alive
+        cli.pid_alive = lambda pid: False
+        self.addCleanup(lambda: setattr(cli, "pid_alive", real))
+        self.assertEqual(cli.bridge_for("acme_human")[0], "stale")
+        self.assertIn("STOPPED CHECKING IN", cli.bridge_note("acme_human"))
+
+    def test_a_pid_that_CANNOT_BE_JUDGED_is_not_death(self):
+        """pid_alive answers None for a pid it cannot judge; only a provable
+        False is death, the rule the hub bridge already follows."""
+        self.configure("acme_human")
+        self.beat_with(pid=os.getpid())
+        real = cli.pid_alive
+        cli.pid_alive = lambda pid: None
+        self.addCleanup(lambda: setattr(cli, "pid_alive", real))
+        self.assertEqual(cli.bridge_for("acme_human")[0], "live")
+
+    def test_an_OLD_beat_is_stale_even_if_it_was_held(self):
+        self.configure("acme_human")
+        self.beat_with(ago_ms=cli.BRIDGE_FRESH_MS + 60000, held=self.HOLD)
+        self.assertEqual(cli.bridge_for("acme_human")[0], "stale")
+
+    def test_the_HELD_line_says_KEPT_why_what_to_fix_and_not_to_resend(self):
+        self.configure("acme_human")
+        self.beat_with(pid=os.getpid(), held=self.HOLD)
+        note = cli.bridge_note("acme_human")
+        self.assertIn("NOT GETTING THROUGH", note)
+        self.assertIn("invalid_auth", note)
+        self.assertIn("KEPT", note)
+        self.assertIn("do not send it again", note)
+        self.assertIn("replace the bot token", note)
+
+    def test_a_hold_WITHOUT_an_operator_fix_still_says_kept(self):
+        """Slack being down has nothing for anyone to fix here; the line
+        must not invent a remedy."""
+        self.configure("acme_human")
+        hold = dict(self.HOLD, reason="Slack did not answer", kind="later",
+                    fix=None)
+        self.beat_with(pid=os.getpid(), held=hold)
+        note = cli.bridge_note("acme_human")
+        self.assertIn("KEPT", note)
+        self.assertNotIn("to fix", note)
+
+    def test_doctor_names_a_HELD_bridge(self):
+        self.configure("acme_human")
+        self.beat_with(pid=os.getpid(), held=self.HOLD)
+        says = cli.bridge_says("acme_human")
+        self.assertIn("NOT GETTING THROUGH", says)
+        self.assertIn("invalid_auth", says)
+        self.assertIn("KEPT", says)
+
+
 class AgeWordingTest(unittest.TestCase):
     """Minutes, hours, days. A duration a person reads on a phone.
 

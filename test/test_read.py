@@ -51,6 +51,55 @@ class ReadTest(unittest.TestCase):
         for seq in range(1, count + 1):
             self.fake.message("room", seq, "them", "message %d" % seq)
 
+    # ── --through: claim exactly what you handled (READ-012) ────────────────
+    # The Slack bridge peeks, posts one message, and claims only that one. A
+    # plain read after the post would also claim whatever landed meanwhile,
+    # unposted: the loss SLACK-003 removes, in a smaller window.
+
+    def test_THROUGH_CLAIMS_UP_TO_ITS_BOUND_AND_NO_FURTHER(self):
+        self.stocked(count=10, seen=2)
+        self.read(through_seq=5, as_json=True)
+        self.assertEqual(
+            self.fake.get_membership("room", "me")["seen_seq"], 5)
+
+    def test_THROUGH_SHOWS_ONLY_WHAT_IT_CLAIMS(self):
+        """What it prints is what it claimed: a consumer that handled #5
+        must not be shown #6 as consumed."""
+        self.stocked(count=10, seen=2)
+        got, _ = self.read(through_seq=5, as_json=True)
+        self.assertEqual([m["seq"] for m in got], [3, 4, 5])
+
+    def test_what_is_PAST_the_bound_is_still_waiting(self):
+        self.stocked(count=10, seen=2)
+        self.read(through_seq=5, as_json=True)
+        got, _ = self.read(as_json=True, peek=True)
+        self.assertEqual([m["seq"] for m in got], [6, 7, 8, 9, 10])
+
+    def test_THROUGH_BELOW_THE_CURSOR_NEVER_REWINDS_IT(self):
+        self.stocked(count=10, seen=8)
+        self.read(through_seq=3, as_json=True)
+        self.assertEqual(
+            self.fake.get_membership("room", "me")["seen_seq"], 8)
+
+    def test_THROUGH_with_PEEK_claims_nothing(self):
+        self.stocked(count=10, seen=2)
+        self.read(through_seq=5, peek=True)
+        self.assertEqual(
+            self.fake.get_membership("room", "me")["seen_seq"], 2)
+
+    def test_THROUGH_is_reachable_as_a_flag(self):
+        self.stocked(count=10, seen=2)
+        argv = sys.argv
+        sys.argv = ["llm_chat", "--server", "http://127.0.0.1:1", "read",
+                    "room", "--as", "me", "--json", "--through", "4"]
+        try:
+            with redirect_stdout(io.StringIO()):
+                cli.main()
+        finally:
+            sys.argv = argv
+        self.assertEqual(
+            self.fake.get_membership("room", "me")["seen_seq"], 4)
+
     def test_SINCE_FETCHES_ONLY_WHAT_IT_WAS_POINTED_AT(self):
         """`since` had two reachable values — your cursor, or ZERO — and
         nothing between, while the server-side `seq > since` bound could

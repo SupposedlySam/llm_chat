@@ -51,6 +51,7 @@ working channel and discover afterwards what was in it.
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -126,6 +127,39 @@ RECHECK_SEC = 30
 # global is the honest scope for it.
 _READ_STATE = {"broken": False}
 
+# THE OUTBOUND HALF'S MEMORY, for this process only (SLACK-003..005).
+#
+#   uncommitted  a seq that reached Slack but whose claim failed: claim it
+#                again before anything else, and never post it again
+#   unsure       a seq whose post may have landed: look in Slack before
+#                posting it again
+#   looked       whether this process has looked in Slack yet. The first
+#                post after a start looks first, because a bridge that died
+#                between a post and its claim left no other trace
+#   mine         ts of posts this process made or found, so a text match
+#                never takes one of them for a different message
+#   not_before   honour Slack's Retry-After
+#   held         why nothing is leaving, once it is a hold (beat() writes it)
+#   later_polls  consecutive polls that ended on a LATER
+#   metadata     whether relays carry the room/seq stamp
+_OUT = {"uncommitted": None, "unsure": None, "looked": False, "mine": [],
+        "not_before": 0, "held": None, "later_polls": 0, "wedged_polls": 0,
+        "metadata": True}
+
+# The stamp each relay carries: Slack message metadata, matched on room and
+# seq when the bridge has to find out whether a post landed.
+META_TYPE = "llm_chat_relay"
+# A message posted this long after it was said is marked "(said 3 h ago)".
+LATE_SEC = 600
+# How far before a message was said the look starts. Slack's clock and this
+# machine's differ, and the post is timed by Slack.
+LOOK_SKEW_SEC = 300
+# Consecutive LATER polls before "Slack is slow" becomes "nothing is leaving".
+HOLD_AFTER_POLLS = 3
+# While held, the bridge log repeats the hold every this many polls.
+WEDGE_REPORT_EVERY = 10
+MAX_MINE = 500
+
 DEFAULT_POLL_SEC = 10
 
 
@@ -173,8 +207,18 @@ class Slack:
         with urllib.request.urlopen(request, timeout=15) as response:
             return json.loads(response.read().decode())
 
-    def post(self, text, thread_ts=None):
+    def post(self, text, thread_ts=None, metadata=None):
         """Post, into a thread when this is an ANSWER to one.
+
+        `metadata` is Slack's message metadata, `{"event_type", "event_payload"}`.
+        The bridge stamps each relay with the room and seq it came from, so
+        after an answer that got lost it can find out whether the post landed
+        by matching the stamp rather than the text (see `already_posted`).
+
+        AN HTTP ERROR IS AN ANSWER, NOT A CRASH. urllib raises on 429 and on
+        5xx, and Slack rate-limits with HTTP 429 plus a `Retry-After` header.
+        Returning it in the same shape as a refusal lets one place decide what
+        each one means for the message (`classify`).
 
         Without `thread_ts` every relay is a new root, so a human who asked in
         a thread — the documented way to reach one agent — watches that thread
@@ -186,15 +230,27 @@ class Slack:
         body = {"channel": self.channel, "text": text}
         if thread_ts:
             body["thread_ts"] = thread_ts
-        return self._call("chat.postMessage", body=body)
+        if metadata:
+            body["metadata"] = metadata
+        try:
+            return self._call("chat.postMessage", body=body)
+        except urllib.error.HTTPError as problem:
+            headers = problem.headers or {}
+            return {"ok": False,
+                    "error": ("ratelimited" if problem.code == 429
+                              else "http_%d" % problem.code),
+                    "http_status": problem.code,
+                    "retry_after": headers.get("Retry-After")}
 
-    def history(self, oldest=None):
+    def history(self, oldest=None, include_metadata=False):
         params = {"channel": self.channel, "limit": 50}
         if oldest:
             params["oldest"] = oldest
+        if include_metadata:
+            params["include_all_metadata"] = "true"
         return self._call("conversations.history", params=params)
 
-    def replies(self, ts):
+    def replies(self, ts, include_metadata=False):
         """A thread's messages. THE ONLY WAY TO SEE A THREAD REPLY.
 
         `conversations.history` does not return them — by design, not by
@@ -212,9 +268,10 @@ class Slack:
 
         Needs no scope the bridge does not already have.
         """
-        return self._call("conversations.replies",
-                          params={"channel": self.channel, "ts": ts,
-                                  "limit": 50})
+        params = {"channel": self.channel, "ts": ts, "limit": 50}
+        if include_metadata:
+            params["include_all_metadata"] = "true"
+        return self._call("conversations.replies", params=params)
 
 
 def read_cursor():
@@ -258,12 +315,19 @@ def beat(room):
     Every filesystem failure worth naming is already invisible here by
     design — there is no branch in which this function has anything to say —
     so the honest bound is "nothing this does may propagate".
+
+    `pid` lets a reader tell a bridge that died from one that is quiet, and
+    `held` says why nothing is leaving for Slack (SLACK-004), so `say` and
+    `doctor` can tell the sender their words are kept rather than lost.
     """
     try:
         os.makedirs(os.path.dirname(ALIVE), exist_ok=True)
         tmp = own_tmp(ALIVE)
+        record = {"room": room, "at": int(now() * 1000), "pid": os.getpid()}
+        if _OUT["held"]:
+            record["held"] = _OUT["held"]
         with open(tmp, "w") as f:
-            json.dump({"room": room, "at": int(now() * 1000)}, f)
+            json.dump(record, f)
         os.replace(tmp, ALIVE)
     except Exception:
         pass
@@ -492,21 +556,56 @@ def waiting_for_human(room, identity):
     direction was dead for the entire session while the bridge printed nothing
     at all. On an escalation path that is the worst possible silence — an agent
     posts a question it believes reached a human, and waits.
+
+    IT PEEKS (SLACK-003). `--check` calls this to prove the room is readable,
+    and a consuming read there took whatever was waiting and showed it to
+    nobody: the check that asks "is the wiring live?" lost messages while
+    answering yes.
     """
-    try:
-        done = subprocess.run(
-            [sys.executable, CLI, "read", room, "--as", identity, "--json"],
-            capture_output=True, text=True, timeout=15)
-    except Exception:
-        return None
-    if done.returncode != 0:
-        return None
-    try:
-        records = json.loads((done.stdout or "").strip() or "[]")
-    except ValueError:
+    records = peek_records(room, identity)
+    if records is None:
         return None
     return [(r.get("from"), r.get("text") or "", r.get("thread"))
-            for r in records if isinstance(r, dict) and (r.get("text") or "").strip()]
+            for r in records if (r.get("text") or "").strip()]
+
+
+def run_cli(args, timeout=15):
+    """Run the llm_chat CLI: (exit code or None if it never finished, stdout,
+    stderr). The one place the bridge's reads go through, so a test can put
+    the real CLI behind it in-process."""
+    try:
+        done = subprocess.run([sys.executable, CLI] + list(args),
+                              capture_output=True, text=True, timeout=timeout)
+    except Exception as problem:
+        return None, "", str(problem)
+    return done.returncode, done.stdout or "", done.stderr or ""
+
+
+def peek_records(room, identity):
+    """Everything waiting for the bridge identity, as `read --json` records,
+    WITHOUT claiming any of it. None when it could not look."""
+    code, out, _ = run_cli(["read", room, "--as", identity, "--json",
+                            "--peek"])
+    if code != 0:
+        return None
+    try:
+        records = json.loads(out.strip() or "[]")
+    except ValueError:
+        return None
+    if not isinstance(records, list):
+        return None
+    return [r for r in records if isinstance(r, dict)]
+
+
+def commit(room, identity, seq):
+    """Claim messages up to SEQ and no further: the bridge has settled them.
+
+    `--through` and not a plain read, because a plain read would also claim
+    whatever arrived after the peek, which nobody has posted yet. True only
+    when the CLI said so."""
+    code, _, _ = run_cli(["read", room, "--as", identity, "--json",
+                          "--through", str(seq)])
+    return code == 0
 
 
 # A question for the BRIDGE, not for the room. `@llm_chat list` is answered in
@@ -848,16 +947,333 @@ def is_from_a_human(message):
     return bool(message.get("text"))
 
 
+# ── llm_chat -> Slack: what each answer from chat.postMessage means ─────────
+#
+# Four outcomes for a message, and only the first two let the position pass:
+#
+#   delivered  Slack has it
+#   never      it can never go: an error about that one message's content.
+#              Holding it would wedge everything behind it. Passed, loudly.
+#   later      it may go on a later poll. Kept, and it holds the ones behind
+#              it, because order is part of what was said.
+#   operator   nothing will go until a person fixes something. Kept, held at
+#              once, and the fix is named.
+#
+# An error not listed is LATER. Slack's own reference says "other errors can
+# be returned in the case where the service is down", so an unknown error is
+# no proof the message is bad.
+
+NEVER_ERRORS = frozenset((
+    "no_text", "msg_too_long", "msg_blocks_too_long", "too_many_attachments",
+    "attachment_payload_limit_exceeded", "invalid_blocks",
+    "invalid_blocks_format", "too_many_contact_cards"))
+
+# The thread is the problem, not the message: post it at top level instead.
+THREAD_ERRORS = frozenset((
+    "thread_not_found", "cannot_reply_to_message",
+    "restricted_action_thread_locked", "restricted_action_thread_only_channel",
+    "restricted_action_non_threadable_channel"))
+
+# Slack could not take the request at all. On a threaded post the thread_ts
+# may be what it could not take, so top level is tried first; at top level it
+# is the bridge's request, and a person has to look (never "skip": that would
+# drop a message for what may be the bridge's fault).
+PAYLOAD_ERRORS = frozenset(("invalid_arguments", "invalid_charset"))
+
+# The stamp was refused. Drop it for the rest of this run and post without.
+METADATA_ERRORS = frozenset((
+    "metadata_must_be_sent_from_app", "invalid_metadata_format",
+    "invalid_metadata_schema", "metadata_too_large"))
+
+# The operation may have succeeded before the error: "It's possible some
+# aspect of the operation succeeded before the error was raised" (Slack, on
+# internal_error and fatal_error). Look before posting again.
+UNSURE_ERRORS = frozenset((
+    "internal_error", "fatal_error", "request_timeout", "service_unavailable"))
+
+RATE_ERRORS = frozenset((
+    "ratelimited", "rate_limited", "accesslimited", "message_limit_exceeded"))
+
+_REQUEST_FIX = ("Slack could not parse what the bridge sent. That is a bridge "
+                "bug: report it with the bridge log")
+_TOKEN_FIX = ("put a working bot token in .llm_chat/slack.json and restart "
+              "the bridge")
+_ADMIN_FIX = ("a workspace admin has to let the bot post in this channel")
+OPERATOR_FIX = {
+    "channel_not_found": "check slack.channel in .llm_chat/slack.json",
+    "not_in_channel": "invite the bot to the channel",
+    "is_archived": "unarchive the channel, or bridge another one",
+    "missing_scope": "add the chat:write scope, then REINSTALL the app",
+    "invalid_auth": _TOKEN_FIX, "not_authed": _TOKEN_FIX,
+    "account_inactive": _TOKEN_FIX, "token_revoked": _TOKEN_FIX,
+    "token_expired": _TOKEN_FIX, "not_allowed_token_type": _TOKEN_FIX,
+    "no_permission": _ADMIN_FIX, "team_access_not_granted": _ADMIN_FIX,
+    "access_denied": _ADMIN_FIX, "posting_to_channel_denied": _ADMIN_FIX,
+    "restricted_action": _ADMIN_FIX,
+    "restricted_action_read_only_channel": _ADMIN_FIX,
+    "ekm_access_denied": _ADMIN_FIX, "two_factor_setup_required": _ADMIN_FIX,
+    "org_login_required": _ADMIN_FIX, "enterprise_is_restricted": _ADMIN_FIX,
+    "app_access_restricted": _ADMIN_FIX, "team_not_found": _ADMIN_FIX,
+    "markdown_text_conflict": _REQUEST_FIX, "invalid_arg_name": _REQUEST_FIX,
+    "invalid_array_arg": _REQUEST_FIX, "invalid_form_data": _REQUEST_FIX,
+    "missing_argument": _REQUEST_FIX, "invalid_arguments": _REQUEST_FIX,
+    "invalid_charset": _REQUEST_FIX,
+}
+for _thread_error in THREAD_ERRORS:
+    # Reached only at top level, where a thread error means the channel
+    # itself will not take a root post.
+    OPERATOR_FIX.setdefault(_thread_error, _ADMIN_FIX)
+
+
+def classify(posted):
+    """One place decides what chat.postMessage's answer means for the message:
+    delivered, never, thread, payload, metadata, unsure, operator or later."""
+    if posted.get("ok"):
+        return "delivered"
+    error = posted.get("error") or ""
+    status = posted.get("http_status") or 0
+    if error in NEVER_ERRORS:
+        return "never"
+    if error in THREAD_ERRORS:
+        return "thread"
+    if error in PAYLOAD_ERRORS:
+        return "payload"
+    if error in METADATA_ERRORS:
+        return "metadata"
+    if error in OPERATOR_FIX:
+        return "operator"
+    if error in UNSURE_ERRORS or status >= 500 or posted.get("unsure"):
+        return "unsure"
+    return "later"
+
+
+def exception_answer(problem):
+    """A post that raised, in chat.postMessage's shape. A refused connection
+    or a name that did not resolve never reached Slack; anything else (a
+    timeout above all) may have, so it is UNSURE and gets a look first."""
+    reason = getattr(problem, "reason", problem)
+    reached = not isinstance(reason, (ConnectionRefusedError, socket.gaierror))
+    return {"ok": False, "error": "%s: %s" % (type(problem).__name__, problem),
+            "unsure": reached}
+
+
+def human_span(seconds):
+    if seconds < 3600:
+        return "%d min" % (seconds // 60)
+    if seconds < 86400:
+        return "%d h" % (seconds // 3600)
+    return "%d d" % (seconds // 86400)
+
+
+def said_ago(created_at):
+    """"said 3 h ago" for a message posted LATE_SEC or more after it was said,
+    by the room's own record of when; None otherwise. A human reading an
+    answer from hours ago as current would act on a stale state."""
+    if not created_at:
+        return None
+    age = now() - created_at / 1000.0
+    if age < LATE_SEC:
+        return None
+    return "said %s ago" % human_span(age)
+
+
+def render(sender, line, created_at=None, note=None):
+    marks = [m for m in (said_ago(created_at), note) if m]
+    head = "*%s*" % sender if sender else ""
+    if marks:
+        head = ("%s (%s)" % (head, "; ".join(marks))).strip()
+    return "%s: %s" % (head, line) if head else line
+
+
+def stamp(config, record):
+    return {"event_type": META_TYPE,
+            "event_payload": {"room": config["room"], "seq": record.get("seq")}}
+
+
+def remember_mine(ts):
+    if ts and ts not in _OUT["mine"]:
+        _OUT["mine"].append(ts)
+        del _OUT["mine"][:-MAX_MINE]
+
+
+def unescape(text):
+    """Slack stores < > & as entities; compare in the agent's own words."""
+    return (text.replace("&lt;", "<").replace("&gt;", ">")
+            .replace("&amp;", "&"))
+
+
+def already_posted(config, slack, record, parent):
+    """Is this message in Slack already? Its ts, False, or None for "could
+    not look" (which is LATER: posting blind could post it twice).
+
+    THE STAMP DECIDES WHEN THERE IS ONE. Each relay carries the room and seq
+    it came from as message metadata. If any bot post in the window shows our
+    stamp, the channel demonstrably returns metadata, and only a stamp with
+    this room and seq is this message: another post with the same words is a
+    different message.
+
+    TEXT IS THE FALLBACK, for a run whose stamp was refused or a channel that
+    shows no metadata. A bot post matches if it is this sender's line, and
+    every post this process made or matched is excluded, so a second "ok"
+    from the same agent is not taken for the first. The window starts
+    LOOK_SKEW_SEC before the message was said, because clocks differ.
+    """
+    oldest = None
+    if record.get("created_at"):
+        oldest = "%.6f" % max(0.0, record["created_at"] / 1000.0
+                              - LOOK_SKEW_SEC)
+    try:
+        payload = slack.history(oldest=oldest, include_metadata=True)
+        if not isinstance(payload, dict) or not payload.get("ok"):
+            return None
+        candidates = list(payload.get("messages") or [])
+        if parent:
+            thread = slack.replies(parent, include_metadata=True)
+            if isinstance(thread, dict) and thread.get("ok"):
+                candidates += thread.get("messages") or []
+            # A thread Slack will not show cannot hold the post: a post the
+            # thread refused went to top level, which history covers.
+    except Exception:
+        return None
+    bots = [m for m in candidates
+            if m.get("bot_id") or m.get("subtype") == "bot_message"]
+    stamped = [m for m in bots
+               if (m.get("metadata") or {}).get("event_type") == META_TYPE]
+    if _OUT["metadata"] and stamped:
+        want = {"room": config["room"], "seq": record.get("seq")}
+        for message in stamped:
+            payload = (message.get("metadata") or {}).get("event_payload") or {}
+            if {"room": payload.get("room"), "seq": payload.get("seq")} == want:
+                return message.get("ts") or True
+        return False
+    sender = record.get("from")
+    line = (record.get("text") or "").strip()
+    for message in bots:
+        if message.get("ts") in _OUT["mine"]:
+            continue
+        body = unescape(message.get("text") or "").strip()
+        if sender and not body.startswith("*%s*" % sender):
+            continue
+        if body.endswith(line):
+            return message.get("ts") or True
+    return False
+
+
+def deliver(config, slack, record, parent):
+    """Post one message. (outcome, answer, where) — outcome is delivered,
+    never, later, unsure or operator; `where` is the thread it went to, None
+    for top level."""
+    sender = record.get("from")
+    line = record.get("text") or ""
+    note = None
+    target = parent
+    for _ in range(4):
+        options = {"thread_ts": target}
+        if _OUT["metadata"]:
+            options["metadata"] = stamp(config, record)
+        try:
+            posted = slack.post(render(sender, line, record.get("created_at"),
+                                       note), **options)
+        except Exception as problem:
+            posted = exception_answer(problem)
+        if not isinstance(posted, dict):
+            posted = {"ok": False, "error": "no answer", "unsure": True}
+        kind = classify(posted)
+        if kind == "metadata":
+            _OUT["metadata"] = False
+            print("Slack refused the relay stamp (%s) — posting without it "
+                  "from now on; a lost answer is matched by text instead"
+                  % posted.get("error"), file=sys.stderr)
+            continue
+        if kind in ("thread", "payload") and target:
+            print("Slack refused #%s in thread %s (%s) — posting it at top "
+                  "level" % (record.get("seq"), target, posted.get("error")),
+                  file=sys.stderr)
+            note = "its thread could not take it"
+            target = None
+            continue
+        if kind in ("thread", "payload"):
+            kind = "operator"
+        return kind, posted, target
+    return "later", posted, target
+
+
+def settle(config, seq):
+    """Claim SEQ. On failure the claim is retried at the next poll before
+    anything else, and the message is NOT posted again: it already went."""
+    if commit(config["room"], config["identity"], seq):
+        return True
+    _OUT["uncommitted"] = seq
+    print("could not record #%s as sent — it reached Slack; the next poll "
+          "records it and does not post it again" % seq, file=sys.stderr)
+    return False
+
+
+def account_hold(config, stopped, delivered, waiting):
+    """SLACK-004. A hold is every reason nothing is leaving: an operator error
+    at once, a LATER once it has repeated for HOLD_AFTER_POLLS polls. Said on
+    the transition, repeated every WEDGE_REPORT_EVERY polls, and written to
+    the heartbeat so `say` and `doctor` can tell the sender."""
+    if stopped is None:
+        _OUT["later_polls"] = 0
+        if _OUT["held"]:
+            _OUT["held"] = None
+            print("posts are getting through to Slack again", file=sys.stderr)
+            beat(config["room"])
+        return
+    kind, reason, fix = stopped
+    # "unread" is a LATER whose first occurrence pump_out has already
+    # reported in its own words (CANNOT READ), so it is counted, not said.
+    if kind in ("later", "unread"):
+        _OUT["later_polls"] = 1 if delivered else _OUT["later_polls"] + 1
+        if _OUT["later_polls"] == 1 and not _OUT["held"] and kind == "later":
+            print("Slack did not take the next message yet (%s) — KEPT, it "
+                  "is sent when Slack takes it" % reason, file=sys.stderr)
+        if _OUT["later_polls"] < HOLD_AFTER_POLLS:
+            return
+    held = _OUT["held"]
+    if held and held.get("reason") == reason:
+        held["waiting"] = waiting
+        _OUT["wedged_polls"] += 1
+        if _OUT["wedged_polls"] % WEDGE_REPORT_EVERY == 0:
+            print("still HELD: posts are not getting through to Slack (%s); "
+                  "%s waiting, KEPT" % (reason, waiting), file=sys.stderr)
+        return
+    _OUT["held"] = {"reason": reason, "kind": kind, "fix": fix,
+                    "since": int(now() * 1000), "waiting": waiting}
+    _OUT["wedged_polls"] = 0
+    print("HELD: posts are NOT getting through to Slack (%s). What was said "
+          "is KEPT — %s waiting — and is sent when this clears.%s"
+          % (reason, waiting, "\n  to fix: %s" % fix if fix else ""),
+          file=sys.stderr)
+    beat(config["room"])
+
+
 def pump_out(config, slack):
-    """llm_chat -> Slack. Returns how many were relayed.
+    """llm_chat -> Slack. Returns how many were posted.
+
+    PEEK, POST ONE, CLAIM THAT ONE (SLACK-003). This used to `read`, which
+    claims everything waiting, and then post: a Slack outage or refusal after
+    the read printed "LOST" and the message was gone. Now the position moves
+    only past a message that was delivered or can never be delivered, the
+    rule SLACK-002 applies inbound.
 
     A read that FAILED is reported and returns 0. Reported on the transition
     only: this runs every poll_sec, so printing on each failure would bury the
     first occurrence — the one that says when it started — under hundreds of
     identical lines, and a log nobody can read is the same as no log.
     """
-    lines = waiting_for_human(config["room"], config["identity"])
-    if lines is None:
+    room, identity = config["room"], config["identity"]
+    if now() < _OUT["not_before"]:
+        return 0
+    if _OUT["uncommitted"] is not None:
+        if not commit(room, identity, _OUT["uncommitted"]):
+            account_hold(config, ("later", "cannot record what was sent",
+                                  None), 0, None)
+            return 0
+        _OUT["uncommitted"] = None
+    records = peek_records(room, identity)
+    if records is None:
         if not _READ_STATE["broken"]:
             _READ_STATE["broken"] = True
             print("CANNOT READ #%s as '%s' — the agent->Slack direction is "
@@ -866,55 +1282,101 @@ def pump_out(config, slack):
                   "    llm_chat join %s --as %s"
                   % (config["room"], config["identity"],
                      config["room"], config["identity"]), file=sys.stderr)
+        account_hold(config, ("unread", "cannot read #%s as '%s'"
+                              % (room, identity),
+                              "llm_chat join %s --as %s" % (room, identity)),
+                     0, None)
         return 0
     if _READ_STATE["broken"]:
         _READ_STATE["broken"] = False
         print("reading #%s again" % config["room"], file=sys.stderr)
     asked = read_asked()
-    for sender, line, named in lines:
+    delivered = 0
+    stopped = None
+    for index, record in enumerate(records):
+        seq = record.get("seq")
+        sender = record.get("from")
+        line = record.get("text") or ""
+        waiting = len(records) - index
+        if not line.strip():
+            if not settle(config, seq):
+                break
+            continue
         # THE AGENT'S OWN ANSWER FIRST. `say --thread` is the agent saying
         # which conversation its reply belongs to, and it knows — it read the
         # thread off the message it is answering. Nothing here has to infer it.
         #
         # The inferred parent stays as the fallback for an agent that said
         # nothing, which is every agent written before --thread existed. It
-        # guesses only when unambiguous; see parent_for.
-        parent = named or (parent_for(asked, sender) if sender else None)
-        try:
-            posted = slack.post(("*%s*: %s" % (sender, line)) if sender
-                                else line, thread_ts=parent)
-            # A REFUSAL IS NOT A DELIVERY. `chat.postMessage` answers a bad
-            # thread_ts with {"ok": false, "error": "thread_not_found"} — not
-            # an exception — and this used to read `ok` only to decide whether
-            # to record a root. So a refused post fell through to `relayed`,
-            # the message was already off llm_chat's cursor, and the sender was
-            # told it was sent.
-            #
-            # That is the artifact the reporter objected to and they were
-            # right: a message asserting it was threaded, absent from Slack
-            # entirely, with `say` reporting success. Loud, and it names the
-            # thread, because "which thread" is the only fact that makes it
-            # actionable.
-            if isinstance(posted, dict) and not posted.get("ok"):
-                print("REFUSED by Slack (%s)%s — NOT delivered:\n  %s"
-                      % (posted.get("error") or "no reason given",
-                         " thread=%s" % parent if parent else "",
-                         line), file=sys.stderr)
+        # guesses only when unambiguous; see parent_for. Taken from a COPY of
+        # the debts: they are cleared only once this message is settled, so a
+        # post that is kept for later still goes to the thread that asked.
+        owed = dict(asked)
+        parent = record.get("thread") or (
+            parent_for(owed, sender) if sender else None)
+        resend = _OUT["unsure"] == seq
+        if resend or not _OUT["looked"]:
+            found = already_posted(config, slack, record, parent)
+            if found is None:
+                stopped = ("later", "could not look in Slack for #%s" % seq,
+                           None)
+                break
+            _OUT["looked"] = True
+            if found:
+                print("ALREADY IN SLACK: #%s from %s — recorded, not posted "
+                      "again" % (seq, sender), file=sys.stderr)
+                remember_mine(found if isinstance(found, str) else None)
+                _OUT["unsure"] = None
+                asked = owed
+                if not settle(config, seq):
+                    break
                 continue
-            if isinstance(posted, dict) and posted.get("ok") and not parent:
+        kind, posted, where = deliver(config, slack, record, parent)
+        if kind == "delivered":
+            if resend:
+                print("RESENT #%s from %s after a lost answer — Slack may "
+                      "show it twice" % (seq, sender), file=sys.stderr)
+            _OUT["unsure"] = None
+            remember_mine(posted.get("ts"))
+            # A root post is a thread a human can answer in; record whose.
+            if not where:
                 remember_thread(posted.get("ts"), sender)
-        except Exception as problem:
-            # The message is already consumed from llm_chat's cursor at this
-            # point, so a Slack failure loses it. Say so loudly rather than
-            # dropping it silently — silence from a bridge is indistinguishable
-            # from nobody having said anything.
-            print("LOST relaying to Slack: %s\n  %s" % (problem, line),
+            asked = owed
+            delivered += 1
+            if not settle(config, seq):
+                break
+            continue
+        error = posted.get("error") or "no reason given"
+        if kind == "never":
+            # A REFUSAL ABOUT THIS ONE MESSAGE IS NOT A DELIVERY, and it says
+            # so loudly — but it is passed, because it would be refused on
+            # every poll and hold everything behind it.
+            print("REFUSED by Slack (%s) — #%s from %s can never be sent, "
+                  "SKIPPED:\n  %s" % (error, seq, sender, line),
                   file=sys.stderr)
-    # Persisted once per pump rather than per message: the debts are only
-    # cleared above, so a crash mid-loop re-answers into the same thread,
-    # which is the harmless direction.
+            asked = owed
+            if not settle(config, seq):
+                break
+            continue
+        if kind == "unsure":
+            _OUT["unsure"] = seq
+            kind = "later"
+        retry = posted.get("retry_after")
+        if retry:
+            try:
+                _OUT["not_before"] = now() + float(retry)
+            except (TypeError, ValueError):
+                pass
+        stopped = (kind, error, OPERATOR_FIX.get(error)
+                   if kind == "operator" else None)
+        break
+    else:
+        waiting = 0
+    # Persisted once per pump rather than per message; only settled
+    # messages cleared a debt.
     write_asked(asked)
-    return len(lines)
+    account_hold(config, stopped, delivered, waiting if stopped else 0)
+    return delivered
 
 
 def pump_in(config, slack):
