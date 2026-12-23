@@ -447,6 +447,86 @@ MUTATIONS = [
      'if False:',
      "join reports success into a room that cannot be spoken in"),
 
+    # ── the room lock (SAY-009, SAY-014, NAME-002, STORE-004) ──────────────
+    ("a message is numbered and stored under the room's lock", "bin/llm_chat",
+     "    with room_lock(server, name):\n"
+     "        chan = refuse_unsendable(name, get_channel(server, name))",
+     "    with contextlib.nullcontext():\n"
+     "        chan = refuse_unsendable(name, get_channel(server, name))",
+     "two members speaking at once both take count + 1, and a reader whose "
+     "cursor moved to the first #N never receives the second (SAY-009)"),
+
+    ("the next number counts the messages stored past the count",
+     "bin/llm_chat",
+     '        top = max([count] + [m["seq"] for m in past])',
+     "        top = count",
+     "a sender that died between its message and its count leaves the count "
+     "one behind, and the next send repeats its number with nobody racing "
+     "(SAY-014)"),
+
+    ("the room's row is read again inside the lock", "bin/llm_chat",
+     "        chan = refuse_unsendable(name, get_channel(server, name))\n"
+     '        count = chan.get("message_count", 0)',
+     '        count = chan.get("message_count", 0)',
+     "a send that waited while its room was deleted and reopened numbers "
+     "from the old room's count and moves a row that is gone, so the new "
+     "room's first message is #2 and its count stays 0 (SAY-014)"),
+
+    ("the room lock is exclusive", "bin/llm_chat",
+     "                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+     "                state = LOCK_HELD",
+     "                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)\n"
+     "                state = LOCK_HELD",
+     "every holder of a shared lock believes it is alone, so the room, "
+     "joined and read locks all stop serialising anything"),
+
+    ("open checks the name again under the lock", "bin/llm_chat",
+     "        with room_lock(server, name):\n"
+     "            chan = get_channel(server, name)\n",
+     "        with room_lock(server, name):\n",
+     "two opens of one name at once each saw no room before the lock, and "
+     "each creates one (NAME-002)"),
+
+    ("a join of a room that exists takes no lock", "bin/llm_chat",
+     "    created_here = False\n    if chan is None:\n",
+     "    created_here = False\n    if True:\n",
+     "every join waits on the room's lock, behind any send, for a room "
+     "nobody is creating (STORE-004)"),
+
+    ("the room lock lives beside the machine store", "bin/llm_chat",
+     '    return os.path.join(os.path.dirname(machine_store(0)), "room-locks",',
+     '    return os.path.join(tempfile.gettempdir(), "room-locks",',
+     "senders with different TMPDIRs (a sandbox, a launchd job, a Claude "
+     "Code session) each lock their own file and race as if unlocked "
+     "(STORE-004)"),
+
+    ("a room lock held too long refuses with exit 3", "bin/llm_chat",
+     "        if state == LOCK_TIMED_OUT:",
+     "        if False:",
+     "a send that could not get the lock goes ahead unserialised, so a "
+     "wedged holder brings back the duplicate numbers (STORE-004)"),
+
+    ("say refuses a closed room", "bin/llm_chat",
+     '    if chan.get("closed"):\n'
+     '        raise SystemExit(f"{name} is closed — "',
+     '    if False:\n'
+     '        raise SystemExit(f"{name} is closed — "',
+     "a message goes into a room that was closed, before the lock and "
+     "inside it alike (SAY-006)"),
+
+    ("a room that already holds its cap refuses the next message",
+     "bin/llm_chat",
+     "    if count >= cap:\n        update(server, \"channels\"",
+     "    if count > cap:\n        update(server, \"channels\"",
+     "a room at its cap takes one message more than it allows before it "
+     "closes (CAP-001)"),
+
+    ("an unusable room lock is said on stderr", "bin/llm_chat",
+     "        if state == LOCK_UNAVAILABLE:",
+     "        if False:",
+     "a send that could not make its lock goes out unserialised and says "
+     "nothing, so a duplicate number has no trail (STORE-004)"),
+
     ("a host row with no process to check is not proof of life (#37)",
      "bin/llm_chat",
      '    return not session.get("llm_chat_unchecked")',

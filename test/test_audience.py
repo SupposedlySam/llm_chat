@@ -1106,19 +1106,30 @@ class WhatOneSendCostsTest(unittest.TestCase):
                     "machine" % (label, tally.get(("memberships", "list"))))
 
     def test_the_TOTAL_cost_of_a_send_is_pinned(self):
-        """Four: channels/list, memberships/list, messages/create, and the
+        """Six: channels/list, memberships/list, then under the room's lock a
+        second channels/list and a messages/list, messages/create, and the
         channels/update that advances message_count.
 
-        The last one is worth naming because it is a SECOND write, and it is
+        The update is worth naming because it is a SECOND write, and it is
         the one a reader counting "one message, one create" misses — it was
         missing from the report that prompted this, which had the send at five
         requests rather than six because it never sampled that bucket.
+
+        RAISED FROM FOUR by the room lock (SAY-009, SAY-014), both reads on
+        purpose and neither a write. The channel row is read again inside the
+        lock because a room deleted and reopened while the send waited has a
+        new id. And the messages past `message_count` are listed because a
+        sender that died between its two writes left the count one behind;
+        normally that list is empty. Both buckets are reads, which zonai does
+        not limit, so neither spends the shared write budget.
         """
         for audience, label in ((None, "bare"), ("bob", "--to")):
             with self.subTest(send=label):
                 tally, total = self.cost(audience)
-                self.assertEqual(total, 4, "a %s send made %d requests: %r"
+                self.assertEqual(total, 6, "a %s send made %d requests: %r"
                                  % (label, total, tally))
+                self.assertEqual(tally.get(("channels", "list")), 2)
+                self.assertEqual(tally.get(("messages", "list")), 1)
 
     def test_a_send_writes_TWICE_and_the_second_is_not_the_message(self):
         """Pinned separately so the count above cannot be satisfied by

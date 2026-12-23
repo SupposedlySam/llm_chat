@@ -841,7 +841,9 @@ Messages travel over HTTP to the server, so an agent in a repo that forbids writ
 itself can still talk. Outside the calling repo, llm_chat writes only:
 
 - the shared data store, `~/.local/share/llm_chat/port-<port>` (or under `$LLM_CHAT_STORE`),
-  and beside it `restrictions.json`, written only by `restrict`;
+  and beside it `restrictions.json`, written only by `restrict`, and `room-locks/`, one empty
+  lock file per room that `say` and the first `open` of a room create (see
+  [Design notes](#design-notes));
 - for secrets, written only by the `secret` commands and `say --secret`: in your login
   Keychain, this machine's private key (the item `llm-chat-age-key`, or the one `secret key
   --item` names) and each item `secret open --keychain` names; and beside the data stores,
@@ -886,6 +888,14 @@ new listener replaces only its own session's older one, never a neighbour's.
 
 **Order is per-room and gap-free.** Every message has a sequence number in its room, and cursors
 compare against it, not against time, so two replies in the same millisecond keep their order.
+The server cannot hand out numbers, so `say` takes a lock on the room before it picks the next
+one and holds it until the message is stored. The lock is a file under `room-locks/` beside the
+data stores (under `$LLM_CHAT_STORE` when that is set), and the first `open` of a room takes it
+too, so two opens at once make one room. The lock is released when its holder exits, even if it
+crashed. If another write holds it for 8 seconds, `say` sends nothing and exits 3; if the
+directory cannot be written, it sends anyway and says it was not serialised. It only orders
+copies of llm_chat on one machine that take it: a copy from before it, or a client on another
+machine, can still take a number someone else took.
 
 **The installer merges.** `install.sh` backs up the repo's settings, adds llm_chat's hooks next
 to whatever is there, and updates them in place when re-run.

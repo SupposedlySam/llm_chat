@@ -1771,8 +1771,9 @@ EXIT_CODE_HELP = """exit codes — for a caller deciding whether to retry:
   2  usage error (argparse). Also `owed`'s COULD NOT LOOK — those two share a
      code and are told apart by the payload: `owed --json` prints one, a usage
      error prints nothing on stdout.
-  3  THROTTLED. The server asked you to wait and the request was NOT applied.
-     Retry the same command after a pause.
+  3  THROTTLED. The server asked you to wait, or another write to the room
+     held its lock, and the request was NOT applied. Retry the same command
+     after a pause.
   4  INDETERMINATE. Something landed and something did not, and this program
      cannot say which. Do NOT blindly retry — `open` is two writes, and a
      second `open` succeeds while silently discarding the topic and briefing
@@ -2054,24 +2055,56 @@ def joined_lock(path, timeout=10.0):
     the race this closes, and the race needs a second writer inside the same
     10 seconds to matter.
     """
-    lock = path + ".lock"
-    fd = None
+    with flocked(path + ".lock", timeout):
+        yield
+
+
+LOCK_HELD, LOCK_TIMED_OUT, LOCK_UNAVAILABLE = "held", "timed out", "unavailable"
+
+
+@contextlib.contextmanager
+def flocked(path, timeout):
+    """Hold an exclusive `flock` on `path` for the body. Yields how it went.
+
+    ONE copy of this, shared by joined_lock, read_lock and room_lock. They
+    were three copies of the same loop, and a fix to one would not have
+    reached the others.
+
+    Yields LOCK_HELD; LOCK_TIMED_OUT when another holder kept it past
+    `timeout`; or LOCK_UNAVAILABLE when the file could not be created or
+    opened at all. The body runs in all three cases, so each CALLER decides
+    whether to fail open or closed. joined_lock and read_lock fail open;
+    room_lock refuses on a timeout, because the timeout means it knows a
+    second writer is there.
+
+    `flock`, so a holder that dies releases it: nothing goes stale, and
+    nothing needs stealing.
+
+    NEVER UNLINK A LOCK FILE, and that includes `delete` removing a room. A
+    waiter is blocked on the file it OPENED. Unlink the path and the next
+    caller creates a new file and locks THAT, while the waiter goes on to lock
+    the old one. Then two holders each believe they are alone, so the lock
+    is split. A lock file is a few bytes, so they stay for good.
+    """
+    fd, state = None, LOCK_UNAVAILABLE
     try:
-        os.makedirs(os.path.dirname(lock), exist_ok=True)
-        fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o644)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
         deadline = time.time() + timeout
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                state = LOCK_HELD
                 break
             except OSError:
                 if time.time() >= deadline:
+                    state = LOCK_TIMED_OUT
                     break
                 time.sleep(0.01)
     except OSError:
         pass
     try:
-        yield
+        yield state
     finally:
         if fd is not None:
             os.close(fd)          # closing the descriptor drops the flock
@@ -2222,35 +2255,79 @@ def read_lock(timeout=5.0):
     delivery is worse than a rare duplicate.
     """
     path = os.path.join(os.path.dirname(joined_path()), "read.lock")
-    fd, held = None, False
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
-        deadline = time.time() + timeout
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                held = True
-                break
-            except OSError:
-                if time.time() >= deadline:
-                    break
-                time.sleep(0.01)
-    except OSError:
-        pass
-    try:
-        yield held
-    finally:
-        if fd is not None:
-            if held:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-            os.close(fd)
+    with flocked(path, timeout) as state:
+        yield state == LOCK_HELD
 
 
 # ── operations ───────────────────────────────────────────────────────────────
+ROOM_LOCK_TIMEOUT = 8.0
+
+
+def room_lock_path(server, name):
+    """The one lock file every writer to (`server`, room `name`) agrees on.
+
+    BESIDE THE MACHINE STORE, NOT IN THE TEMP DIR. Doorbells live under
+    gettempdir(), and a session with a different TMPDIR (a sandboxed shell,
+    for one) hears a different set of them. For a doorbell that costs a late
+    wake. For this lock it would cost a duplicate number and a lost message,
+    so it sits where `restrictions_path` does: a sibling of the per-port
+    stores, which honours LLM_CHAT_STORE.
+
+    KEYED BY PORT FOR A LOOPBACK SERVER, not by its spelling. `localhost:7717`
+    and `127.0.0.1:7717` are one store when the server binds the wildcard, and
+    two keys would be two locks. Two different servers sharing a port's lock
+    only wait for each other, which is harmless; one server split across two
+    locks is the bug. Any other host is hashed, because a URL is not a safe
+    path component.
+
+    Lowercased because names match case-insensitively, and so does the macOS
+    filesystem. NAME_OK makes a name safe as a filename.
+    """
+    server = server or DEFAULT_SERVER
+    host = (urllib.parse.urlparse(server).hostname or "").lower()
+    if host in LOCAL_HOSTS:
+        scope = "port-%d" % port_of(server)
+    else:
+        scope = "host-" + hashlib.sha256(
+            workspace_key(server).encode()).hexdigest()[:16]
+    return os.path.join(os.path.dirname(machine_store(0)), "room-locks",
+                        scope, name.lower() + ".lock")
+
+
+@contextlib.contextmanager
+def room_lock(server, name):
+    """Serialise the writes that must not interleave in one room.
+
+    `say` reads the next number, creates the message and moves the room's
+    count; `open` looks for the name and creates the room. Unserialised, two
+    sends at once both took the same number, and a reader whose cursor had
+    passed the first never received the second (SAY-009, confirmed on the
+    fake). Two opens at once made two rooms (NAME-002).
+
+    A TIMEOUT REFUSES, with exit 3: another writer is holding it, so going
+    ahead is the race. Nothing has been written at that point, which is what
+    3 promises. A lock that cannot be created at all (an unwritable store
+    directory) FAILS OPEN, which is the behaviour before this existed, and
+    says so on stderr. Refusing every send on such a machine would be worse
+    than the race.
+
+    Only the CLI takes this. A copy of llm_chat older than this lock, vendored
+    or not pulled, writes without it, and the race stays open against it.
+    """
+    path = room_lock_path(server, name)
+    with flocked(path, ROOM_LOCK_TIMEOUT) as state:
+        if state == LOCK_TIMED_OUT:
+            raise Throttled(
+                f"NOT applied — another write to #{name} held its lock for "
+                f"{ROOM_LOCK_TIMEOUT:.0f}s.\n  Nothing was written. Wait a "
+                f"few seconds and retry.")
+        if state == LOCK_UNAVAILABLE:
+            print(f"  NOTE: could not take the lock for #{name} at {path}, so "
+                  f"this write is not\n  serialised against others in the "
+                  f"room.", file=sys.stderr)
+        yield
+
+
 def get_channel(server, name):
     found = rows(server, "channels", eq("name", name))
     return found[0] if found else None
@@ -2278,16 +2355,29 @@ def do_join(server, name, identity, topic, max_messages, announce,
             f"  Nothing can be said in it until it is reopened:\n"
             f"    llm_chat reopen {name}"
         )
-    created_here = chan is None
+    created_here = False
     if chan is None:
-        chan = create(server, "channels", {
-            "name": name, "topic": topic, "created_by": identity,
-            "briefing": briefing, "briefing_by": identity if briefing else None,
-            "closed": b(False), "broadcast": b(broadcast),
-            "max_messages": max_messages,
-            "message_count": 0, "created_at": now_ms(),
-        })
-    else:
+        # ONE NAME IS ONE ROOM, and looking then creating is two requests. Two
+        # opens at once both saw nothing and both created (NAME-002). So look
+        # AGAIN under the room's lock, and create only if it is still absent.
+        # The loser joins the winner's room, and its topic and briefing get the
+        # same "NOT applied" note as any later open.
+        #
+        # Taken only when the first look found nothing, so joining a room that
+        # exists, which is nearly every join, never touches the lock.
+        with room_lock(server, name):
+            chan = get_channel(server, name)
+            if chan is None:
+                chan = create(server, "channels", {
+                    "name": name, "topic": topic, "created_by": identity,
+                    "briefing": briefing,
+                    "briefing_by": identity if briefing else None,
+                    "closed": b(False), "broadcast": b(broadcast),
+                    "max_messages": max_messages,
+                    "message_count": 0, "created_at": now_ms(),
+                })
+                created_here = True
+    if not created_here:
         # Fill in what the room is missing, never overwrite what it has. Two
         # independent ifs rather than a chain: a room can be missing both, and
         # an elif would silently set only the first.
@@ -4546,6 +4636,74 @@ def check_leading_mention(name, identity, text, audience, chan, roster):
         % (", ".join(named), name, len(here), ",".join(named)))
 
 
+def refuse_unsendable(name, chan):
+    """The room, or the refusal for a room nothing can be said in."""
+    if chan is None:
+        raise SystemExit(f"no such channel: {name}")
+    if chan.get("closed"):
+        raise SystemExit(f"{name} is closed — "
+                         f"{chan.get('closed_reason') or 'no reason given'}")
+    return chan
+
+
+def refuse_at_cap(server, name, chan, count):
+    """Close the room and refuse when `count` messages already fill it."""
+    cap = chan.get("max_messages", DEFAULT_MAX_MESSAGES)
+    if count >= cap:
+        update(server, "channels", eq("id", chan["id"]),
+               {"closed": b(True), "closed_reason": f"hit the {cap}-message cap"})
+        raise SystemExit(f"{name} hit its {cap}-message cap and is now closed")
+    return cap
+
+
+def claim_and_send(server, name, chan, identity, text, audience, thread):
+    """Number the message, store it, move the count. Returns (seq, cap).
+
+    THE NUMBER WAS READ, AND THE WRITE CAME SEVERAL REQUESTS LATER. Two sends
+    at once both took count + 1. That cost a delivery, not only a number:
+    `read` moves a cursor to the highest seq it saw, so a reader who took the
+    first #N never received the second. Confirmed 3 of 3 on the fake before
+    this changed (SAY-009). So all of it runs under the room's lock, and
+    nothing else does. The gates, the ringing and the reach line stay
+    outside.
+
+    THE ROW IS READ AGAIN IN HERE, and it replaces the caller's `chan`, which
+    was read before the lock. That row is passed in only so the replacing is
+    visible, and so test/mutate.py can undo it. The count update names the
+    row's id. A room deleted and reopened since that read has a NEW id, so the
+    old one would update nothing and leave the new room's count behind. The
+    fresh row also refuses a room closed or deleted in the meantime, with the
+    same words as the early check.
+
+    THE NEXT NUMBER COMES FROM WHAT IS STORED, not only from the count. A
+    sender that dies between storing the message and moving the count leaves
+    the count one behind, and the next send would repeat the number with
+    nobody racing at all. The count is only ever written after its message,
+    so it is never ahead of the stored maximum, and `seq > count` finds
+    whatever it missed. Normally that is nothing, so this costs one read.
+
+    NOT CLOSED BY THIS: a create that times out in this client but lands in
+    the server later. The lock is gone by then, and the next sender can reuse
+    the number. And a copy of llm_chat older than room_lock takes no lock.
+    """
+    with room_lock(server, name):
+        chan = refuse_unsendable(name, get_channel(server, name))
+        count = chan.get("message_count", 0)
+        past = rows(server, "messages",
+                    and_(eq("channel", name), gt("seq", count)))
+        top = max([count] + [m["seq"] for m in past])
+        cap = refuse_at_cap(server, name, chan, top)
+        seq = top + 1
+        create(server, "messages", {
+            "channel": name, "seq": seq, "from_identity": identity,
+            "text": text, "audience": audience, "thread": thread,
+            "created_at": now_ms(),
+        })
+        update(server, "channels", eq("id", chan["id"]),
+               {"message_count": seq})
+    return seq, cap
+
+
 def do_say(server, name, identity, text, audience=None, thread=None,
            identity_inferred=False, gate=False, confirm=None):
     refuse_impersonation(name, identity)
@@ -4569,11 +4727,7 @@ def do_say(server, name, identity, text, audience=None, thread=None,
     if identity_inferred:
         refuse_inherited_if_held(name, identity, "post in")
         warn_if_another_session_holds(name, identity)
-    chan = get_channel(server, name)
-    if chan is None:
-        raise SystemExit(f"no such channel: {name}")
-    if chan.get("closed"):
-        raise SystemExit(f"{name} is closed — {chan.get('closed_reason') or 'no reason given'}")
+    chan = refuse_unsendable(name, get_channel(server, name))
     # THE ROSTER, ONCE, FOR ALL FOUR USES. This channel's membership rows were
     # fetched four separate times on an addressed send — the sender check
     # here, the recipient check below, the ring list after the write, and the
@@ -4599,24 +4753,16 @@ def do_say(server, name, identity, text, audience=None, thread=None,
                          f"`llm_chat join {name} --as {identity}` first")
     check_recipients(server, name, audience, roster)
 
-    count = chan.get("message_count", 0)
-    cap = chan.get("max_messages", DEFAULT_MAX_MESSAGES)
-    if count >= cap:
-        update(server, "channels", eq("id", chan["id"]),
-               {"closed": b(True), "closed_reason": f"hit the {cap}-message cap"})
-        raise SystemExit(f"{name} hit its {cap}-message cap and is now closed")
+    # Refused early, before the gates spend anything, on the row read above.
+    # The count may be stale by now, so it is checked again under the lock.
+    refuse_at_cap(server, name, chan, chan.get("message_count", 0))
     if gate:
         check_leading_mention(name, identity, text, audience, chan, roster)
         check_loop_shape(server, name, identity, text, audience, chan, roster,
                          confirm)
 
-    seq = count + 1
-    create(server, "messages", {
-        "channel": name, "seq": seq, "from_identity": identity,
-        "text": text, "audience": audience, "thread": thread,
-        "created_at": now_ms(),
-    })
-    update(server, "channels", eq("id", chan["id"]), {"message_count": seq})
+    seq, cap = claim_and_send(server, name, chan, identity, text, audience,
+                              thread)
     # SPEAKING IN A ROOM YOU LEFT REJOINS YOU. gravity-brew-owner had left
     # #zonai_owner, asked a new question there days later, and the answer —
     # default audience — skipped them because they were still marked done.
