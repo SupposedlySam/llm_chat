@@ -455,7 +455,11 @@ class DoctorTest(HubBridgeCase):
         self.write_config([ROOM])
         out = self.report()
         self.assertIn("#%s is in %s — NO RECORD" % (ROOM, self.config), out)
-        self.assertIn("Start it:", out)
+        self.assertIn("start it:", out)
+        # Right after upgrading, NO RECORD usually means a RUNNING bridge
+        # from the old build. "Start it" alone starts a second one.
+        self.assertIn("older build", out)
+        self.assertLess(out.index("restart it"), out.index("start it:"))
 
     def test_running_shows_when_it_last_pushed(self):
         self.write_config([ROOM])
@@ -463,7 +467,7 @@ class DoctorTest(HubBridgeCase):
         out = self.report()
         self.assertIn("running (pid %d)" % record["pid"], out)
         self.assertIn("last push never", out)
-        self.assertNotIn("Start it", out)
+        self.assertNotIn("start it", out.lower())
         record["pushed_at"] = cli.now_ms() - 120000
         with open(cli.hub_heartbeat_path(SERVER, self.config), "w") as f:
             json.dump(record, f)
@@ -484,7 +488,7 @@ class DoctorTest(HubBridgeCase):
         out = self.report()
         self.assertIn("HAS NOT REACHED ITS HUB", out)
         self.assertIn("--check", out)
-        self.assertNotIn("Start it", out)
+        self.assertNotIn("start it", out.lower())
 
     def test_a_refused_room_is_listed(self):
         self.write_config([ROOM])

@@ -3570,7 +3570,12 @@ def hub_bridge_report(server=None):
                                 "the running bridge does not carry it; "
                                 "restart it"))
         if not seen_own and local:
-            lines.append(pad + "Start it:  " + bridge_command(None))
+            # RESTART BEFORE START. Straight after an upgrade the bridge that
+            # left no record is usually running, from the old build, and
+            # "start it" alone puts a second one beside it.
+            lines.append(pad + "A bridge from an older build does not report "
+                         "itself: if one is running, restart it.")
+            lines.append(pad + "Otherwise start it:  " + bridge_command(None))
     elif local == "unreadable":
         lines.append(label + "%s cannot be read" % HUB_BRIDGE_CONFIG)
     return lines
