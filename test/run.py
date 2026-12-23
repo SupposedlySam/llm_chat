@@ -384,8 +384,23 @@ def report_repo_damage(before, after):
 
 def suite():
     loader = unittest.TestLoader()
-    return loader.discover(start_dir=HERE, pattern="test_*.py",
-                           top_level_dir=HERE)
+    found = loader.discover(start_dir=HERE, pattern="test_*.py",
+                            top_level_dir=HERE)
+    # The conformance suite (test/conformance/) judges the executable from
+    # outside. It is found by the same discovery, through its load_tests, so a
+    # rename or a broken __init__ would drop it without a word. Say so instead.
+    if not any("conformance" in t.id().split(".") for t in flatten(found)):
+        raise SystemExit("test/run.py: discovery found no conformance tests "
+                         "under test/conformance/")
+    return found
+
+
+def flatten(tests):
+    for test in tests:
+        if isinstance(test, unittest.TestSuite):
+            yield from flatten(test)
+        else:
+            yield test
 
 
 def run_tests(name_failures=False):
