@@ -48,6 +48,17 @@ other machines published to `<store>/port-<port>.remote.json`, which the CLI
 reads for proxy names. A stale file (bridge stopped) means remote names fall
 back to "not live here", which is the honest answer.
 
+ITS OWN HEARTBEAT (#54). This machine's CLI must know whether THIS bridge
+is carrying a room, or `say` stores a message that never leaves and blames
+the other side. So the bridge writes
+`<store>/port-<port>.hub-bridge-<sha1(config realpath)[:12]>.json` (0600,
+atomically) when it starts and after every cycle: pid, config path, the rooms
+it carries, when the hub last answered 2xx, when each room last pushed, and
+any push the hub is refusing. One file per config, so two bridges on one port
+are judged per room. The CLI trusts the pid over the timestamp: a fresh file
+from a dead process is a stopped bridge. It is a report, never a lock, and
+`bridge-state.json` (the marks) is never used as liveness evidence.
+
 KEYS, FOR SECRETS. When `<store>/age.json` holds this machine's age PUBLIC
 key (`{"public": "age1…"}`), the bridge puts it on the hub, again only when
 it changes. The same record file gets `"namespace"` (this machine's) and
@@ -74,6 +85,7 @@ the purpose, never a working channel. And the trust boundary now crosses
 people — messages from another human's agents arrive in your agents' context.
 They are labelled as another agent's input, as everything here is.
 """
+import hashlib
 import json
 import os
 import subprocess
@@ -209,8 +221,21 @@ class Hub:
             self.headers["CF-Access-Client-Secret"] = secret
         if config.get("dev_namespace_header"):
             self.headers["X-Hub-Namespace"] = config["namespace"]
+        # WHEN THE HUB LAST ANSWERED, for the heartbeat (#54). A process that
+        # is running and cannot reach its hub carries nothing, and must not
+        # read as a working bridge.
+        self.ok_at = None
 
     def request(self, method, path, body=None):
+        """(status, payload). Stamps `ok_at` on a 2xx and only then: an
+        unreachable hub (0), a refused credential (401/403) and Access's
+        HTML login page (reported as 401) all mean nothing got through."""
+        status, payload = self._request(method, path, body)
+        if 200 <= status < 300:
+            self.ok_at = int(time.time() * 1000)
+        return status, payload
+
+    def _request(self, method, path, body=None):
         data = json.dumps(body).encode() if body is not None else None
         request = urllib.request.Request(self.base + path, data=data,
                                          method=method, headers=self.headers)
@@ -304,6 +329,13 @@ class Bridge:
         self.state_path = state_path
         self.projects = projects
         self.state = read_state(state_path)
+        # For the heartbeat (#54), not for the marks: when a message last
+        # went up, and, per room, the push the hub is refusing right now.
+        # Kept apart from `hub.ok_at` on purpose — the cycle's GETs keep that
+        # fresh while one message is refused on every retry, and that room
+        # carries nothing after it.
+        self.pushed_at = None
+        self.push_failed = {}
 
     def cli(self, args, text=None):
         """One CLI call, in the project of the identity it acts `--as`."""
@@ -435,9 +467,18 @@ class Bridge:
                 print("hub refused #%s seq %d (HTTP %d): %s — will retry"
                       % (room, message["seq"], status,
                          payload.get("error")), file=sys.stderr)
+                self.push_failed[room] = {
+                    "seq": message["seq"], "status": status,
+                    "error": payload.get("error"),
+                    "at": int(time.time() * 1000)}
                 break
             st["up"] = message["seq"]
+            self.pushed_at = int(time.time() * 1000)
             sent += 1
+        else:
+            # Everything pending went up (or nothing was pending), so no
+            # refusal is standing in this room any more.
+            self.push_failed.pop(room, None)
         self.save()
         return sent
 
@@ -674,6 +715,68 @@ def presence_path(server, env=os.environ):
     return os.path.join(base, "port-%d.remote.json" % port)
 
 
+def heartbeat_path(server, config_path, env=os.environ):
+    """Where this bridge says it is alive (#54): beside the presence file,
+    one file PER CONFIG, because `--config` lets two bridges serve one port
+    and a shared file would be overwritten by each in turn. Duplicated in
+    bin/llm_chat (`hub_heartbeat_path`); a test holds them together."""
+    digest = hashlib.sha1(
+        os.path.realpath(config_path).encode()).hexdigest()[:12]
+    return presence_path(server, env)[:-len(".remote.json")] \
+        + ".hub-bridge-%s.json" % digest
+
+
+def heartbeat_record(bridge, started_at, config_path):
+    """What the CLI needs to tell a running bridge from a dead one, one that
+    cannot reach its hub, and one whose push the hub refuses.
+
+    The SCRIPT AND CONFIG PATHS, NEVER ARGV: the start command is rebuilt
+    from these two, so an option added later cannot leak into a file every
+    CLI on the machine reads.
+    """
+    return {"at": int(time.time() * 1000), "started_at": started_at,
+            "pid": os.getpid(), "script": os.path.abspath(__file__),
+            "config": os.path.abspath(config_path),
+            "namespace": bridge.ns, "rooms": list(bridge.config["rooms"]),
+            "proxies": {room: list(st.get("proxies") or [])
+                        for room, st in bridge.state.items()
+                        if isinstance(st, dict)},
+            "hub_ok_at": getattr(bridge.hub, "ok_at", None),
+            "pushed_at": bridge.pushed_at,
+            "push_failed": dict(bridge.push_failed)}
+
+
+class Heartbeat:
+    """Writes the record, atomically, 0600. A failed write is said ONCE and
+    never raised: a diagnostic that can stop the bridge it describes is worse
+    than none (the Slack beat's rule)."""
+
+    def __init__(self, path, say=None):
+        self.path = path
+        self.say = say or (lambda text: print(text, file=sys.stderr))
+        self.complained = False
+
+    def beat(self, record):
+        """True when the record was written."""
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(self.path),
+                                       prefix=".hub-bridge-")
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(record, f)
+            os.replace(tmp, self.path)
+        except (OSError, ValueError, TypeError) as problem:
+            if not self.complained:
+                self.complained = True
+                self.say("could not write the heartbeat %s: %s\n  Every "
+                         "`say` in a bridged room will warn that this bridge "
+                         "is not running." % (self.path, problem))
+            return False
+        self.complained = False
+        return True
+
+
 def check(config):
     if config is None:
         print("no bridge configured: write %s (see --help)" % CONFIG)
@@ -715,6 +818,11 @@ def main(argv=sys.argv[1:]):
     print("bridging %s as %r via %s every %ds — Ctrl-C to stop"
           % (", ".join("#" + r for r in config["rooms"]), config["namespace"],
              config["hub"], config["poll_sec"]))
+    # FIRST BEAT BEFORE THE FIRST CYCLE, so a slow first cycle (a hub timing
+    # out, a dozen rooms to join) does not read as "no record" meanwhile.
+    started_at = int(time.time() * 1000)
+    heart = Heartbeat(heartbeat_path(server, path))
+    heart.beat(heartbeat_record(bridge, started_at, path))
     last_presence = 0
     while True:
         if time.time() - last_presence >= PRESENCE_EVERY_SEC:
@@ -723,6 +831,7 @@ def main(argv=sys.argv[1:]):
             bridge.fetch_presence(where)
             last_presence = time.time()
         moved = bridge.cycle()
+        heart.beat(heartbeat_record(bridge, started_at, path))
         if moved:
             print("  relayed %d" % moved)
         time.sleep(config["poll_sec"])

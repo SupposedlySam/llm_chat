@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import glob
 import hashlib
 import json
 import os
@@ -3360,6 +3361,290 @@ def human_age(ms):
     return "%dd" % (minutes // 1440)
 
 
+# ── the HUB bridge: is this machine's side of a shared room carried? (#54) ───
+#
+# A room in `bridge.json` stopped reaching the other machine for five days: the
+# bridge had no launch agent, a reboot stopped it, and every `say` printed
+# "LEFT FOR bob.growth — no live session", which reads as the other agent
+# being asleep. `bridge-state.json` still said `"up": 22`. It holds marks, not
+# liveness, and is never read here.
+#
+# THE EVIDENCE is the bridge's own heartbeat, one file per config beside the
+# machine store (so every copy of this CLI reads the same answer), written at
+# startup and after every cycle. Judged by its age AND by whether its pid is
+# still a process: a dead pid is death however fresh the beat. And a process
+# that is alive but has not had a 2xx from its hub carries nothing either.
+HUB_BRIDGE_CONFIG = os.path.join(ROOT, ".llm_chat", "bridge.json")
+
+
+def hub_heartbeat_path(server, config_path):
+    """The bridge's `heartbeat_path`, duplicated; a test holds them together."""
+    digest = hashlib.sha1(
+        os.path.realpath(config_path).encode()).hexdigest()[:12]
+    return machine_store(port_of(server or DEFAULT_SERVER)) \
+        + ".hub-bridge-%s.json" % digest
+
+
+def hub_records(server=None):
+    """Every hub-bridge heartbeat for this server's port, as dicts."""
+    pattern = machine_store(port_of(server or DEFAULT_SERVER)) \
+        + ".hub-bridge-*.json"
+    found = []
+    for path in sorted(glob.glob(pattern)):
+        record = _read_json(path)
+        if record and isinstance(record.get("rooms"), list):
+            found.append(record)
+    return found
+
+
+def bridge_config_rooms(path):
+    """The rooms a bridge config lists: a list, "missing" when there is no
+    such file, or "unreadable" when there is one that cannot be read."""
+    if not path or not os.path.exists(path):
+        return "missing"
+    record = _read_json(path)
+    if record is None or not isinstance(record.get("rooms"), list):
+        return "unreadable"
+    return record["rooms"]
+
+
+def pid_alive(pid):
+    """False only when the process is provably gone. PermissionError means
+    it exists and belongs to someone else; a pid we cannot judge is not
+    evidence of death."""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+    return True
+
+
+def carries(record, room):
+    """True when this record vouches for `room`: it lists the room, and its
+    config has not RETIRED it. Deleting a config, or dropping the room from
+    it, is how a bridge is retired on purpose — its last heartbeat must not
+    nag forever. A config that exists and cannot be read still counts: not
+    knowing must not hide a warning."""
+    if room not in record.get("rooms", []):
+        return False
+    listed = bridge_config_rooms(record.get("config"))
+    if listed == "missing":
+        return False
+    return listed == "unreadable" or room in listed
+
+
+def record_verdict(record, room, now):
+    """("live"|"refused"|"cut_off"|"stale", age_ms) for one record."""
+    age = now - (record.get("at") or 0)
+    if pid_alive(record.get("pid")) is False or age > BRIDGE_FRESH_MS:
+        return "stale", age
+    since = record.get("hub_ok_at") or record.get("started_at") \
+        or record.get("at") or 0
+    if now - since > BRIDGE_FRESH_MS:
+        return "cut_off", now - since
+    if (record.get("push_failed") or {}).get(room):
+        return "refused", age
+    return "live", age
+
+
+HUB_RANK = {"live": 0, "refused": 1, "cut_off": 2, "stale": 3}
+
+
+def hub_bridge_for(room, server=None):
+    """Whether this machine's hub bridge is carrying `room`. None when the
+    room is not known to be bridged at all; otherwise (state, info):
+
+      live         some bridge carrying it is running and reaching its hub
+      refused      running and reaching the hub, but the hub refuses this
+                   room's next message, so nothing after it leaves
+      cut_off      running, and no answer from the hub for minutes
+      not_carried  this checkout's bridge.json lists it, and this config's
+                   running bridge was started without it
+      stale        only stopped bridges carry it
+      norecord     this checkout's bridge.json lists it, no heartbeat does
+
+    BRIDGED MEANS EITHER LIST, never one or the other: a checkout holding an
+    old config must still see a dead bridge another checkout recorded.
+
+    `info` always has "record" (the best record or None), "age" (ms, or
+    None) and "proxies" (the remote names the bridges created in this room).
+    """
+    records = hub_records(server)
+    local = bridge_config_rooms(HUB_BRIDGE_CONFIG)
+    local = local if isinstance(local, list) else []
+    proxies = sorted({p for r in records
+                      for p in (r.get("proxies") or {}).get(room) or []})
+    have_proxies = any(room in (r.get("proxies") or {}) for r in records)
+    mine = [r for r in records if carries(r, room)]
+    if not mine and room not in local:
+        return None
+    now = now_ms()
+    judged = sorted(((record_verdict(r, room, now), r) for r in mine),
+                    key=lambda v: (HUB_RANK[v[0][0]], v[0][1]))
+    info = {"record": None, "age": None, "proxies": proxies,
+            "have_proxies": have_proxies}
+    if judged and judged[0][0][0] != "stale":
+        (state, age), record = judged[0]
+        return state, dict(info, record=record, age=age)
+    own = next((r for r in records if r.get("config") and
+                os.path.realpath(r["config"])
+                == os.path.realpath(HUB_BRIDGE_CONFIG)), None)
+    if room in local and own and room not in own.get("rooms", []) \
+            and record_verdict(own, room, now)[0] != "stale":
+        return "not_carried", dict(info, record=own)
+    if judged:
+        (state, age), record = judged[0]
+        return state, dict(info, record=record, age=age)
+    return "norecord", info
+
+
+def hub_bridge_report(server=None):
+    """`doctor`'s hub-bridge lines: is one configured, is it running, when
+    did it last reach the hub and last push, and which rooms are not being
+    carried. Lines, so a test reads them without a server."""
+    records = hub_records(server)
+    local = bridge_config_rooms(HUB_BRIDGE_CONFIG)
+    now = now_ms()
+    label = "  hub bridge          "
+    pad = " " * len(label)
+    if not records and local == "missing":
+        return [label + "none configured in this checkout, and no hub "
+                "bridge has run on this machine"]
+    lines = []
+
+    def ago(ms):
+        return "%s ago" % human_age(now - ms) if ms else "never"
+
+    seen_own = False
+    for record in sorted(records, key=lambda r: r.get("config") or ""):
+        config = record.get("config") or "?"
+        if config != "?" and os.path.realpath(config) \
+                == os.path.realpath(HUB_BRIDGE_CONFIG):
+            seen_own = True
+        listed = bridge_config_rooms(config)
+        if listed == "missing":
+            lines.append(label + "%s — retired (its config is gone), "
+                         "ignored" % config)
+            continue
+        lines.append(label + "%s  rooms: %s"
+                     % (config, ", ".join("#" + r for r in record["rooms"])
+                        or "none"))
+        state, age = record_verdict(record, None, now)
+        if state == "stale":
+            gone = pid_alive(record.get("pid")) is False
+            lines.append(pad + "STOPPED — last checked in %s%s. Start it:"
+                         % (ago(record.get("at")),
+                            " (pid %s is gone)" % record.get("pid")
+                            if gone else ""))
+            lines.append(pad + "  " + bridge_command(record))
+        elif state == "cut_off":
+            lines.append(pad + "running (pid %s) but HAS NOT REACHED ITS HUB "
+                         "for %s. Check:" % (record.get("pid"),
+                                             human_age(age)))
+            lines.append(pad + "  " + bridge_command(record, check=True))
+        else:
+            lines.append(pad + "running (pid %s), checked in %s; hub "
+                         "answered %s" % (record.get("pid"),
+                                          ago(record.get("at")),
+                                          ago(record.get("hub_ok_at"))))
+        lines.append(pad + "last push %s" % ago(record.get("pushed_at")))
+        for room, failed in sorted((record.get("push_failed") or {}).items()):
+            lines.append(pad + "#%s: the hub REFUSED message #%s (HTTP %s: "
+                         "%s), retried every cycle"
+                         % (room, failed.get("seq"), failed.get("status"),
+                            failed.get("error") or "no reason given"))
+    if isinstance(local, list):
+        for room in sorted(local):
+            verdict = hub_bridge_for(room, server)
+            if verdict and verdict[0] in ("norecord", "not_carried"):
+                lines.append(label + "#%s is in %s — %s"
+                             % (room, HUB_BRIDGE_CONFIG,
+                                "NO RECORD of a bridge running it"
+                                if verdict[0] == "norecord" else
+                                "the running bridge does not carry it; "
+                                "restart it"))
+        if not seen_own and local:
+            lines.append(pad + "Start it:  " + bridge_command(None))
+    elif local == "unreadable":
+        lines.append(label + "%s cannot be read" % HUB_BRIDGE_CONFIG)
+    return lines
+
+
+def bridge_command(record, check=False):
+    """The shell-quoted command that starts (or `--check`s) the bridge the
+    record names, or this checkout's when there is no record. `--config`
+    only when it is not that bridge's default, and on BOTH forms — a check
+    without it checks a different bridge."""
+    script = (record or {}).get("script") or os.path.join(
+        ROOT, "bin", "llm-chat-bridge")
+    config = (record or {}).get("config") or HUB_BRIDGE_CONFIG
+    default = os.path.join(os.path.dirname(os.path.dirname(script)),
+                           ".llm_chat", "bridge.json")
+    words = ["python3", script]
+    if os.path.realpath(config) != os.path.realpath(default):
+        words += ["--config", config]
+    if check:
+        words.append("--check")
+    return " ".join(shlex.quote(w) for w in words)
+
+
+HUB_DOWN = ("stale", "norecord", "not_carried", "cut_off", "refused")
+
+
+def hub_bridge_note(room, server=None, sending=True, verdict=False):
+    """The lines `say`, `read` and `channels` print about the hub bridge, or
+    "". Silent when the room is carried, or not bridged at all.
+
+    `sending` words it for the message just sent; `read` and `channels` are
+    about the room's messages, since nobody there just sent one. `verdict`
+    may be passed in by a caller that already asked.
+    """
+    if verdict is False:
+        verdict = hub_bridge_for(room, server)
+    if not verdict or verdict[0] not in HUB_DOWN:
+        return ""
+    state, info = verdict
+    record = info.get("record")
+    what = ("this message is stored here" if sending
+            else "messages here are stored on this machine")
+    start = "  Start it:\n    %s" % bridge_command(record)
+    if state == "stale":
+        return ("  THIS MACHINE'S HUB BRIDGE IS NOT RUNNING (last checked in "
+                "%s ago).\n  #%s is shared through the hub; %s and will NOT "
+                "leave this machine\n  until the bridge runs.\n%s"
+                % (human_age(info["age"]), room, what, start))
+    if state == "norecord":
+        return ("  NO RECORD of this machine's hub bridge running for #%s "
+                "(it is in bridge.json).\n  If none is running, %s and will "
+                "NOT leave this machine until one does.\n  A bridge from an "
+                "older build does not report itself: if one is running,\n  "
+                "restart it.\n%s" % (room, what, start))
+    if state == "not_carried":
+        return ("  #%s is in bridge.json, but the running hub bridge (pid %s) "
+                "does not carry it:\n  it was started before the room was "
+                "added, so %s and will NOT\n  leave this machine. Restart "
+                "the bridge." % (room, record.get("pid"), what))
+    if state == "cut_off":
+        return ("  This machine's hub bridge is running but HAS NOT REACHED "
+                "ITS HUB for %s.\n  %s and waiting; it leaves when the hub "
+                "answers. Check:\n    %s"
+                % (human_age(info["age"]), what[0].upper() + what[1:],
+                   bridge_command(record, check=True)))
+    failed = (record.get("push_failed") or {}).get(room) or {}
+    return ("  THE HUB REFUSED message #%s in #%s (HTTP %s: %s) %s ago.\n  "
+            "The bridge retries it every cycle, and nothing after it in this "
+            "room\n  leaves this machine until it goes through."
+            % (failed.get("seq"), room, failed.get("status"),
+               failed.get("error") or "no reason given",
+               human_age(now_ms() - (failed.get("at") or now_ms()))))
+
+
 def crowded_room_hint(channel, members, audience):
     """Told once per room, to the agent that just paid for it.
 
@@ -3674,7 +3959,43 @@ def shared_name_note(audience, live):
     return "\n".join(lines)
 
 
-def say_reach(sender, audience, chan, roster, heard=()):
+def remote_members(names, bridge):
+    """The members of `names` who are proxies for agents on another
+    machine, by the hub bridge's own record of the proxies it created.
+
+    The dotted-name fallback is ONLY for a room no record has written
+    proxies for (a bridge from an older build): a local agent whose name
+    happens to contain a dot is not remote, and the record knows that."""
+    if not bridge:
+        return []
+    info = bridge[1]
+    if info.get("have_proxies"):
+        return [n for n in names if n in info.get("proxies", [])]
+    return [n for n in names if "." in n]
+
+
+def hub_left_for(remote, bridge):
+    """The LEFT FOR clause for remote members, naming the cause as far as it
+    can be told (#54). Our side is known from our heartbeat. Their side is
+    not: the hub forgets a machine's presence when it publishes no live
+    names, so an idle machine and a dead bridge look identical from here."""
+    names = ", ".join(remote)
+    state = bridge[0]
+    if state == "cut_off":
+        why = "this machine's hub bridge cannot reach its hub"
+    elif state == "refused":
+        why = "the hub refused an earlier message in this room"
+    elif state == "not_carried":
+        why = "this machine's hub bridge is not carrying this room"
+    elif state in ("stale", "norecord"):
+        why = "this machine's hub bridge is not running"
+    else:
+        return ("LEFT FOR %s — not live on their machine (their session or "
+                "their bridge is off; the hub cannot tell which)" % names)
+    return "NOT SENT to %s — %s, so it has not left here" % (names, why)
+
+
+def say_reach(sender, audience, chan, roster, heard=(), bridge=None):
     """One line telling the sender who it just woke, and who merely gets to see it.
 
     Every message used to wake every idle member and nothing said so, which is
@@ -3744,10 +4065,17 @@ def say_reach(sender, audience, chan, roster, heard=()):
             out += ("; " if out else "") + (
                 "CANNOT TELL whether %s is there — %s" % (", ".join(unsure),
                                                          NO_PROCESS))
+        # A REMOTE MEMBER'S CAUSE IS NOT "no live session" (#54). The bridge
+        # being down HERE read, through that sentence, as the other agent
+        # being asleep, for five days.
+        remote = remote_members(gone, bridge)
+        gone = [m for m in gone if m not in remote]
         if gone:
             out += ("; " if out else "") + (
                 "LEFT FOR %s — no live session, so nobody was woken"
                 % ", ".join(gone))
+        if remote:
+            out += ("; " if out else "") + hub_left_for(remote, bridge)
     if passive:
         out += f"; passive for {', '.join(passive)}"
     return out
@@ -4822,7 +5150,9 @@ def do_say(server, name, identity, text, audience=None, thread=None,
     listening = [m for m in members
                  if m != identity and wakes({"audience": audience}, m, chan)
                  and ring(name, m, server)]
-    print(f"  {say_reach(identity, audience, chan, roster, listening)}")
+    # ASKED ONCE, for the reach line's remote members and the note below.
+    hub = hub_bridge_for(name, server)
+    print(f"  {say_reach(identity, audience, chan, roster, listening, bridge=hub)}")
     # DIRECTLY UNDER THE REACH LINE, because that is the line being corrected.
     # "LEFT FOR <name> — no live session, so nobody was woken" is printed
     # whether or not a bridge exists, and for a bridged room it is TRUE and
@@ -4830,6 +5160,8 @@ def do_say(server, name, identity, text, audience=None, thread=None,
     # one it is the sentence that made a reader believe a message had been
     # queued for a person when nothing was carrying it.
     if note := bridge_note(name):
+        print(note)
+    if note := hub_bridge_note(name, server, verdict=hub):
         print(note)
     if note := shared_name_note(audience, live_identities()):
         print(note)
@@ -5045,6 +5377,11 @@ def _render(server, name, identity, fetched, all_messages, as_json,
     if chan_for_mark and chan_for_mark.get("closed"):
         print(f"({name} is closed — "
               f"{chan_for_mark.get('closed_reason') or 'no reason given'})")
+    # THE SAME NOTE `say` PRINTS (#54), worded for the room's messages: the
+    # agent reading a bridged room is the one about to answer into it.
+    # Rendered `read` only; the hooks read `--json`, which returned above.
+    if note := hub_bridge_note(name, server, sending=False):
+        print(note)
 
     commit_cursor()
     return waiting
@@ -7121,6 +7458,12 @@ def do_doctor(server):
         print("  #%-18s %s%s" % (room, says,
                                  "" if room in mine else "   [not joined]"))
 
+    # THE HUB BRIDGE (#54), which this page did not check: a room shared
+    # with another machine stopped reaching it for five days, and nothing
+    # here would have said so.
+    for line in hub_bridge_report(server):
+        print(line)
+
     bind = server_bind(server)
     if bind == "wide":
         print("  server bind         WIDE — listening on every interface, and "
@@ -7915,6 +8258,10 @@ def do_channels(server, show_closed=False, as_json=False, mine=False,
         else:
             print(f"    members: {who}   messages: {c.get('message_count', 0)}"
                   + (f"   done: {', '.join(done)}" if done else ""))
+        # Under the room it is about (#54). Silent for every room that is
+        # not bridged, and for every one that is carried.
+        if note := hub_bridge_note(c["name"], server, sending=False):
+            print("  " + note.replace("\n", "\n  "))
     if hidden:
         # ECHO THE FILTERS BACK INTO THE HINT. Bare `channels --all` was the
         # right advice when there was nothing else to preserve; under
