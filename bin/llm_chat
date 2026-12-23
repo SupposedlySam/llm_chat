@@ -3584,7 +3584,7 @@ def shared_name_note(audience, live):
     return "\n".join(lines)
 
 
-def say_reach(sender, audience, chan, roster):
+def say_reach(sender, audience, chan, roster, heard=()):
     """One line telling the sender who it just woke, and who merely gets to see it.
 
     Every message used to wake every idle member and nothing said so, which is
@@ -3638,7 +3638,14 @@ def say_reach(sender, audience, chan, roster):
         # inventing a liveness claim in either direction.
         out = f"wakes {', '.join(woken)}"
     else:
-        proven = proven_live(live)
+        # A LISTENER THAT WAS JUST RUNG SETTLES IT (#57). `heard` is the
+        # members whose bell answered this send. The host's list knows only
+        # Claude sessions, so a member listening under Codex was printed as
+        # "LEFT FOR — no live session" on the line above "rang 1 listening
+        # now" naming the same member. Direct evidence goes first; a member
+        # with no answering bell is decided by the host list as before.
+        proven = proven_live(live) | set(heard)
+        live = dict(live, **{m: live.get(m, []) for m in heard})
         awake = [m for m in woken if m in proven]
         unsure = [m for m in woken if m in live and m not in proven]
         gone = [m for m in woken if m not in live]
@@ -4045,18 +4052,56 @@ def unringable_rooms(joined):
         identity = (entry or {}).get("identity")
         if not identity:
             continue
-        server = (entry or {}).get("server")
-        path = os.path.join(doorbell_dir(server),
-                            doorbell_name(channel, identity, server))
-        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        probe.settimeout(1)
-        try:
-            probe.connect(path)
-        except OSError:
+        if not bell_answers(channel, identity, (entry or {}).get("server")):
             deaf.append(channel)
-        finally:
-            probe.close()
     return deaf
+
+
+def bell_answers(channel, identity, server=None, timeout=1.0):
+    """True if a listener holds this membership's bell. Sends no ring.
+
+    The one probe: connect and write nothing. llm-chat-wake counts only a
+    byte as a ring, so a probe costs the holder nothing (wait_for_ring).
+    False is not evidence of absence: an agent that is working has no
+    listener, and a member on another machine has no bell here.
+    """
+    path = os.path.join(doorbell_dir(server),
+                        doorbell_name(channel, identity, server))
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(timeout)
+    try:
+        probe.connect(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+# A stuck listener (backlog full) blocks a connect until it times out. Per
+# probe and per command, so `channels --live` stays bounded however many
+# rooms there are. Measured 2026-12-23: 479 memberships probed in ~100ms.
+LISTENER_PROBE_SEC = 0.2
+LISTENER_BUDGET_SEC = 2.0
+
+
+def room_listeners(channel, names, server, deadline=None):
+    """The names in `names` whose bell for `channel` answers (#57).
+
+    Direct evidence that somebody is listening, from any agent program:
+    the host's list knows only Claude sessions, so a Codex listener is
+    absent from it while it holds the bell. `deadline` (time.monotonic())
+    is shared by the caller across rooms; a name not probed before it
+    passes is simply not in the answer, so the host list decides it, and
+    it is never reported as proven gone on that account.
+    """
+    heard = set()
+    for name in sorted(names):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        if bell_answers(channel, name, server, LISTENER_PROBE_SEC):
+            heard.add(name)
+    return heard
 
 
 def ring(channel, identity, server=None):
@@ -4631,7 +4676,7 @@ def do_say(server, name, identity, text, audience=None, thread=None,
     listening = [m for m in members
                  if m != identity and wakes({"audience": audience}, m, chan)
                  and ring(name, m, server)]
-    print(f"  {say_reach(identity, audience, chan, roster)}")
+    print(f"  {say_reach(identity, audience, chan, roster, listening)}")
     # DIRECTLY UNDER THE REACH LINE, because that is the line being corrected.
     # "LEFT FOR <name> — no live session, so nobody was woken" is printed
     # whether or not a bridge exists, and for a bridged room it is TRUE and
@@ -7496,7 +7541,7 @@ def only_mine(chans, members, awaiting_me):
     return keep
 
 
-def liveness_split(names, live):
+def liveness_split(names, live, heard=()):
     """(here, away, unknown) for one room's members.
 
     `live` is `live_identities()`'s answer, and None means THE HOST COULD NOT
@@ -7504,18 +7549,25 @@ def liveness_split(names, live):
     rendered as everybody away. That direction is the dangerous one: it makes
     a working agent look gone and sends the reader to chase somebody who is
     right there. So an unaskable host puts every name in `unknown`.
+
+    `heard` is the members whose listener answered in this room
+    (`room_listeners`). That is direct evidence and settles those names
+    before the host's list does (#57): a listener under Codex is never in
+    the list, which reported it `away` while its bell answered. It moves
+    only the names it holds; everyone else is decided as before.
     """
+    heard = set(heard) & set(names)
     if live is None:
-        return [], [], sorted(names)
-    proven = proven_live(live)
+        return sorted(heard), [], sorted(set(names) - heard)
+    proven = proven_live(live) | heard
     here = sorted(n for n in names if n in proven)
-    return (here, sorted(n for n in names if n not in live),
+    return (here, sorted(n for n in names if n not in live and n not in heard),
             sorted(n for n in names if n in live and n not in proven))
 
 
-def liveness_json(names, live):
+def liveness_json(names, live, heard=()):
     """The same three groups as `liveness_split`, as record fields."""
-    here, away, unsure = liveness_split(names, live)
+    here, away, unsure = liveness_split(names, live, heard)
     return {"here": here, "away": away, "liveness_unknown": unsure}
 
 
@@ -7584,6 +7636,16 @@ def do_channels(server, show_closed=False, as_json=False, mine=False,
         } for c in sorted(chans, key=lambda c: c.get("created_at") or 0)]))
         return
     members = rows(server, "memberships")
+    # LISTENERS ARE ASKED TOO, UNDER --live ONLY (#57). The host's list
+    # knows only Claude sessions; a member listening under another agent
+    # holds its bell and was reported `away`. One budget for the whole
+    # command, started after the network reads so they cannot spend it.
+    # Both callers below are already inside `if live`.
+    deadline = time.monotonic() + LISTENER_BUDGET_SEC
+
+    def heard(room, names):
+        return room_listeners(room, names, server, deadline)
+
     if prefix:
         chans = [c for c in chans if c["name"].startswith(prefix)]
     if mine or awaiting_me:
@@ -7633,8 +7695,11 @@ def do_channels(server, show_closed=False, as_json=False, mine=False,
             # that gets `away` must be able to tell it from `unknown`, or it
             # will read an unreachable host as an empty room — the direction
             # that makes a working agent look gone.
-            **(liveness_json({m["identity"] for m in members
-                              if m["channel"] == c["name"]}, alive)
+            **(liveness_json(
+                {m["identity"] for m in members if m["channel"] == c["name"]},
+                alive,
+                heard(c["name"], {m["identity"] for m in members
+                                  if m["channel"] == c["name"]}))
                if live else {}),
         } for c in sorted(chans, key=lambda c: c.get("created_at") or 0)]))
         return
@@ -7686,8 +7751,9 @@ def do_channels(server, show_closed=False, as_json=False, mine=False,
             # because there are three answers, and the third is not the
             # second: a host that could not be asked is not a room full of
             # dead agents.
+            names = {m["identity"] for m in here}
             reachable, away, unsure = liveness_split(
-                {m["identity"] for m in here}, alive)
+                names, alive, heard(c["name"], names))
             parts = []
             if reachable:
                 parts.append("here: %s" % ", ".join(reachable))

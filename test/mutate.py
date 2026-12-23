@@ -3412,6 +3412,77 @@ MUTATIONS = [
      "different harness — every message reports LEFT FOR every member, so the "
      "one line that was added to be believed becomes the line nobody can"),
 
+    # #57: A LISTENER IS DIRECT EVIDENCE, and the host's list knows only
+    # Claude sessions. One send printed "LEFT FOR bob — no live session" over
+    # "rang 1 listening now: bob" for a member listening under Codex.
+    ("a rung member is proven live, whatever the host lists", "bin/llm_chat",
+     "        proven = proven_live(live) | set(heard)\n",
+     "        proven = proven_live(live)\n",
+     "a member listening under another agent is rung and then reported "
+     "CANNOT TELL — the line under it says the bell answered"),
+
+    ("a rung member is not also LEFT FOR", "bin/llm_chat",
+     "        live = dict(live, **{m: live.get(m, []) for m in heard})\n",
+     "",
+     "#57 exactly: \"LEFT FOR bob — no live session\" above \"rang 1 listening "
+     "now: bob\", and a sender who believes the first line gives up on a "
+     "member who is there"),
+
+    ("say tells the reach line who was rung", "bin/llm_chat",
+     "    print(f\"  {say_reach(identity, audience, chan, roster, listening)}\")",
+     "    print(f\"  {say_reach(identity, audience, chan, roster)}\")",
+     "the evidence is gathered and thrown away, so the two lines of one send "
+     "contradict each other again"),
+
+    ("a held bell answers the probe", "bin/llm_chat",
+     "        probe.connect(path)\n        return True\n",
+     "        probe.connect(path)\n        return False\n",
+     "`doctor` reports every joined room deaf, and `channels --live` never "
+     "sees a listener"),
+
+    ("the liveness probe is not a ring", "bin/llm_chat",
+     "        probe.connect(path)\n        return True\n",
+     "        probe.connect(path)\n        probe.sendall(b\"1\")\n"
+     "        return True\n",
+     "every `channels --live` and every `doctor` would ring every listener "
+     "it asks about, costing each one a turn for a question"),
+
+    ("the listener budget stops probing", "bin/llm_chat",
+     "        if deadline is not None and time.monotonic() >= deadline:\n"
+     "            break\n",
+     "        if False:\n            break\n",
+     "a machine full of stuck listeners holds `channels --live` for 0.2s per "
+     "membership, unbounded"),
+
+    ("only a bell that answered counts as listening", "bin/llm_chat",
+     "        if bell_answers(channel, name, server, LISTENER_PROBE_SEC):\n"
+     "            heard.add(name)\n",
+     "        heard.add(name)\n",
+     "every member of every room reads `here`, which is #19's direction: a "
+     "dead identity looks alive and somebody nudges it"),
+
+    ("channels --live asks the listeners", "bin/llm_chat",
+     "        return room_listeners(room, names, server, deadline)\n",
+     "        return set()\n",
+     "a member listening under Codex reads `away` in `channels --live` while "
+     "its bell answers"),
+
+    ("a listener settles liveness_split before the host list", "bin/llm_chat",
+     "    proven = proven_live(live) | heard\n",
+     "    proven = proven_live(live)\n",
+     "`channels --live` lists a listening member under `away`"),
+
+    ("a listening member is not also away", "bin/llm_chat",
+     "sorted(n for n in names if n not in live and n not in heard)",
+     "sorted(n for n in names if n not in live)",
+     "one member printed under both `here` and `away` in the same room"),
+
+    ("an unaskable host still credits a listener", "bin/llm_chat",
+     "        return sorted(heard), [], sorted(set(names) - heard)\n",
+     "        return [], [], sorted(names)\n",
+     "a member whose bell answered reads CANNOT TELL because a different "
+     "question, the host's, went unanswered"),
+
     ("`who` exits NONZERO when the host could not be asked", "bin/llm_chat",
      "    live = live_identities()\n    if live is None:\n        if as_json:",
      "    live = live_identities() or {}\n    if False:\n        if as_json:",
