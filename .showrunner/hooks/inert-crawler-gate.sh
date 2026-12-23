@@ -112,14 +112,24 @@ for c in d.get("blocked_crawlers") or []:
     # context on, is handing the controls to the one party who cannot use them safely.
     owner = c.get("actor") or "?"
     sess = c.get("claim_session") or "?"
-    print("  %s (%s) — %s" % (c.get("crawler"), c.get("leaf"), c.get("why")))
+    # AN EXITED PROCESS IS SAID AS EXITED: only a stand-down is blocked with no process, and a
+    # message to it reaches nobody.
+    gone = (" [process EXITED — showrunner resume %s, or close the leaf]" % c.get("leaf")
+            if c.get("alive") is False else "")
+    print("  %s (%s) — %s%s" % (c.get("crawler"), c.get("leaf"), c.get("why"), gone))
     print("      claimed by %s, session %s" % (owner, sess))
 ' 2>/dev/null)" || exit 0
 
 [ -n "$blocked" ] || exit 0
 
 {
-  echo "STOP REFUSED — a Crawler is ALIVE, was refused at its turn-end, and shows no work since."
+  case "$blocked" in
+    *"[process EXITED"*)
+      echo "STOP REFUSED — a Crawler was refused at its turn-end and shows no work since; one"
+      echo "marked EXITED below stood down and its process is gone, so it needs resuming." ;;
+    *)
+      echo "STOP REFUSED — a Crawler is ALIVE, was refused at its turn-end, and shows no work since." ;;
+  esac
   echo "It needs a message, not time — unless a line below says that could not be determined."
   echo
   printf '%s\n' "$blocked"
