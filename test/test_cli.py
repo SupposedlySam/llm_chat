@@ -1350,6 +1350,26 @@ class DoctorTest(unittest.TestCase):
         self.assertIn("workspace", report)
         self.assertIn("server", report)
 
+    def test_it_checks_the_HUB_BRIDGE(self):
+        """#54: doctor checked the Slack bridge and not the hub bridge, so a
+        room that stopped reaching another machine had no check at all."""
+        self.joined()
+        saved = (os.environ.get("LLM_CHAT_STORE"), cli.HUB_BRIDGE_CONFIG)
+        os.environ["LLM_CHAT_STORE"] = os.path.join(self.tmp.name, "store")
+        cli.HUB_BRIDGE_CONFIG = os.path.join(self.tmp.name, "bridge.json")
+        try:
+            with open(cli.HUB_BRIDGE_CONFIG, "w") as f:
+                json.dump({"rooms": ["acme-desk"]}, f)
+            report = self.report()
+        finally:
+            cli.HUB_BRIDGE_CONFIG = saved[1]
+            if saved[0] is None:
+                os.environ.pop("LLM_CHAT_STORE", None)
+            else:
+                os.environ["LLM_CHAT_STORE"] = saved[0]
+        self.assertIn("hub bridge", report)
+        self.assertIn("#acme-desk is in", report)
+
     def test_a_non_default_server_is_the_one_reported(self):
         """Paired: printing a constant would satisfy the test above while
         telling every workspace it is the default one."""

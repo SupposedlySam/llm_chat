@@ -325,6 +325,120 @@ class BridgeTest(unittest.TestCase):
         with open(path) as f:
             self.assertEqual(sorted(json.load(f)["live"]), ["bob.owner"])
 
+    # ── heartbeat (#54) ──────────────────────────────────────────────────────
+    def test_a_refused_push_is_RECORDED_and_cleared_once_it_goes(self):
+        """The cycle's GETs keep the hub answering while one message is
+        refused every retry; only this says the room carries nothing."""
+        self.cycle()
+        self.jonah.bridge.hub.fail = lambda method, path: method == "POST"
+        self.jonah.say("acme", "first")
+        self.cycle(self.jonah)
+        failed = self.jonah.bridge.push_failed[ROOM]
+        self.assertEqual((failed["status"], failed["error"]),
+                         (500, "simulated outage"))
+        self.assertIsNone(self.jonah.bridge.pushed_at)
+        self.jonah.bridge.hub.fail = None
+        self.cycle(self.jonah)
+        self.assertEqual(self.jonah.bridge.push_failed, {})
+        self.assertIsNotNone(self.jonah.bridge.pushed_at)
+
+    def test_the_record_carries_the_PROXIES_and_never_argv(self):
+        self.cycle()
+        self.bob.say("owner", "hi")
+        self.cycle(self.bob, self.jonah)
+        config = os.path.join(self.tmp.name, "bridge.json")
+        record = bridge_mod.heartbeat_record(self.jonah.bridge, 5, config)
+        self.assertEqual(record["proxies"], {ROOM: ["bob.owner"]})
+        self.assertEqual(record["rooms"], [ROOM])
+        self.assertEqual(record["pid"], os.getpid())
+        self.assertEqual(record["started_at"], 5)
+        self.assertEqual(record["config"], config)
+        self.assertEqual(record["script"],
+                         os.path.abspath(bridge_mod.__file__))
+        self.assertNotIn("argv", record)
+
+    def test_the_CLI_reads_what_the_bridge_WRITES(self):
+        """End to end through the real record: with jonah's bridge beating,
+        a say to bob.owner is left on their side; once its pid is gone the
+        same say says it never left here."""
+        store = os.path.join(self.tmp.name, "store")
+        saved = os.environ.get("LLM_CHAT_STORE")
+        os.environ["LLM_CHAT_STORE"] = store
+        self.addCleanup(lambda: os.environ.__setitem__("LLM_CHAT_STORE", saved)
+                        if saved is not None
+                        else os.environ.pop("LLM_CHAT_STORE", None))
+        config = os.path.join(self.tmp.name, "bridge.json")
+        with open(config, "w") as f:
+            json.dump({"rooms": [ROOM]}, f)
+        real = cli.HUB_BRIDGE_CONFIG
+        cli.HUB_BRIDGE_CONFIG = config
+        self.addCleanup(lambda: setattr(cli, "HUB_BRIDGE_CONFIG", real))
+        self.cycle()
+        self.bob.say("owner", "hi")
+        self.cycle(self.bob, self.jonah)
+        path = bridge_mod.heartbeat_path(cli.DEFAULT_SERVER, config)
+        heart = bridge_mod.Heartbeat(path)
+        record = bridge_mod.heartbeat_record(
+            self.jonah.bridge, int(__import__("time").time() * 1000), config)
+        self.assertTrue(heart.beat(record))
+        out = self.jonah.say("acme", "you there?")
+        self.assertIn("LEFT FOR bob.owner — not live on their machine", out)
+        self.assertNotIn("HUB BRIDGE", out)
+        import subprocess
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        record["pid"] = gone.pid
+        heart.beat(record)
+        out = self.jonah.say("acme", "you there?")
+        self.assertIn("NOT SENT to bob.owner", out)
+        self.assertIn("HUB BRIDGE IS NOT RUNNING", out)
+
+    def test_the_heartbeat_is_PRIVATE_and_written_whole(self):
+        path = os.path.join(self.tmp.name, "store", "port-1.hub-bridge-x.json")
+        self.assertTrue(bridge_mod.Heartbeat(path).beat({"rooms": [ROOM]}))
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        with open(path) as f:
+            self.assertEqual(json.load(f), {"rooms": [ROOM]})
+        self.assertEqual([n for n in os.listdir(os.path.dirname(path))
+                          if n != os.path.basename(path)], [],
+                         "no temp file left behind")
+
+    def test_a_heartbeat_that_cannot_be_written_COMPLAINS_ONCE(self):
+        """And never raises: a diagnostic must not stop the bridge."""
+        blocker = os.path.join(self.tmp.name, "file")
+        open(blocker, "w").close()
+        said = []
+        heart = bridge_mod.Heartbeat(os.path.join(blocker, "hb.json"),
+                                     say=said.append)
+        self.assertFalse(heart.beat({"rooms": []}))
+        self.assertFalse(heart.beat({"rooms": []}))
+        self.assertEqual(len(said), 1)
+        self.assertIn("could not write the heartbeat", said[0])
+        heart.path = os.path.join(self.tmp.name, "ok.json")
+        self.assertTrue(heart.beat({"rooms": []}))
+        heart.path = os.path.join(blocker, "hb.json")
+        heart.beat({"rooms": []})
+        self.assertEqual(len(said), 2, "a recovery re-arms the complaint")
+
+    def test_the_two_copies_of_the_heartbeat_path_agree(self):
+        saved = os.environ.get("LLM_CHAT_STORE")
+        os.environ["LLM_CHAT_STORE"] = "/x/store"
+        try:
+            path = bridge_mod.heartbeat_path("http://localhost:7717",
+                                             "/x/bridge.json",
+                                             {"LLM_CHAT_STORE": "/x/store"})
+            self.assertEqual(path, cli.hub_heartbeat_path(
+                "http://localhost:7717", "/x/bridge.json"))
+            self.assertTrue(path.startswith("/x/store/port-7717.hub-bridge-"))
+            self.assertNotEqual(path, bridge_mod.heartbeat_path(
+                "http://localhost:7717", "/x/other.json",
+                {"LLM_CHAT_STORE": "/x/store"}), "one file per config")
+        finally:
+            if saved is None:
+                os.environ.pop("LLM_CHAT_STORE")
+            else:
+                os.environ["LLM_CHAT_STORE"] = saved
+
     def test_the_two_copies_of_the_presence_path_agree(self):
         env = {"LLM_CHAT_STORE": "/x/store"}
         saved = os.environ.get("LLM_CHAT_STORE")
@@ -517,6 +631,26 @@ class OverHttpTest(unittest.TestCase):
         ).request("GET", "/v1/whoami")
         self.assertEqual(status, 401)
         self.assertIn("login page", body["error"])
+
+    def test_only_a_2xx_counts_as_the_hub_ANSWERING(self):
+        """#54: a bridge cut off from its hub must not read as working. A
+        login page (401), a refusal and an unreachable hub (0) all leave
+        `ok_at` alone."""
+        hub = self.client()
+        self.assertIsNone(hub.ok_at)
+        status, _ = self.over_http(lambda: hub.request("GET", "/v1/whoami"))
+        self.assertEqual(status, 200)
+        stamped = hub.ok_at
+        self.assertIsNotNone(stamped)
+        refused = self.client(dev_namespace_header=False)
+        status, _ = self.over_http(
+            lambda: refused.request("GET", "/v1/whoami"))
+        self.assertEqual(status, 401)
+        self.assertIsNone(refused.ok_at)
+        self.server.server_close()
+        status, _ = hub.request("GET", "/v1/whoami")
+        self.assertEqual(status, 0)
+        self.assertEqual(hub.ok_at, stamped)
 
     def test_an_access_credential_is_sent_and_a_missing_secret_refused(self):
         hub = bridge_mod.Hub(dict(self.config, access={
