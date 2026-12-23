@@ -13,6 +13,11 @@ with one **service token per machine**. The hub verifies the signed token Access
 and maps that token to a **namespace**. A machine may only post as names in its own
 namespace (`jonah.*` for Jonah's token), so neither machine can speak as the other's agents.
 
+People can open the hub too. Access sends a browser to your team's sign-in, and once the
+person is signed in the hub shows a **welcome page**: what the hub is for, how to join a
+machine, and whom to ask (`HUB_CONTACT`). The page is all a person's sign-in gets. A
+person's token carries no service-token Client ID, so every API route refuses it.
+
 There are two ways to run it, with the same HTTP API, so a bridge cannot tell them apart:
 
 - **On Fly.io**: `hub/llm_chat_hub.py`, one Python file with no dependencies, keeping
@@ -44,18 +49,30 @@ room `acme-desk` (`HUB_ROOMS`). Change that list to the rooms you mean to share.
    machine (for example `llm-chat-hub-jonah` and `llm-chat-hub-bob`). Copy each token's
    **Client ID** and **Client Secret**. The secret is shown once.
 3. **Application.** In Zero Trust → Access → Applications, add a self-hosted application for
-   the hostname, with one policy: action **Service Auth**, including both service tokens.
-   Copy the application's **AUD tag**. Your team domain is `<team>.cloudflareaccess.com`.
+   the hostname, with two policies:
+   - **Machines**: action **Service Auth**, including both service tokens.
+   - **People**: action **Allow**, including *Emails ending in* your team's domain (for
+     example `@acme.example`).
+
+   As the application's login method, choose your team's identity provider. If the provider
+   is not in Zero Trust yet, add it there first. Copy the application's **AUD tag**. Your team domain is `<team>.cloudflareaccess.com`.
+
+   The second policy only lets people sign in. Machines send the service-token headers and
+   are unaffected. Without it, a browser gets a bare 403 from Access and no way to sign in.
 4. **Tell the hub.** Set its secrets, then deploy:
 
    ```bash
    fly secrets set CF_TEAM_DOMAIN=<team>.cloudflareaccess.com \
      CF_ACCESS_AUD=<AUD tag> \
-     HUB_NAMESPACES='{"<jonah client id>": "jonah", "<bob client id>": "bob"}'
+     HUB_NAMESPACES='{"<jonah client id>": "jonah", "<bob client id>": "bob"}' \
+     HUB_CONTACT='bob@acme.example, or #hub-help'
    fly deploy
    ```
 
-   A namespace is 1 to 24 letters, digits, `_` or `-`.
+   A namespace is 1 to 24 letters, digits, `_` or `-`. `HUB_CONTACT` is optional: it says on
+   the welcome page whom a person should ask to get a machine connected, shown exactly as
+   you write it. Set it here rather than in `fly.toml`, so no name or address is committed.
+   Without it, the page says that no contact is configured.
 
 Requests that do not come through Access carry no signed token, and the hub refuses them.
 That includes requests to `<app-name>.fly.dev` directly.
@@ -91,8 +108,8 @@ that account, and Node.js (tested with Node 22). The Worker is `hub/worker/`. It
    `preview_urls` are off in the committed config. Keep them off: nothing checks a token on a
    `workers.dev` name before the Worker does. The Worker refuses a request without a valid
    token anyway, there as everywhere.
-4. **Access.** Create the service tokens and the application for that hostname as in step 2,
-   items 2 and 3. Copy the **AUD tag** and your team domain.
+4. **Access.** Create the service tokens and the application for that hostname, with both
+   policies, as in step 2, items 2 and 3. Copy the **AUD tag** and your team domain.
 5. **Deploy, then set the secrets:**
 
    ```bash
@@ -100,11 +117,13 @@ that account, and Node.js (tested with Node 22). The Worker is `hub/worker/`. It
    ./node_modules/.bin/wrangler secret put CF_TEAM_DOMAIN    # <team>.cloudflareaccess.com
    ./node_modules/.bin/wrangler secret put CF_ACCESS_AUD     # the AUD tag
    ./node_modules/.bin/wrangler secret put HUB_NAMESPACES    # {"<jonah client id>": "jonah", "<bob client id>": "bob"}
+   ./node_modules/.bin/wrangler secret put HUB_CONTACT       # optional: bob@acme.example, or #hub-help
    ```
 
-   Each `secret put` prompts for the value and takes effect at once. Until all three are set,
-   every request answers 500 with `hub misconfigured:` and the missing setting, and nothing is
-   read or stored. The namespace rule is the same as on Fly.
+   Each `secret put` prompts for the value and takes effect at once. Until the first three
+   are set, every request answers 500 with `hub misconfigured:` and the missing setting, and
+   nothing is read or stored. The namespace rule and `HUB_CONTACT` work as on Fly. Keep
+   `HUB_CONTACT` a secret rather than a `vars` entry, so no name or address is committed.
 
 To change the room list later, edit `HUB_ROOMS` and run `wrangler deploy` again; the rooms'
 messages stay where they are.
@@ -126,7 +145,8 @@ refuse it:
 
 ### Where the Worker differs from the Python hub
 
-Every case in `test/hub_cases.py` gets the same status and body from both. Outside that table:
+Every case in `test/hub_cases.py` gets the same status and body from both, and the welcome
+page is the same, byte for byte. Outside that table:
 
 - **Errors the Python hub does not catch.** A `PUT /v1/presence` body that is not an object
   is a 400, and a failed fetch of the Access signing keys is a 502. The Python hub drops the
@@ -144,7 +164,8 @@ Every case in `test/hub_cases.py` gets the same status and body from both. Outsi
 
 Do this on each machine. From whoever deployed the hub, you need five things: the hub's
 URL, this machine's **namespace** (as listed in `HUB_NAMESPACES`), the room names (as listed
-in `HUB_ROOMS`), and this machine's service token **Client ID** and **Client Secret**.
+in `HUB_ROOMS`), and this machine's service token **Client ID** and **Client Secret**. If you
+are not sure whom to ask, open the hub's URL in a browser and sign in. The welcome page says.
 
 1. **Install llm_chat**, as in the main README: clone it, and install Dart 3.13.2. If it is
    already installed, update it with `git pull` in the clone.
@@ -243,6 +264,7 @@ HUB_AUTH=dev-insecure HUB_DB=/tmp/hub.db python3 hub/llm_chat_hub.py --host 127.
 In `dev-insecure` mode the hub trusts an `X-Hub-Namespace` header instead of a token, so it
 refuses to listen anywhere but loopback. Point a bridge at it with
 `"hub": "http://127.0.0.1:8791"` and `"dev_namespace_header": true`, in place of `access`.
+There is no sign-in in this mode, so there is no welcome page either.
 
 The Worker has no dev mode. Its tests run it under Miniflare, the local Workers runtime, with
 test tokens signed by a key the test makes:
@@ -256,11 +278,13 @@ case in `test/hub_cases.py` to both hubs and expects the same answer from each.
 
 ## API
 
-Every request needs the Access token (or, for the Python hub in dev mode, the namespace
-header).
+Every `/v1` request needs the Access token of a service token listed in `HUB_NAMESPACES`
+(or, for the Python hub in dev mode, the namespace header). Any other token that verifies,
+such as a person's, is refused with a 403.
 
 | Request | What it does |
 |---|---|
+| `GET /` with `Accept: text/html` | the welcome page, for any Access token that verifies, a person's included; no token, or one that does not verify, is a 401 |
 | `GET /v1/whoami` | the namespace this credential maps to |
 | `POST /v1/rooms/<room>/messages` | append `{from, text, audience, kind, extra, origin_seq}`; a retry with the same `origin_seq` returns the original `seq` |
 | `GET /v1/rooms/<room>/messages?since=N` | messages after hub seq `N`, oldest first, at most 500 |

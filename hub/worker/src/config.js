@@ -52,5 +52,8 @@ export function configFromEnv(env) {
     teamDomain: env.CF_TEAM_DOMAIN,
     audience: env.CF_ACCESS_AUD,
     rooms: rooms.length ? new Set(rooms) : null,
+    // Optional: whom a person asks to get a machine connected, shown on the
+    // welcome page. Set per hub, never committed.
+    contact: env.HUB_CONTACT || "",
   };
 }

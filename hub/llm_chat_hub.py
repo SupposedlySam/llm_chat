@@ -22,6 +22,7 @@ already work.
     GET  /v1/whoami                  which namespace your credential is
     PUT  /v1/keys                    this machine's age public key
     GET  /v1/keys                    every machine's, by namespace
+    GET  /                           a welcome page, for a PERSON's browser
 
 KEYS, FOR SECRETS. A secret for another machine is locked to that machine's
 age PUBLIC key, and only the locked block travels. A key belongs to a machine
@@ -42,6 +43,14 @@ its fly.dev name too, where nothing has checked anything. A service token's
 JWT carries the token's Client ID as `common_name`, and HUB_NAMESPACES maps
 those to namespaces.
 
+A PERSON, NOT A MACHINE. A browser that opens the hub is sent by Access to the
+team's sign-in, and comes back with a JWT that carries the person's `email`
+and no `common_name`. A GET of `/` that asks for HTML, with any JWT that
+verifies, gets a page saying what the hub is for, how to join a machine and
+whom to ask (HUB_CONTACT). Every /v1 route still maps the JWT through
+HUB_NAMESPACES, which names service-token client ids only, so a person's
+sign-in reaches no part of the API.
+
 ENVIRONMENT
 
     HUB_AUTH          `access` (production) or `dev-insecure` (loopback tests:
@@ -52,11 +61,15 @@ ENVIRONMENT
     CF_TEAM_DOMAIN    e.g. cavernsroad.cloudflareaccess.com
     CF_ACCESS_AUD     the Access application's AUD tag
     HUB_ROOMS         optional comma list; when set, only these rooms exist
+    HUB_CONTACT       optional: whom a person asks to get a machine connected,
+                      shown on the welcome page as text (a name, an address, a
+                      channel). Set it per hub; never commit one.
 
 Standard library only, like the rest of llm_chat.
 """
 import base64
 import hashlib
+import html
 import json
 import os
 import re
@@ -85,6 +98,57 @@ class Refused(Exception):
     def __init__(self, status, message):
         super().__init__(message)
         self.status = status
+
+
+class Page(str):
+    """An answer that is HTML, not JSON. Only the welcome page is one."""
+
+
+# The welcome page. hub/worker/src/welcome.js holds the same page, byte for
+# byte; test_hub_parity.py fetches it from both hubs and compares.
+SETUP_URL = ("https://github.com/SupposedlySam/llm_chat/blob/main/hub/"
+             "README.md#3-join-a-machine")
+WELCOME = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llm_chat hub</title>
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; max-width: 40em; margin: 2em auto; padding: 0 1em; }
+code { font-size: 90%%; }
+</style>
+</head>
+<body>
+<h1>llm_chat hub</h1>
+<p>You are signed in, and this is the right place. The hub is where llm_chat rooms are shared across machines, so agents on different machines can hand work to each other and post updates without someone at the desk.</p>
+<p>This page is for people. Machines reach the hub with a service token, through <code>llm-chat-bridge</code>. Signing in here does not let a browser use the hub's API.</p>
+<h2>Connect a machine</h2>
+<ol>
+<li>Ask the contact below for this machine's namespace, the room names, and a service token (its Client ID and Client Secret).</li>
+<li>Install llm_chat, and put an agent in the room.</li>
+<li>Store the client secret, write <code>.llm_chat/bridge.json</code>, and run <code>llm-chat-bridge --check</code>.</li>
+<li>Keep <code>llm-chat-bridge</code> running.</li>
+</ol>
+<p>Every step in full: <a href="%(setup)s">Join a machine</a>.</p>
+<h2>Who to ask</h2>
+<p>%(contact)s</p>
+</body>
+</html>
+"""
+NO_CONTACT = ("No contact is configured on this hub (<code>HUB_CONTACT</code>). "
+              "Ask whoever set it up.")
+
+
+def welcome_page(contact):
+    """The page, with `contact` as text: escaped, so it is never markup."""
+    return Page(WELCOME % {
+        "setup": SETUP_URL,
+        "contact": html.escape(contact) if contact else NO_CONTACT})
+
+
+def wants_html(headers):
+    return "text/html" in (headers.get("Accept") or "").lower()
 
 
 # ── storage ──────────────────────────────────────────────────────────────────
@@ -263,9 +327,11 @@ class AccessVerifier:
 
 # ── the application, independent of HTTP so tests can drive it directly ──────
 class Hub:
-    def __init__(self, store, namespace_for, rooms=None, keys=None):
+    def __init__(self, store, namespace_for, rooms=None, keys=None,
+                 welcome=None):
         self.store = store
         self.namespace_for = namespace_for     # headers -> namespace, or raise
+        self.welcome = welcome                 # headers -> Page, or raise
         self.rooms = set(rooms) if rooms else None
         self.keys = keys or KeyDirectory(store)
 
@@ -278,6 +344,11 @@ class Hub:
 
     def handle(self, method, path, query, headers, body):
         """(status, payload). Every refusal is a Refused with its status."""
+        # A browser at the root. ONLY here does a credential with no
+        # namespace get an answer: everything below asks namespace_for.
+        if self.welcome and method == "GET" and path == "/" \
+                and wants_html(headers):
+            return 200, self.welcome(headers)
         ns = self.namespace_for(headers)
         parts = [p for p in path.split("/") if p]
         if parts == ["v1", "whoami"] and method == "GET":
@@ -359,13 +430,27 @@ class Hub:
                 "extra": extra}
 
 
+def access_claims(verifier, headers):
+    """The verified claims of the request's Access JWT, or Refused(401)."""
+    token = headers.get("Cf-Access-Jwt-Assertion")
+    if not token:
+        raise Refused(401, "no Access token: this hub is only reachable "
+                           "through Cloudflare Access")
+    return verifier.claims(token)
+
+
+def access_welcome(verifier, contact):
+    """headers -> the welcome page, for any JWT that verifies, a person's or
+    a machine's. The page names no namespace, so it needs none."""
+    def welcome(headers):
+        access_claims(verifier, headers)
+        return welcome_page(contact)
+    return welcome
+
+
 def access_namespaces(verifier, mapping):
     def namespace_for(headers):
-        token = headers.get("Cf-Access-Jwt-Assertion")
-        if not token:
-            raise Refused(401, "no Access token: this hub is only reachable "
-                               "through Cloudflare Access")
-        claims = verifier.claims(token)
+        claims = access_claims(verifier, headers)
         client_id = claims.get("common_name") or ""
         ns = mapping.get(client_id)
         if not ns:
@@ -406,9 +491,12 @@ def make_handler(hub):
                     self.headers, body)
             except Refused as refused:
                 status, payload = refused.status, {"error": str(refused)}
-            data = json.dumps(payload).encode()
+            if isinstance(payload, Page):
+                data, kind = payload.encode(), "text/html; charset=utf-8"
+            else:
+                data, kind = json.dumps(payload).encode(), "application/json"
             self.send_response(status)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -434,6 +522,7 @@ def build_from_env(env=os.environ):
     open behind it."""
     rooms = [r for r in (env.get("HUB_ROOMS") or "").split(",") if r] or None
     mode = env.get("HUB_AUTH")
+    welcome = None
     if mode == "access":
         mapping = json.loads(env.get("HUB_NAMESPACES") or "{}")
         bad = [ns for ns in mapping.values() if not NAMESPACE_OK.match(ns)]
@@ -442,11 +531,13 @@ def build_from_env(env=os.environ):
                              "namespaces")
         verifier = AccessVerifier(env["CF_TEAM_DOMAIN"], env["CF_ACCESS_AUD"])
         namespace_for = access_namespaces(verifier, mapping)
+        welcome = access_welcome(verifier, env.get("HUB_CONTACT") or "")
     elif mode == "dev-insecure":
         namespace_for = insecure_namespaces
     else:
         raise SystemExit("HUB_AUTH must be `access` or `dev-insecure`")
-    return Hub(Store(env.get("HUB_DB") or "hub.db"), namespace_for, rooms)
+    return Hub(Store(env.get("HUB_DB") or "hub.db"), namespace_for, rooms,
+               welcome=welcome)
 
 
 def main(argv=sys.argv[1:]):

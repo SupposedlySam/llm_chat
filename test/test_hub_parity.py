@@ -42,20 +42,30 @@ hub_mod = load(os.path.join("hub", "llm_chat_hub.py"), "llm_chat_hub")
 WORKER = os.path.join(ROOT, "hub", "worker")
 
 
+def _body(response):
+    """The decoded JSON, or a hub_cases.Html when the answer is a page."""
+    data = response.read()
+    if (response.headers.get("Content-Type") or "").startswith("text/html"):
+        return hub_cases.Html(data.decode("utf-8"))
+    return json.loads(data or b"null")
+
+
 def send(url, step):
-    """(status, JSON) for one step, as any HTTP client sees it."""
+    """(status, body) for one step, as any HTTP client sees it."""
     headers = {"Content-Type": "application/json"}
     assertion = hub_cases.assertion(step.credential)
     if assertion:
         headers["Cf-Access-Jwt-Assertion"] = assertion
+    if step.accept:
+        headers["Accept"] = step.accept
     request = urllib.request.Request(url + step.path, data=step.payload(),
                                      method=step.method, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
-            return response.status, json.loads(response.read() or b"null")
+            return response.status, _body(response)
     except urllib.error.HTTPError as refused:
         with refused:
-            return refused.code, json.loads(refused.read() or b"null")
+            return refused.code, _body(refused)
 
 
 class PythonHub:
@@ -66,17 +76,18 @@ class PythonHub:
         self.test = test
         self.log = io.StringIO()
 
-    def start(self, rooms=None):
+    def start(self, rooms=None, contact=None):
         tmp = tempfile.TemporaryDirectory()
         self.test.addCleanup(tmp.cleanup)
         store = hub_mod.Store(os.path.join(tmp.name, "hub.db"))
         self.test.addCleanup(store.db.close)
         verifier = hub_mod.AccessVerifier(tokens.TEAM, tokens.AUD,
                                           fetch=lambda url: tokens.certs())
-        # The same parse build_from_env gives HUB_ROOMS.
+        # The same parse build_from_env gives HUB_ROOMS and HUB_CONTACT.
         allowed = [r for r in (rooms or "").split(",") if r] or None
-        hub = hub_mod.Hub(store, hub_mod.access_namespaces(
-            verifier, hub_cases.NAMESPACES), allowed)
+        hub = hub_mod.Hub(
+            store, hub_mod.access_namespaces(verifier, hub_cases.NAMESPACES),
+            allowed, welcome=hub_mod.access_welcome(verifier, contact or ""))
         self.server = HTTPServer(("127.0.0.1", 0), hub_mod.make_handler(hub))
         self.server.timeout = 0.05
         self.test.addCleanup(self.server.server_close)
@@ -148,11 +159,13 @@ class WorkerHub:
     def __init__(self, test):
         self.test = test
 
-    def start(self, rooms=None):
+    def start(self, rooms=None, contact=None):
         env = {"HUB_AUTH": "access", "CF_TEAM_DOMAIN": tokens.TEAM,
                "CF_ACCESS_AUD": tokens.AUD,
                "HUB_NAMESPACES": json.dumps(hub_cases.NAMESPACES),
                "HUB_ROOMS": rooms or ""}
+        if contact is not None:
+            env["HUB_CONTACT"] = contact
         self.url = self.ask({"op": "start", "env": env,
                              "jwks": tokens.certs()})["url"]
 
@@ -169,7 +182,7 @@ class Contract:
     the case and every case runs even when one fails."""
 
     def run_case(self, case):
-        self.driver.start(case.rooms)
+        self.driver.start(case.rooms, case.contact)
         saved = {}
         for i, step in enumerate(case.steps):
             where = "step %d, %s %s as %s" % (i + 1, step.method, step.path,
@@ -229,6 +242,17 @@ class WorkerHubContract(Contract, unittest.TestCase):
     def setUp(self):
         self.driver = WorkerHub(self)
 
+    def test_the_welcome_page_is_the_python_hubs_byte_for_byte(self):
+        """Two copies of one page, one per hub: this keeps them one page."""
+        for contact in (hub_cases.CONTACT, None):
+            with self.subTest(contact=contact):
+                self.driver.start(contact=contact)
+                status, page = self.driver.request(hub_cases.Step(
+                    "GET", "/", 200, as_="person", accept=hub_cases.BROWSER))
+                self.assertEqual(status, 200)
+                self.assertIsInstance(page, hub_cases.Html)
+                self.assertEqual(str(page), hub_mod.welcome_page(contact))
+
 
 class TableTest(unittest.TestCase):
     """The table itself: a case that cannot fail is not a case."""
@@ -249,9 +273,19 @@ class TableTest(unittest.TestCase):
                                  (hub_cases.ANY_INT, True),
                                  (hub_cases.ANY_STR, ""),
                                  (hub_cases.Contains("x"), 7),
+                                 (hub_cases.Contains("x", "y"), "x"),
+                                 (hub_cases.Lacks("x", "y"), "ay"),
+                                 (hub_cases.Lacks("x"), 7),
+                                 (hub_cases.Page(), "a plain str"),
+                                 (hub_cases.Page(), {"error": "x"}),
+                                 (hub_cases.Page(hub_cases.Contains("y")),
+                                  hub_cases.Html("x")),
                                  ({"a": 1}, [1])):
             with self.subTest(expected=expected, actual=actual):
                 self.assertIsNotNone(mismatch(expected, actual, saved))
+        self.assertIsNone(mismatch(hub_cases.Page(
+            hub_cases.Contains("x", "y"), hub_cases.Lacks("z")),
+            hub_cases.Html("xy"), saved))
         self.assertIsNone(mismatch(hub_cases.Save("t"), 5, saved))
         self.assertIsNone(mismatch(hub_cases.Same("t"), 5, saved))
         self.assertIsNotNone(mismatch(hub_cases.Same("t"), 6, saved))

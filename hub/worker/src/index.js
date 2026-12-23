@@ -7,7 +7,7 @@
 // rules.js; where it is kept is storage.js and objects.js.
 
 import { env as startupEnv } from "cloudflare:workers";
-import { AccessVerifier, accessNamespaces } from "./access.js";
+import { AccessVerifier, accessNamespaces, accessWelcome } from "./access.js";
 import { ConfigError, configFromEnv, refuseInsecure } from "./config.js";
 import { Hub } from "./hub.js";
 import { MAX_BODY, Refused } from "./rules.js";
@@ -39,8 +39,10 @@ function verifierFor(config) {
 export function hubFromEnv(env) {
   const config = configFromEnv(env);
   const directory = env.DIRECTORY.get(env.DIRECTORY.idFromName("directory"));
+  const verifier = verifierFor(config);
   return new Hub({
-    namespaceFor: accessNamespaces(verifierFor(config), config.namespaces),
+    namespaceFor: accessNamespaces(verifier, config.namespaces),
+    welcome: accessWelcome(verifier, config.contact),
     rooms: config.rooms,
     roomLog: (room) => env.ROOMS.get(env.ROOMS.idFromName(room)),
     directory,
@@ -72,14 +74,14 @@ function json(status, payload) {
 
 export async function serve(request, env, makeHub = hubFromEnv) {
   const url = new URL(request.url);
-  let status, payload;
+  let status, payload, html;
   try {
     if (!METHODS.has(request.method)) {
       throw new Refused(501, `unsupported method ${request.method}`);
     }
     const hub = makeHub(env);
     const body = await readBody(request);
-    ({ status, payload } = await hub.handle({
+    ({ status, payload, html } = await hub.handle({
       method: request.method, path: url.pathname, query: url.searchParams,
       headers: request.headers, body }));
   } catch (error) {
@@ -98,6 +100,10 @@ export async function serve(request, env, makeHub = hubFromEnv) {
   }
   // Method, path and status only. Never bodies: they are messages.
   console.log(`${request.method} ${url.pathname}${url.search} ${status}`);
+  if (html !== undefined) {
+    return new Response(html, {
+      status, headers: { "Content-Type": "text/html; charset=utf-8" } });
+  }
   return json(status, payload);
 }
 
