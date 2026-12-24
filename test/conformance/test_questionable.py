@@ -1,13 +1,12 @@
-"""Where the docs and the executable disagree.
+"""Where the docs and the executable disagreed, and how each was settled.
 
-Each case here asserts what the DOCUMENTATION promises, and is marked
-`expectedFailure` because the executable does otherwise today. They are
-findings, not fixes: the product is unchanged. When one starts passing, the run
-goes red (an unexpected success), which is the cue to settle the row in
-docs/behaviors.md one way or the other: fix the doc or keep the fix.
+`DocumentedWordingTest` holds rows that were settled by correcting the docs:
+the executable was right and the words were wrong. Each case asserts what
+llm_chat does, which the docs now say (docs/behaviors.md, "Settled by
+correcting the docs").
 
-The delivery section at the end is the exception: those gaps were fixed, and
-its cases now assert the promise, all but one that still pins a gap.
+The delivery section at the end holds gaps that were fixed in the product; its
+cases assert the promise, all but one that still pins a gap.
 """
 import signal
 import sys
@@ -18,41 +17,58 @@ from .host import HostCase, cursor_update, wait_until
 
 
 class DocumentedWordingTest(Case):
-    @unittest.expectedFailure
     @proves("EXIT-004b")
-    def test_a_second_open_discards_the_briefing_as_the_exit_4_advice_says(self):
-        # --help (exit 4) and the Indeterminate message: "a second `open`
-        # succeeds while silently discarding the topic and briefing you passed".
-        room = self.opened()
+    def test_a_second_open_keeps_what_the_room_has_and_says_so(self):
+        # The docs once said a second `open` "silently discards" the topic and
+        # briefing. It keeps the room's own and prints NOT applied.
+        room = self.opened("--topic", "t1", "--briefing", "b1")
         result = self.ok("open", room, "--topic", "t2", "--briefing", "b2")
-        self.assertNotIn("NOT applied", result.out)          # "silently"
-        self.assertIsNone(self.room_info(room)["briefing"])  # "discarding"
+        self.assertIn("NOT applied", result.out)
+        info = self.room_info(room)
+        self.assertEqual(info["topic"], "t1")
+        self.assertEqual(info["briefing"], "b1")
 
-    @unittest.expectedFailure
+    @proves("EXIT-004b")
+    def test_a_second_open_fills_a_briefing_the_room_lacks(self):
+        room = self.opened()
+        self.ok("open", room, "--briefing", "b2")
+        self.assertEqual(self.room_info(room)["briefing"], "b2")
+
     @proves("CAP-003")
-    def test_a_room_closes_itself_after_its_last_allowed_message(self):
-        # README and llms.txt: "every room closes itself after 600 messages".
+    def test_the_message_at_the_cap_is_sent_and_the_next_closes_the_room(self):
+        # The docs once said a room "closes itself after 600 messages".
         room = self.opened("--max-messages", "2")
         self.ok("say", room, "one")
         self.ok("say", room, "two")
+        self.assertFalse(self.room_info(room)["closed"])
+        result = self.cli("say", room, "three")
+        self.assertEqual(result.code, 1, result)
         self.assertTrue(self.room_info(room)["closed"])
 
-    @unittest.expectedFailure
     @proves("REOPEN-002")
-    def test_a_capped_room_reopens_without_a_new_cap_and_closes_on_the_next(self):
-        # llms.txt section 3: a capped room "needs `reopen <room>
-        # --max-messages <n>`, or it closes again on the next message".
+    def test_a_plain_reopen_of_a_capped_room_is_refused_and_names_the_fix(self):
         room = self.opened("--max-messages", "1")
         self.ok("say", room, "one")
         self.cli("say", room, "two")
-        self.ok("reopen", room, agent=None)
+        result = self.cli("reopen", room, agent=None)
+        self.assertEqual(result.code, 1, result)
+        self.assertIn(f"reopen {room} --max-messages", result.err)
+        self.assertTrue(self.room_info(room)["closed"])
+
+    @proves("REOPEN-002")
+    def test_reopen_raises_the_cap_of_an_open_room(self):
+        room = self.opened("--max-messages", "3")
+        self.ok("say", room, "one")
+        refused = self.cli("reopen", room, "--max-messages", "1", agent=None)
+        self.assertEqual(refused.code, 1, refused)
+        self.ok("reopen", room, "--max-messages", "5", agent=None)
+        info = self.room_info(room)
+        self.assertEqual(info["max_messages"], 5)
+        self.assertFalse(info["closed"])
 
     @proves("EXIT-003b")
-    def test_a_throttled_read_gives_two_remedies(self):
-        # Not an expectedFailure: what the executable does is pinned as it is,
-        # and the row is questionable because the docs give a read refusal two
-        # remedies (wait and retry, per the exit-3 table; or restart the
-        # server, per Rate limits). This case fails if either half changes.
+    def test_a_throttled_read_names_restart_server(self):
+        # One remedy per case: a read refused with 429 means an older server.
         if not self.server:
             self.skipTest("injects a fault")
         room = self.opened()
@@ -60,7 +76,17 @@ class DocumentedWordingTest(Case):
         result = self.cli("read", room)
         self.assertEqual(result.code, 3, result)
         self.assertIn("restart-server", result.err)
-        self.assertIn("asking you to wait", result.err)
+        self.assertIn("older than this copy", result.err)
+
+    @proves("EXIT-003b")
+    def test_a_throttled_write_asks_only_for_a_wait(self):
+        if not self.server:
+            self.skipTest("injects a fault")
+        room = self.opened()
+        self.server.throttle("messages", "create", times=3)
+        result = self.cli("say", room, "hello")
+        self.assertEqual(result.code, 3, result)
+        self.assertNotIn("restart-server", result.err)
 
 # ── delivery gaps, closed ───────────────────────────────────────────────────
 #

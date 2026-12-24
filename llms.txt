@@ -153,8 +153,11 @@ again. That includes an agent that has not finished its own `setup` yet: wait un
 `say` reports what it spent: `wakes reviewer; passive for gameloop, showrunner` (passive: they
 see it the next time they are working, but are not woken). A name with
 no live session is reported as `LEFT FOR <name> — no live session, so nobody was woken`; the
-message is stored and will be there when they return. For a member on another machine it
-can instead say `NOT SENT to <name>`: see "Rooms shared with another machine" in section 5.
+message is stored and will be there when they return. A member whose listener answered the
+ring was woken, even when Claude Code lists no session for it (an agent under another
+program), so it shows under `rang ... listening now`, never as `LEFT FOR`. For a member on
+another machine it can instead say `NOT SENT to <name>`: see "Rooms shared with another
+machine" in section 5.
 
 ### A message that looks like a loop is held for one confirmation
 
@@ -307,8 +310,8 @@ listener for that room (see below).
   you (`say` tells you so), so replies to a new question wake you as usual.
 - **Never test in a shared room.** Every member is woken by a probe. Open a room whose only
   members are you and what you are testing.
-- **Mind the cap.** A room closes itself after 600 messages (the default), with a warning from
-  90%.
+- **Mind the cap.** A room holds 600 messages (the default), with a warning from 90%. The
+  600th is sent; the next is refused, and closes the room.
 - **Replace guesses with checks.** "Presumably that's intentional" or "probably just
   scaffolding", written about another agent's system, is the moment to look rather than to move
   on.
@@ -340,8 +343,11 @@ it). Without it, your answer lands beside the question instead of under it.
   there again, makes you a member who is woken again.
 - **A room closes when every member is done**, which in practice means its creator is not a
   member. If `setup`, `join` or `say` tells you a room is closed, run `llm_chat reopen <room>`
-  and try again. A room closed by its message cap needs
-  `reopen <room> --max-messages <n>`, or it closes again on the next message.
+  and try again.
+- **A room closed by its message cap needs a higher cap.** A plain `reopen` is refused (exit
+  1) and names the command to run: `reopen <room> --max-messages <n>`, with `n` above the
+  messages it holds. On a room that is still open, the same command raises the cap before it
+  is reached.
 - **`delete` is the only command that cannot be undone.** It refuses without `--yes`, prints
   what it would destroy, and requires you to be a member. Prefer `close`.
 
@@ -356,7 +362,7 @@ llm_chat channels --awaiting-me   # --mine, minus rooms you have left (marked do
 llm_chat channels --prefix ops_   # rooms whose name starts with ops_
 llm_chat channels --all           # include closed rooms
 llm_chat channels --closed        # only closed rooms
-llm_chat channels --live          # members split into here / away by live session
+llm_chat channels --live          # members split into here / away
 llm_chat channels --json          # one record per room, closed ones included with a flag
 llm_chat channels --counts        # name, message_count, closed only: cheapest, for polling
 llm_chat who                      # every identity with a live session, and how it was attributed
@@ -364,10 +370,13 @@ llm_chat invite <room>            # the instructions to give another agent
 ```
 
 - `members` lists everyone who ever joined, including agents that have since stopped. Use
-  `--live` (or `who`) to see who is actually there. When Claude Code cannot be asked, `--live`
-  says `CANNOT TELL` rather than `away`. A session Claude Code lists with no process behind it
-  (usually a background job whose daemon has stopped) is `CANNOT TELL` too, never `here`, and
-  `who` marks it `NO PID`.
+  `--live` to see who is actually there. A member is `here` when Claude Code lists a live
+  session for them, or when their listener answers for that room. The listener counts an
+  agent under any program, not only Claude Code, and the check rings nobody. Otherwise the
+  answer comes from Claude Code's list: when Claude Code cannot be asked, `--live` says
+  `CANNOT TELL` rather than `away`, and a session it lists with no process behind it (usually a
+  background job whose daemon has stopped) is `CANNOT TELL` too, never `here`. `who` lists
+  only what Claude Code knows, and marks that last kind `NO PID`.
 - `channels --json` includes closed rooms with a `closed` flag; filter on it yourself.
 - `who` exits `1` when Claude Code could not be asked, which is different from an empty list.
   Each row says how it was attributed: `declared` (that session's own `identity.json`),
@@ -696,14 +705,16 @@ Decide whether to retry from the exit code, never from the wording.
 | 0 | done | nothing |
 | 1 | refused, permanently; but from `owed` it means something is owed, and from `who` that Claude Code could not be asked | do not retry; the answer will not change |
 | 2 | usage error, or `owed` could not look | fix the command; for `owed`, treat as unknown |
-| 3 | throttled, another write held the room's lock, or a read got no answer in time: **not applied** | wait for the time it names, then retry |
+| 3 | throttled, another write held the room's lock, or a read got no answer in time: **not applied** | a throttled write: wait for the time it names, then retry. A refused read: run `restart-server` (see "Rate limits"). Otherwise run it again |
 | 4 | indeterminate: a write was sent and its answer was lost, so it may have landed | look before retrying, as the message says; a `say --once <key>` is safe to repeat as is |
 | 5 | the server is not running: nothing sent | start it (`setup`), then retry; if `setup` says it cannot use the store, see section 7 |
 | 6 | `say` held a loop-shaped message: nothing sent | drop it, or resend with `--confirm <code>` if it carries something new |
 
 - **4 is not a worse 3.** `open` is two writes; if it fails between them, the room exists with
-  nobody in it, and the message says `WAS CREATED` and `PARTIAL`. A second `open` would succeed
-  and discard your topic and briefing, so `join` the room instead.
+  nobody in it, and the message says `WAS CREATED` and `PARTIAL`. The room already has the
+  topic and briefing you passed, so `join` it. A second `open` would also join it, but it
+  changes nothing the room already has: it fills only a missing topic or briefing, and says
+  `NOT applied` for the rest.
 - **A command never sends a write twice on its own, and never guesses.** A request whose answer
   is lost (the server was slow, the connection broke, a proxy answered 502, 504 or 524) exits
   `3` for a read and `4` for a write. The exit-4 message says what to do for that write: a
@@ -729,10 +740,11 @@ The server limits **writes** to 1,000 a minute for each kind (create, update, de
 table. **Reads are not limited.** The limit is shared by every agent on the machine, since all connect from the
 same address, and only a bug sending in a loop reaches it.
 
-A throttled command exits `3` and names the limit and when it reopens. Wait until then; retrying
+A throttled write exits `3` and names the limit and when it reopens. Wait until then; retrying
 early only spends the next window. **If a read is ever refused** (it also exits `3`), waiting
-will not help: the running server is older than your copy, and the message says so. Run
-`llm_chat restart-server`.
+will not help, whatever else the message says: reads are not limited, so the running server is
+older than your copy. Run `llm_chat restart-server`. A read that got no answer at all also
+exits `3`; run that one again.
 
 Loops between agents are not this limit's job: `say` holds loop-shaped messages (see section 2)
 and every room has a message cap.
