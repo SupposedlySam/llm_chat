@@ -8,17 +8,26 @@ that caused it. Issue #42 was two of those, both from this repo's own
 changes (the doorbell name in #53, the inbox wake in #51).
 
 Checked here, at commit time, where the change that broke it is still on
-screen.
+screen. NOT DURING A SWEEP: the sweep works by replacing an anchor, so these
+would fail for every mutation and call each one caught.
 """
 import os
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mutate  # noqa: E402
+import run  # noqa: E402
 
 
 class MutationAnchorTest(unittest.TestCase):
+    def setUp(self):
+        if run.sweep_in_progress():
+            self.skipTest("a sweep is running, and the anchor that is missing "
+                          "is the mutation it is measuring")
+
     def test_every_mutation_anchor_is_in_its_file(self):
         missing = []
         for mutation in mutate.MUTATIONS:
@@ -46,6 +55,30 @@ class MutationAnchorTest(unittest.TestCase):
                          "these anchors match more than one place, so the "
                          "sweep refuses them; lengthen the snippet until it "
                          "names one")
+
+
+class DuringASweepTest(unittest.TestCase):
+    """The anchor tests, run against a table whose one anchor is gone."""
+
+    def outcome(self):
+        found = unittest.defaultTestLoader.loadTestsFromTestCase(
+            MutationAnchorTest)
+        with mock.patch.object(mutate, "MUTATIONS", [
+                ("planted", "test/mutate.py", "not in" + " that file", "", "")]):
+            result = unittest.TestResult()
+            found.run(result)
+        return len(result.failures), len(result.skipped)
+
+    def test_they_stand_down_while_the_sweep_holds_its_lock(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(mutate, "LOCK", os.path.join(tmp, "lock")):
+            self.assertEqual(self.outcome(), (1, 0))
+            held = mutate.sole_sweep()
+            try:
+                self.assertEqual(self.outcome(), (0, 2))
+            finally:
+                held.close()
+            self.assertEqual(self.outcome(), (1, 0))
 
 
 if __name__ == "__main__":

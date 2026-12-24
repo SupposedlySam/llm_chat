@@ -1150,7 +1150,8 @@ python3 test/mutate.py            # re-introduces past bugs; the suite must catc
 
 The suite runs against a fake server. `contract.py` checks the client against the real Dart
 schema, which the fake cannot. `mutate.py` re-introduces fixes this project has shipped, one at
-a time, and fails if the suite stays green for any of them. The runner also checks that the suite
+a time, and fails if the suite stays green for any of them. It runs every night on GitHub, and
+starts with a change that does nothing: if the suite notices that, it refuses to judge. The runner also checks that the suite
 did not modify the repo it tests, and runs with its own temporary project, data store and closed
 stdin.
 

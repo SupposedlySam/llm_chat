@@ -30,6 +30,7 @@ import argparse
 import ast
 import fcntl
 import hashlib
+import itertools
 import json
 import os
 import sys
@@ -497,6 +498,19 @@ def run_tests(name_failures=False):
     return outcome
 
 
+def ask(ids):
+    """Do any of these tests fail? Stops at the first one that does.
+
+    For the sweep's killer ledger. One process, and each file from the same
+    environ and cwd as in a run of the whole suite.
+    """
+    found = unittest.defaultTestLoader.loadTestsFromNames(ids)
+    by_file = itertools.groupby(flatten(found), lambda t: type(t).__module__)
+    units = [unittest.TestSuite(tests) for _, tests in by_file]
+    return unittest.TextTestRunner(failfast=True).run(
+        workers.from_the_start(units))
+
+
 def named_results(result):
     """The two machine-readable lines `--name-failures` prints: which tests
     FAILED, and, on a line of its own, which ERRORED.
@@ -666,6 +680,10 @@ def main():
                     help="also check every column the client sent against "
                          "lib/src/schemas/*.dart (test/contract.py), from "
                          "this same run instead of a second one")
+    ap.add_argument("--ask", nargs="+", metavar="ID",
+                    help="run only these tests, by id, stopping at the first "
+                         "that fails. For the mutation sweep, which asks the "
+                         "tests that caught a mutation last time first.")
     ap.add_argument("--worker", help=argparse.SUPPRESS)
     args = ap.parse_args()
 
@@ -687,6 +705,8 @@ def main():
         return 1
 
     hermetic()
+    if args.ask:
+        return 0 if ask(args.ask).wasSuccessful() else 1
     before = fingerprint_repo()
     globals_before = shared_callables()
 
