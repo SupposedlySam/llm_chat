@@ -127,6 +127,28 @@ SLICE_FLAG = "--slice"
 SWEPT_MARK = "SWEPT-MUTATIONS: "
 
 
+def refuse_unknown(argv):
+    """Exit 2 on any argument a sweep does not take.
+
+    With no arguments this file starts the whole sweep, so an argument it
+    ignored did the same: `--list` and `--help` each cost a full run of the
+    table to someone who had asked a question."""
+    at = 0
+    while at < len(argv):
+        if argv[at] == SLICE_FLAG:
+            at += 2             # and its value, which `requested_slice` reads
+        elif argv[at].startswith(SLICE_FLAG + "="):
+            at += 1
+        else:
+            sys.stderr.write(
+                "mutate.py: unknown argument %r. Nothing was run.\n"
+                "  mutate.py                 the whole sweep\n"
+                "  mutate.py --slice K/N     one slice of it\n"
+                "  mutate.py --probe FILE --old TEXT --new TEXT\n"
+                "  mutate.py --verify-slices LOG [LOG ...]\n" % argv[at])
+            raise SystemExit(2)
+
+
 def requested_slice(argv):
     """`(index, total)` from `--slice K/N`; `(0, 1)` — everything — when absent.
 
@@ -3332,7 +3354,7 @@ MUTATIONS = [
      "deleting it hides doctor's finding instead of fixing it"),
 
     ("pruning stubs keeps one holding anything but its lock", "bin/llm_chat",
-     '        if set(contents) - WAKE_HISTORY - {"read.lock"}:',
+     "        if set(contents) - WAKE_HISTORY - set(SESSION_LOCKS):",
      "        if False:",
      "a file nobody expected in a session directory is somebody's state, and "
      "`sync --repair` would delete it"),
@@ -3351,9 +3373,8 @@ MUTATIONS = [
      "would delete a live session's waker files"),
 
     ("pruning stubs keeps one holding UNDELIVERED messages", "bin/llm_chat",
-     '                "wake.missed", "wake.missed.told", "wake.rewake"}',
-     '                "wake.missed", "wake.missed.told", "wake.rewake",\n'
-     '                "wake.undelivered"}',
+     '                "tool.ran", "handed.json"}',
+     '                "tool.ran", "handed.json", "wake.undelivered"}',
      "wake.undelivered holds messages the listener claimed and could not "
      "post; treating it as history deletes the only copy"),
 
@@ -3390,11 +3411,18 @@ MUTATIONS = [
      "a missed wake for one session is announced to whichever session's "
      "tool call fires the hook next"),
 
+    ("the tool hook leaves its mark where the listener looks",
+     "bin/llm-chat-deliver",
+     'os.path.join(session_state(session_id), "tool.ran")',
+     'os.path.join(session_state(session_id), "tool.run")',
+     "the listener would find no sign of the turn its wake started, call the "
+     "wake dropped, and hand the same messages over a second time"),
+
     ("pruning stubs keeps one whose lock is HELD", "bin/llm_chat",
-     "                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
-     "                except OSError:\n                    kept.append(name)",
-     "                    pass\n"
-     "                except OSError:\n                    kept.append(name)",
+     "                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+     "            except OSError:\n                return False",
+     "                pass\n"
+     "            except OSError:\n                return False",
      "unlinking a lock a reader holds lets the next reader lock a different "
      "inode, so two deliverers race on one cursor and a message is shown twice"),
 
@@ -4018,8 +4046,8 @@ MUTATIONS = [
      "which is how a report stops being believed"),
 
     ("a stale tool mark is not a running turn", "bin/llm-chat-wake",
-     '            os.path.join(STATE, "probe", "post-tool-use")) > at',
-     '            os.path.join(STATE, "probe", "post-tool-use")) > 0',
+     "        return os.path.getmtime(tool_mark()) > at",
+     "        return os.path.getmtime(tool_mark()) > 0",
      "every project that has ever run a tool has that mark, so a presence "
      "check silences the missed-wake report everywhere at once and leaves it "
      "looking healthy"),
@@ -4380,6 +4408,32 @@ MUTATIONS = [
      "    if False:\n        return False",
      "a later wake's landing deletes the text of an earlier one that never "
      "landed"),
+
+    ("a neighbour's tool call is not this session's turn",
+     "bin/llm-chat-wake",
+     '    if _SID:\n        return os.path.join(SESSION_STATE, "tool.ran")',
+     '    if False:\n        return os.path.join(SESSION_STATE, "tool.ran")',
+     "another session in the project runs a tool, and the saved copy of a "
+     "wake this session never saw is deleted"),
+
+    ("a failed post that was not saved is not claimed", "bin/llm-chat-wake",
+     "    if resolve_posted(landed=False) or park(text):",
+     "    if resolve_posted(landed=False) or park(text) or True:",
+     "no post and a full disk: the messages are marked read and nobody has "
+     "them"),
+
+    ("a late turn that ran tools is a landing", "bin/llm-chat-wake",
+     '        resolve_posted(landed=(event == "Stop" and in_time\n'
+     "                               and tool_ran_since(at)), at=at)",
+     "        resolve_posted(landed=False, at=at)",
+     "a wake that was read is reported as undelivered whenever its turn ends "
+     "just after the grace window"),
+
+    ("a reload is not a tool call", "bin/llm-chat-deliver",
+     '    if event == "PostToolUse":      # a reload runs this too',
+     "    if True:      # a reload runs this too",
+     "a window reload after a dropped wake counts as the turn, and the saved "
+     "text is deleted"),
 
     ("an earlier unproved wake is parked, not overwritten",
      "bin/llm-chat-wake",
@@ -6306,6 +6360,7 @@ def main():
 
     # BEFORE THE COPY, so a bad --slice is refused in a second rather than
     # after the tree has been copied once per worker.
+    refuse_unknown(sys.argv[1:])
     where = requested_slice(sys.argv[1:])
 
     # ISOLATE FIRST. Everything below mutates source files, and until this

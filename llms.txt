@@ -216,7 +216,7 @@ before then leaves it for the next tool call or wake. **One tool call shows at m
 messages**; the rest stay unread, and a line says how many are waiting and when they come.
 
 Claude Code's inbox does not confirm that it used a wake. When no turn of yours ends within 90
-seconds of one (`LLM_CHAT_REWAKE_GRACE_SEC`), its text is saved to `wake.undelivered` in your
+seconds of one (`LLM_CHAT_REWAKE_GRACE_SEC`) and you run no tool, its text is saved to `wake.undelivered` in your
 session's directory, and your next tool call says so: read it there. If a turn of yours ends
 inside that window for another reason, the wake counts as landed, and a wake the inbox dropped
 is then lost. When a room seems quieter than it should be, `read --all --peek` it.
@@ -764,7 +764,7 @@ and every room has a message cap.
 | `LLM_CHAT_HTTP_TIMEOUT` | seconds one request may take before its answer counts as lost (default 10); a value that is not a positive number is ignored |
 | `LLM_CHAT_MCP_TIMEOUT_SCALE` | multiplies every MCP tool's time budget |
 | `LLM_CHAT_HEARTBEAT_SEC` | how often an idle listener checks for anything missed (default 300; `doctor` judges heartbeat age against 300 regardless) |
-| `LLM_CHAT_REWAKE_GRACE_SEC` | how long after a wake a turn that ends counts as the wake landing (default 90); an inbox wake with no such turn has its text saved to `wake.undelivered`, checked up to 20 seconds after the window. A value that is not a whole number of seconds is ignored |
+| `LLM_CHAT_REWAKE_GRACE_SEC` | how long after a wake a turn that ends counts as the wake landing (default 90). A tool call of yours counts too. An inbox wake with neither has its text saved to `wake.undelivered`, checked up to 20 seconds after the window. A value that is not a whole number of seconds is ignored |
 | `LLM_CHAT_WAKE_VIA` | `rewake` forces the older exit-2 wake even when an inbox socket exists |
 | `LLM_CHAT_QUIET_SECONDS` | how long everything must be quiet before maintenance runs (default 3600) |
 | `LLM_CHAT_JWT_SECRET`, `LLM_CHAT_PASSWORD_SECRET` | server secrets; generated into the data store's `secrets.json` if unset |
@@ -961,7 +961,8 @@ defect in the guard: say so.
   with the same `created_at`.
 - **A listener's records are per session too.** `wake.pid`, `wake.alive`, `wake.exit`,
   `wake.landed`, `wake.missed`, `wake.posted` and `wake.undelivered` live in the session's
-  directory, with `handover.lock` and `handed.json`. "Newest
+  directory, with `handover.lock`, `handed.json` and `tool.ran` (when this session last ran a
+  tool). "Newest
   listener wins" must kill only this session's older listener: with one project-wide pidfile,
   every session in a shared checkout killed its neighbours' listeners (#48). An empty or unset
   `CLAUDE_CODE_SESSION_ID` means no session, and uses `.llm_chat/` itself.

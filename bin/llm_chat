@@ -1236,9 +1236,14 @@ def live_sessions(project=None):
 
 
 # What a session's waker leaves in its directory that says only what HAPPENED.
-# wake.undelivered is deliberately absent: it holds messages.
+# wake.undelivered and wake.posted are deliberately absent: they hold messages.
 WAKE_HISTORY = {"wake.pid", "wake.alive", "wake.exit", "wake.landed",
-                "wake.missed", "wake.missed.told", "wake.rewake"}
+                "wake.missed", "wake.missed.told", "wake.rewake",
+                "tool.ran", "handed.json"}
+
+# The locks a session's readers take in its directory: `read` holds the first,
+# a hook handing messages over holds the second.
+SESSION_LOCKS = ("read.lock", "handover.lock")
 
 
 def waker_running_in(path) -> bool:
@@ -1266,6 +1271,35 @@ def waker_running_in(path) -> bool:
     return False
 
 
+def remove_unheld_locks(path) -> bool:
+    """Delete the session locks in `path`, each while holding it. False, with
+    every lock still there, when one of them is held or cannot be opened."""
+    held = []
+    try:
+        for name in SESSION_LOCKS:
+            lock = os.path.join(path, name)
+            if not os.path.exists(lock):
+                continue
+            try:
+                fd = os.open(lock, os.O_RDWR)
+            except OSError:
+                return False
+            held.append((lock, fd))
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return False
+        for lock, _ in held:
+            try:
+                os.unlink(lock)
+            except OSError:
+                return False
+        return True
+    finally:
+        for _, fd in held:
+            os.close(fd)
+
+
 def prune_stub_sessions(project=None):
     """Remove the stub session directories that hold nothing. (removed, kept)
 
@@ -1276,7 +1310,7 @@ def prune_stub_sessions(project=None):
 
     REMOVED ONLY WHEN THERE IS PROVABLY NOTHING IN IT:
       · never this session's own directory, which is the stub that matters;
-      · never one holding anything besides `read.lock` — a file we did not
+      · never one holding anything besides its locks — a file we did not
         expect is somebody's state, and deleting it is not a repair;
       · never one whose lock is HELD. A reader mid-flight holds it, and
         unlinking a held flock file lets the next reader lock a different
@@ -1307,28 +1341,15 @@ def prune_stub_sessions(project=None):
         except OSError:
             continue
         history = [c for c in contents if c in WAKE_HISTORY]
-        if set(contents) - WAKE_HISTORY - {"read.lock"}:
+        if set(contents) - WAKE_HISTORY - set(SESSION_LOCKS):
             kept.append(name)
             continue
         if history and waker_running_in(path):
             kept.append(name)
             continue
-        if "read.lock" in contents:
-            lock = os.path.join(path, "read.lock")
-            try:
-                fd = os.open(lock, os.O_RDWR)
-            except OSError:
-                kept.append(name)
-                continue
-            try:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError:
-                    kept.append(name)
-                    continue
-                os.unlink(lock)
-            finally:
-                os.close(fd)
+        if not remove_unheld_locks(path):
+            kept.append(name)
+            continue
         for item in history:
             try:
                 os.unlink(os.path.join(path, item))

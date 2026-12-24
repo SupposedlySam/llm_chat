@@ -1693,6 +1693,22 @@ class DoctorTest(unittest.TestCase):
         self.assertEqual(self.prune(), ([], ["bbbb0002"]))
         self.assertTrue(os.path.isfile(lock))
 
+    def test_REPAIR_treats_the_HAND_OVER_lock_as_a_lock(self):
+        """The hooks leave handover.lock beside read.lock. Counting it as
+        somebody's state would make every stub unprunable; deleting it while
+        it is held would let two hand-overs run at once."""
+        import fcntl
+        for sid in ("bbbb0002", "bbbb0003"):
+            self.stub_with(sid, handover_lock="", handed_json="{}",
+                           tool_ran="1")
+        lock = os.path.join(self.project, ".llm_chat", "sessions", "bbbb0003",
+                            "handover.lock")
+        fd = os.open(lock, os.O_RDWR)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        self.assertEqual(self.prune(), (["bbbb0002"], ["bbbb0003"]))
+        self.assertTrue(os.path.isfile(lock))
+
     def stub_with(self, sid, **files):
         self.session(sid)
         d = os.path.join(self.project, ".llm_chat", "sessions", sid)

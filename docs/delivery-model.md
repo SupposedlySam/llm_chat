@@ -61,7 +61,8 @@ was deleted and opened again) the entry is dropped and delivery goes on as norma
 
 **The inbox has no acknowledgement.** The listener writes the wake's text to `wake.posted`
 before it posts, and leaves a watcher behind. A turn that follows within the grace window
-(90 s, `LLM_CHAT_REWAKE_GRACE_SEC`) deletes the file. If no turn follows, the watcher moves
+(90 s, `LLM_CHAT_REWAKE_GRACE_SEC`) deletes the file. So does a turn still running then, if it has
+run a tool in this session (`tool.ran`). If no turn follows, the watcher moves
 the text to `wake.undelivered` once the window and a margin of up to 20 s have passed. An
 inbox that takes the bytes and closes them unread looks different on each platform. On
 Linux the close resets the connection, the post fails, and the wake is saved at once. On

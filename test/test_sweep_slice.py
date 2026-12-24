@@ -15,6 +15,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mutate  # noqa: E402
@@ -51,6 +52,37 @@ class RequestedSliceTest(unittest.TestCase):
                         mutate.requested_slice(argv)
                 self.assertEqual(stop.exception.code, 2)
                 self.assertIn("--slice", err.getvalue())
+
+
+class UnknownArgumentTest(unittest.TestCase):
+    """With no arguments the file starts the whole sweep, so an argument it
+    ignored started one too: `--list` and `--help` both did."""
+
+    def test_main_refuses_it_and_sweeps_NOTHING(self):
+        for argv in (["--list"], ["--help"], ["extra"],
+                     ["--slice", "0/3", "--quick"], ["--slices=0/3"]):
+            with self.subTest(argv=argv):
+                with mock.patch.object(mutate, "sweep_in_a_copy") as sweep, \
+                        mock.patch.object(sys, "argv", ["mutate.py"] + argv), \
+                        mock.patch.dict(os.environ), \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    os.environ.pop(mutate.IN_COPY, None)
+                    with self.assertRaises(SystemExit) as stop:
+                        mutate.main()
+                self.assertEqual(stop.exception.code, 2)
+                self.assertIn(argv[-1], err.getvalue())
+                sweep.assert_not_called()
+
+    def test_a_sweep_and_a_slice_still_start(self):
+        for argv in ([], ["--slice", "1/3"], ["--slice=1/3"]):
+            with self.subTest(argv=argv):
+                with mock.patch.object(mutate, "sweep_in_a_copy",
+                                       return_value=0) as sweep, \
+                        mock.patch.object(sys, "argv", ["mutate.py"] + argv), \
+                        mock.patch.dict(os.environ):
+                    os.environ.pop(mutate.IN_COPY, None)
+                    self.assertEqual(mutate.main(), 0)
+                sweep.assert_called_once_with()
 
 
 class SlicesPartitionTheTableTest(unittest.TestCase):

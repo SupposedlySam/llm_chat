@@ -264,6 +264,27 @@ class InboxTest(unittest.TestCase):
             self.assertIn("[other] keep me", f.read())
         self.assertIn("COULD NOT POST", json.dumps(self.exits()))
 
+    def test_a_FAILED_post_whose_text_cannot_be_saved_claims_NOTHING(self):
+        """No post and no file means nobody has the text, so the server must
+        keep it waiting. A claim here would lose it."""
+        self.quiet_announce()
+        self.mod.park = lambda text: False
+        claimed = []
+        missing = os.path.join(self.box.dir, "gone.sock")
+        self.assertEqual(self.mod.announce(
+            ["#room\n  [other] keep me"], (missing, "t"),
+            lambda: claimed.append(1)), 0)
+        self.assertEqual(claimed, [])
+        self.assertIn("still waiting", json.dumps(self.exits()))
+
+    def test_a_FAILED_post_whose_text_was_saved_is_claimed(self):
+        self.quiet_announce()
+        claimed = []
+        missing = os.path.join(self.box.dir, "gone.sock")
+        self.mod.announce(["#room\n  x"], (missing, "t"),
+                          lambda: claimed.append(1))
+        self.assertEqual(claimed, [1])
+
     def test_without_an_inbox_announce_still_EXITS_2(self):
         self.quiet_announce()
         with self.assertRaises(SystemExit) as caught:

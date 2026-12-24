@@ -1231,12 +1231,18 @@ def announce(blocks, box=None, settle=None):
         return 0
     # A POST THAT FAILED is a hand-over to a file instead: the text goes where
     # `doctor` points, and THEN the messages are claimed, so a later pass does
-    # not hand them over a second time. Nothing is left in wake.posted; the
-    # watcher armed above still records the miss if no turn follows.
-    resolve_posted(landed=False)
-    settle()
-    record_exit("COULD NOT POST to the session's inbox; the messages "
-                "are in %s" % UNDELIVERED_PATH)
+    # not hand them over a second time. The watcher armed above still records
+    # the miss if no turn follows.
+    #
+    # NOT SAVED IS NOT HANDED OVER. With no post and no file nobody holds the
+    # text, so nothing is claimed and the next tool call delivers it.
+    if resolve_posted(landed=False) or park(text):
+        settle()
+        record_exit("COULD NOT POST to the session's inbox; the messages "
+                    "are in %s" % UNDELIVERED_PATH)
+    else:
+        record_exit("COULD NOT POST to the session's inbox, or save the "
+                    "text; the messages are still waiting")
     return 0
 
 
@@ -1352,10 +1358,23 @@ def watch_for_a_missed_wake():
         pass            # never let bookkeeping break the wake it describes
 
 
-def tool_ran_since(at):
-    """Has this project run a tool call since `at`? False if it cannot tell.
+def tool_mark():
+    """The file whose mtime says when THIS session last ran a tool.
 
-    The PostToolUse mark is written on EVERY invocation of the delivery hook,
+    The session's own `tool.ran`, because `probe/post-tool-use` belongs to the
+    whole project: a neighbour's tool call would read as this session's turn,
+    and that now deletes the only copy of a wake nobody saw. With no session
+    id the project is the session, and the project's mark is the right one.
+    """
+    if _SID:
+        return os.path.join(SESSION_STATE, "tool.ran")
+    return os.path.join(STATE, "probe", "post-tool-use")
+
+
+def tool_ran_since(at):
+    """Has this session run a tool call since `at`? False if it cannot tell.
+
+    The mark is written on EVERY tool call the delivery hook sees,
     including the silent case where nothing was waiting, so its mtime is the
     cheapest available "a turn is running" signal — and it needs no network,
     no server and no cooperation from the harness whose cooperation is the
@@ -1367,8 +1386,7 @@ def tool_ran_since(at):
     installs least likely to be healthy.
     """
     try:
-        return os.path.getmtime(
-            os.path.join(STATE, "probe", "post-tool-use")) > at
+        return os.path.getmtime(tool_mark()) > at
     except OSError:
         return False
 
@@ -1504,7 +1522,13 @@ def wake_landing(event="unknown"):
         # And a wake posted for it is NOT proved to have landed, so its text
         # is parked rather than deleted: a duplicate in wake.undelivered is
         # the cheap mistake, a deleted copy of claimed messages the dear one.
-        resolve_posted(landed=False, at=at)
+        #
+        # UNLESS A TOOL RAN, for a turn that ended after the window and before
+        # the watcher looked. The watcher would have taken that as the turn,
+        # and which of the two got here first must not change the answer.
+        in_time = time.time() - at <= REWAKE_GRACE + WATCH_MARGIN
+        resolve_posted(landed=(event == "Stop" and in_time
+                               and tool_ran_since(at)), at=at)
         return
     # A STOP INSIDE THE GRACE WINDOW counts as the wake's turn, and deletes
     # the posted text. It is evidence, not proof: a human typing in that

@@ -146,6 +146,23 @@ class DeliverTest(HookTestCase):
         self.assertIn("could not read", out)
         self.assertIn("NOT 'nothing waiting'", out)
 
+    def test_a_tool_call_marks_its_own_session_and_a_reload_does_not(self):
+        """tool.ran is what tells the listener that THIS session took a turn.
+        SessionStart runs this hook too and is no turn, and a session with no
+        directory gets none made for it."""
+        base = os.path.join(self.project, ".llm_chat", "sessions")
+        os.makedirs(os.path.join(base, "sess-a"))
+        mark = os.path.join(base, "sess-a", "tool.ran")
+        self.run_hook('{"session_id": "sess-a", '
+                      '"hook_event_name": "SessionStart"}')
+        self.assertFalse(os.path.exists(mark))
+        self.run_hook('{"session_id": "sess-a", '
+                      '"hook_event_name": "PostToolUse"}')
+        self.assertTrue(os.path.exists(mark))
+        self.run_hook('{"session_id": "sess-new", '
+                      '"hook_event_name": "PostToolUse"}')
+        self.assertFalse(os.path.exists(os.path.join(base, "sess-new")))
+
     def test_it_marks_that_it_fired_even_with_nothing_to_deliver(self):
         """The mark's ABSENCE is the only readable evidence that a registered
         hook has never run, so it has to be written before any early return."""
@@ -1411,6 +1428,52 @@ class PostedWakeTest(HookTestCase):
         parked = self.read(self.mod.UNDELIVERED_PATH)
         self.assertIn("first", parked)
         self.assertIn("second", parked)
+
+    def tool_mark(self, *where, when):
+        path = os.path.join(self.project, ".llm_chat", *where)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "w").close()
+        os.utime(path, (when, when))
+
+    def test_a_turn_that_ran_tools_and_ended_late_landed(self):
+        """Its Stop comes after the grace window and before the watcher looks,
+        so it has to use the watcher's evidence, or a wake that was read is
+        reported as undelivered."""
+        at = time.time() - self.mod.REWAKE_GRACE - 5
+        self.posted(at, "seen")
+        self.tool_mark("probe", "post-tool-use", when=at + 10)
+        self.mod.wake_landing("Stop")
+        self.assertFalse(os.path.exists(self.mod.POSTED_PATH))
+        self.assertEqual(self.read(self.mod.UNDELIVERED_PATH), "")
+
+    def test_a_late_end_with_no_tool_run_parks_the_text(self):
+        at = time.time() - self.mod.REWAKE_GRACE - 5
+        self.posted(at, "unseen")
+        self.mod.wake_landing("Stop")
+        self.assertIn("unseen", self.read(self.mod.UNDELIVERED_PATH))
+
+    def test_a_tool_call_long_after_the_window_proves_nothing(self):
+        at = time.time() - self.mod.REWAKE_GRACE - self.mod.WATCH_MARGIN - 600
+        self.posted(at, "unseen")
+        self.tool_mark("probe", "post-tool-use", when=time.time())
+        self.mod.wake_landing("Stop")
+        self.assertIn("unseen", self.read(self.mod.UNDELIVERED_PATH))
+
+    def test_ANOTHER_sessions_tool_call_is_not_this_ones_turn(self):
+        """probe/post-tool-use belongs to the whole project. Taking it as
+        proof let a neighbour's tool call delete the only copy of a wake this
+        session never saw."""
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "sess-a"
+        try:
+            self.mod = load(self.script)
+        finally:
+            os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+        self.tool_mark("probe", "post-tool-use", when=200.0)
+        self.tool_mark("sessions", "sess-b", "tool.ran", when=200.0)
+        self.assertFalse(self.mod.tool_ran_since(100.0))
+        self.tool_mark("sessions", "sess-a", "tool.ran", when=200.0)
+        self.assertTrue(self.mod.tool_ran_since(100.0))
+        self.assertFalse(self.mod.tool_ran_since(300.0))
 
     def test_the_files_holding_message_text_are_private(self):
         self.posted(100.0, "first")

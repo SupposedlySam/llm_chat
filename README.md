@@ -362,9 +362,10 @@ for a terminal with no Claude Code session), and `doctor` reports it.
 **Claude Code's inbox does not confirm that it used a wake**, so a post it accepted can still
 come to nothing. The listener therefore keeps the text of each wake it posts in `wake.posted`,
 and counts the wake as landed when a turn ends within the grace window: 90 seconds, which
-`LLM_CHAT_REWAKE_GRACE_SEC` changes. If none does, the text moves to `wake.undelivered` (checked
-up to 20 seconds after the window closes), and the next tool call says so. A woken turn that
-runs past the window leaves a copy there too, of messages that did arrive. The opposite mistake
+`LLM_CHAT_REWAKE_GRACE_SEC` changes. A turn that is still running counts too, once it has run a
+tool in that session. If neither happens, the text moves to `wake.undelivered` (checked up to 20
+seconds after the window closes), and the next tool call says so. A woken turn that runs past the
+window without using a tool leaves a copy there too, of messages that did arrive. The opposite mistake
 is the one that loses something: a turn that ends inside the window for another reason, such as
 you typing over it, counts as the landing, so where the inbox had dropped the wake its messages
 were claimed, never seen, and not saved. A wake that was requested and never produced a turn is

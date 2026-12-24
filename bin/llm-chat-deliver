@@ -179,6 +179,21 @@ def mark_fired(hook_name):
         pass
 
 
+def mark_tool_ran(session_id):
+    """Say that THIS session ran a tool: the listener's evidence that a wake it
+    posted was followed by a turn (`tool_ran_since` in bin/llm-chat-wake).
+
+    ONLY IN A DIRECTORY THAT EXISTS. A session with a listener has one, and
+    making one here would leave a stub behind every session that ever ran a
+    tool."""
+    try:
+        with open(os.path.join(session_state(session_id), "tool.ran"),
+                  "w") as f:
+            f.write(str(int(time.time())))
+    except OSError:
+        pass
+
+
 def missing_hooks() -> list:
     """Which of our hooks this repo has not got registered."""
     found = set()
@@ -806,6 +821,8 @@ def main(started=None) -> int:
     # had stopped firing.
     mark_fired("post-tool-use")
     mark_fired("deliver-%s" % event)
+    if event == "PostToolUse":      # a reload runs this too and is no turn
+        mark_tool_ran(session_id)
 
     notice = upgrade_notice(session_id)
     missed = missed_wake_note(session_id)

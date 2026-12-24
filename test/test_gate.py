@@ -201,9 +201,11 @@ class RepoDamageTest(unittest.TestCase):
         real = mutate.sweep_in_a_copy
         mutate.sweep_in_a_copy = lambda: seen.append(True) or 0
         env = os.environ.pop(mutate.IN_COPY, None)
+        argv, sys.argv = sys.argv, ["mutate.py"]   # not the test runner's own
         try:
             mutate.main()
         finally:
+            sys.argv = argv
             mutate.sweep_in_a_copy = real
             if env is not None:
                 os.environ[mutate.IN_COPY] = env
