@@ -35,6 +35,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import llm_chat_claim as claim  # noqa: E402  peek, hand over, claim --through
+import llm_chat_posted as kept  # noqa: E402  a claimed wake, until it arrives
 CLI = os.path.join(HERE, "llm_chat")
 ROOT = os.path.dirname(HERE)
 
@@ -496,7 +497,16 @@ def wake_landed_since(when, session_id=None) -> bool:
         return False
 
 
-def missed_wake_note(session_id=None) -> str:
+def owed_wake(session_id):
+    """(the text of a wake this session is owed, the note asking for it):
+    what the listener wrote beside wake.missed."""
+    base = session_state(session_id)
+    return (kept.PostedWake(os.path.join(base, "wake.posted"),
+                            os.path.join(base, "wake.undelivered")),
+            kept.RewakeNote(os.path.join(base, "wake.rewake")))
+
+
+def missed_wake_note(session_id=None, handed=False) -> str:
     """Say, once, that a wake was requested for this session and never landed.
 
     THE RECORD ALREADY EXISTED AND NOTHING READ IT. The waker spawns a
@@ -521,6 +531,9 @@ def missed_wake_note(session_id=None) -> str:
     line repeated on every tool call would be read for a day and then filtered
     out for good, which is this project's own finding about warnings that cry
     wolf, applied to a warning it would be expensive to stop believing.
+
+    `handed` says this same tool call hands over the wake's text, so nothing
+    may be said about tries still to come.
     """
     missed_path, told_path, _ = wake_paths(session_id)
     try:
@@ -554,7 +567,7 @@ def missed_wake_note(session_id=None) -> str:
         "(%s ago," % ago,
         "  and none has landed since — so this is the live state, not "
         "history).",
-        "  No turn followed it. Anything above reached you because a tool "
+        "  No sign of it here. Anything above reached you because a tool "
         "call fired this",
         "  hook, not because the wake path worked. Until a turn follows a "
         "wake, count on",
@@ -566,7 +579,9 @@ def missed_wake_note(session_id=None) -> str:
         "  look there. `llm_chat doctor` has the live state.",
     ]
     tries, most = record.get("tries"), record.get("max_tries")
-    if isinstance(tries, int) and isinstance(most, int) and most > 1:
+    if handed:
+        line.append("  Its messages are above, handed over by this tool call.")
+    elif isinstance(tries, int) and isinstance(most, int) and most > 1:
         if record.get("gave_up"):
             line.append("  It was posted %d of %d times; no more tries are "
                         "coming." % (tries, most))
@@ -872,7 +887,6 @@ def main(started=None) -> int:
         mark_tool_ran(session_id)
 
     notice = upgrade_notice(session_id)
-    missed = missed_wake_note(session_id)
 
     # In no rooms is fine — a wiring notice still has to get out.
     joined = joined_for(session_id)
@@ -895,6 +909,16 @@ def main(started=None) -> int:
     live = {c: e for c, e in joined.items()
             if e.get("identity") and e.get("server") and c not in quiet}
     state = session_state(session_id)
+    # A WAKE THE SESSION NEVER RECEIVED. Its messages are claimed, so no peek
+    # finds them: the listener's copy is the only one. A host that holds posts
+    # for approval leaves them there while this session works, so a tool call
+    # hands the copy over. A reload is not a turn, and reads nothing.
+    owed, asked = owed_wake(session_id)
+
+    def held_wake():
+        return (owed.not_arrived(time.time()) if event == "PostToolUse"
+                else None)
+    held = held_wake()
 
     # THE LOCK ONLY WHEN THERE IS SOMETHING TO LOOK AT. The quiet path, which
     # is nearly every tool call, opens no file and costs what it always did.
@@ -905,11 +929,14 @@ def main(started=None) -> int:
     # skip costs nothing, since whatever the listener does not hand over is
     # still waiting for the next tool call, and writes no watermark, so that
     # call looks again.
-    lock_held = (claim.handover(state, 0) if live
+    lock_held = (claim.handover(state, 0) if live or held
                  else contextlib.nullcontext(claim.UNLOCKED))
     with lock_held as lock:
         if lock == claim.BUSY:
             live = {}
+        # Read again under the lock: the listener may have posted it again, or
+        # settled it, since.
+        held = held_wake() if held and lock != claim.BUSY else None
         handed_over = []
         blocks = []
         unpeeked = []
@@ -946,6 +973,9 @@ def main(started=None) -> int:
         if live:
             note_unpeeked(state, unpeeked)
 
+        if held:
+            blocks.insert(0, held_block(held))
+        missed = missed_wake_note(session_id, handed=bool(held))
         if blocks or notice or missed:
             print(json.dumps({
                 "hookSpecificOutput": {
@@ -957,6 +987,9 @@ def main(started=None) -> int:
         # output when this exits; a claim before the flush could land for
         # words still sitting in a buffer.
         sys.stdout.flush()
+        if held:
+            owed.drop(held["at"])
+            asked.hand(held["at"])
         for channel, identity, server, shown, retry, complete in handed_over:
             left = CLAIM_CUTOFF_SEC - (time.monotonic() - started)
             budget = (min(READ_TIMEOUT_SEC, left) if left >= CLAIM_MIN_SEC
@@ -975,6 +1008,15 @@ def main(started=None) -> int:
             if claimed and complete and channel in counts:
                 note_delivered(channel, counts[channel])
     return 0
+
+
+def held_block(record):
+    """The messages of a wake that was posted and never arrived."""
+    return ("These were posted to this session %d s ago and had not arrived. "
+            "The program running it may still be holding that post, so they "
+            "may come again: skip what you have read.\n\n"
+            % max(0, time.time() - float(record["at"]))
+            + "\n\n".join(record["blocks"]))
 
 
 def peek_order(state, live):

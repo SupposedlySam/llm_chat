@@ -42,6 +42,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import llm_chat_claim as claim  # noqa: E402  peek, hand over, claim --through
+import llm_chat_posted as kept  # noqa: E402  a claimed wake, until it arrives
 CLI = os.path.join(HERE, "llm_chat")
 
 # MIRRORED from bin/llm_chat, and it must stay the same expression: it is the
@@ -139,12 +140,10 @@ try:
 except ValueError:
     REWAKE_GRACE = 90
 
-# THE TEXT OF A WAKE POSTED TO THE INBOX, kept until a turn proves it landed.
-# The inbox has no acknowledgement: on macOS an inbox that takes the bytes and
-# closes unread looks, from here, exactly like one that read them (WAKE-004c).
-# The messages are claimed once the post is out, so until a turn follows, this
-# file is the only copy of them. A landing deletes it; a miss moves the text to
-# wake.undelivered, where `doctor` and the next tool call point at it.
+# THE TEXT OF A WAKE WHOSE MESSAGES ARE CLAIMED, kept until the session's
+# transcript shows it arrived. The inbox has no acknowledgement: one that holds
+# the post for approval, or takes the bytes and closes unread, looks from here
+# exactly like one that read them (WAKE-004c). llm_chat_posted.py has the rules.
 POSTED_PATH = os.path.join(WAKE_DIR, "wake.posted")
 
 # How long the listener waits for the hand-over lock before going ahead. The
@@ -318,9 +317,9 @@ def start_inbox_listener(transcript=None):
     those is exactly what kept a headless session from starting (#39).
 
     `transcript` is the hook payload's transcript_path, passed on so the
-    listener can tell that a turn took its wake before it posts the wake
-    again (`turn_took_it`). Everything else in the environment is inherited
-    as it is.
+    listener can see whether the session received its wake
+    (`PostedWake.receipt`). Everything else in the environment is inherited as
+    it is.
     """
     env = dict(os.environ)
     env.pop(TRANSCRIPT_ENV, None)
@@ -338,21 +337,7 @@ def start_inbox_listener(transcript=None):
         return None
 
 
-def own_tmp(path):
-    """A scratch path no other process will write. See the CLI's copy for the
-    full reasoning; the short version is that `path + ".tmp"` is named after
-    the DESTINATION, so two writers share one temp file and the loser's bytes
-    survive in a complete, valid, stale file.
-
-    This file has five such writes and they are the ones most exposed to it:
-    the waker runs concurrently with commands by construction, and the missed-
-    wake watcher is a SECOND waker process writing the same state directory.
-
-    Duplicated rather than imported because these are standalone scripts with
-    no shared module, the same way doorbell_dir is — and pinned by a test that
-    asserts the two copies agree.
-    """
-    return "%s.tmp.%d" % (path, os.getpid())
+own_tmp = kept.own_tmp
 
 
 def record_exit(reason):
@@ -1171,15 +1156,25 @@ def still_worth_listening(rooms) -> bool:
     return False
 
 
-def wake(blocks, settle=None):
+def wake(text, settle=None):
     """Hand the text to the host on stderr, claim it, exit 2. The host reads
     stderr when this exits, so the flush comes before the claim: a claim for
     words still in a buffer would mark them read for nobody."""
-    print(wake_text(blocks), file=sys.stderr)
+    print(text, file=sys.stderr)
     sys.stderr.flush()
     if settle:
         settle()
     sys.exit(2)
+
+
+def posted():
+    """The text of the wake this session is owed, if any."""
+    return kept.PostedWake(POSTED_PATH, UNDELIVERED_PATH)
+
+
+def rewake():
+    """The note naming the wake request that is waiting for its turn."""
+    return kept.RewakeNote(REWAKE_PATH)
 
 
 def wake_text(blocks):
@@ -1273,14 +1268,18 @@ def announce(blocks, box=None, settle=None):
     and retrying belong to the listener that called it (`Wakes`).
     """
     settle = settle or (lambda: None)
-    text = wake_text(blocks)
+    text = kept.stamp(wake_text(blocks))
     if box is None:
-        note_rewake()
-        keep_posted(text)
+        at = note_rewake()
+        posted().keep(at, text, transcript_path(), blocks)
         watch_for_a_missed_wake()
-        wake(blocks, settle)  # exits 2
+
+        def claim_it():
+            settle()
+            posted().claimed(at)
+        wake(text, claim_it)  # exits 2
         return 2              # never reached unless `wake` stops exiting
-    return post_wake(text, box, settle)[1]
+    return post_wake(text, box, settle, blocks)[1]
 
 
 POSTED = "posted"     # the inbox took it
@@ -1288,14 +1287,13 @@ SAVED = "saved"       # the post failed; the text is in wake.undelivered
 WAITING = "waiting"   # the post failed and nothing could save it: unclaimed
 
 
-def post_wake(text, box, settle, replaces=None):
+def post_wake(text, box, settle, blocks, **chain):
     """Post `text` to the inbox and claim what it carries: (at, outcome).
 
     The text is written to wake.posted BEFORE the post. The inbox has no
     acknowledgement, and the claim after the post makes that file the only
-    copy until the listener judges whether a turn followed (WAKE-004c).
-    `replaces` names the request whose text this one carries again, so
-    keeping it does not park the copy it replaces.
+    copy until the transcript shows the wake (WAKE-004c). `chain` is what
+    `PostedWake.keep` records of the tries this one belongs to.
 
     A POST THAT FAILED is a hand-over to a file instead: the text goes where
     `doctor` points, and THEN the messages are claimed. NOT SAVED IS NOT
@@ -1303,28 +1301,23 @@ def post_wake(text, box, settle, replaces=None):
     is claimed and the next tool call delivers it.
     """
     at = note_rewake()
-    keep_posted(text, replaces=replaces)
+    posted().keep(at, text, transcript_path(), blocks, **chain)
     if post_to_inbox(box[0], box[1], text):
         settle()
+        posted().claimed(at)
         return at, POSTED
     # No post, so no request: a later Stop must not read this note as a wake
     # it answered.
-    drop_rewake(at)
-    if resolve_posted(landed=False) or park(text):
+    rewake().clear(at)
+    if posted().park() or posted().save(text):
         settle()
         return at, SAVED
     return at, WAITING
 
 
-def drop_rewake(at):
-    """Remove the rewake note if it is still the one for `at`."""
-    try:
-        with open(REWAKE_PATH) as f:
-            if abs(float((json.load(f) or {}).get("at") or 0) - at) > 0.5:
-                return
-        os.remove(REWAKE_PATH)
-    except (OSError, ValueError, TypeError, AttributeError):
-        pass
+def transcript_path():
+    """This session's transcript, as the hook payload named it, or None."""
+    return os.environ.get(TRANSCRIPT_ENV) or None
 
 
 def ago(seconds):
@@ -1336,13 +1329,13 @@ def ago(seconds):
 
 def retry_head(since, try_no, max_tries, with_new):
     """The line above a wake posted again. It says plainly that it may repeat
-    one: a long turn that has run no tool yet looks exactly like a miss."""
+    one: a host that held the first post may still let it in."""
     if with_new:
         return ("This also carries the messages of a wake posted %s ago that "
-                "no turn followed (try %d of %d). If you already saw them, "
+                "did not arrive (try %d of %d). If you already saw them, "
                 "this may repeat an earlier wake: skip what you have read."
                 % (ago(since), try_no, max_tries))
-    return ("Sent again: no turn followed the wake posted %s ago (try %d of "
+    return ("Sent again: the wake posted %s ago did not arrive (try %d of "
             "%d). If you already saw these messages, this may repeat an "
             "earlier wake: skip what you have read."
             % (ago(since), try_no, max_tries))
@@ -1367,6 +1360,10 @@ class Wakes:
     the pending text rides along as the next try. When the tries run out the
     text goes to wake.undelivered, and listening goes on. One chain of tries
     per listener: after giving up, later wakes are posted once each.
+
+    A CHAIN OUTLIVES ITS LISTENER. A turn that ends while a wake is still held
+    starts a new listener, and that one takes the chain over from wake.posted
+    (`resume`): the text stays owed, and the tries stay bounded.
     """
 
     def __init__(self, box, gaps=None, clock=None):
@@ -1386,6 +1383,27 @@ class Wakes:
     @property
     def max_tries(self):
         return 1 + len(self.gaps)
+
+    def resume(self):
+        """Take over a wake an earlier listener posted and nothing settled."""
+        record = posted().read()
+        if record is None:
+            return
+        at = float(record.get("at") or 0)
+        if not (record.get("blocks") and record.get("claimed")
+                and rewake().is_for(at)):
+            # From an older version; or its listener died before the claim,
+            # and the server still has the messages; or no request is waiting
+            # for it any more.
+            posted().settle()
+            return
+        rewake().write(at)      # this process is judging it now
+        self.at = at
+        self.first_at = record["first_at"]
+        self.blocks = record["blocks"]
+        self.tries = record["tries"]
+        self.retries = max(0, len(self.gaps) - (self.tries - 1))
+        self.deadline = at + JUDGE_AFTER
 
     def judging(self):
         return self.deadline is not None
@@ -1419,37 +1437,39 @@ class Wakes:
         listening, or None to go on."""
         if self.deadline is None:
             return None
-        if self.clock() < self.deadline and not tool_ran_since(self.at):
+        if self.clock() < self.deadline and not settled_early(self.at):
             return None
         self.deadline = None
         verdict = judge(self.at)
-        if verdict != MISSED:
+        if verdict in STOP_REASONS:
             return STOP_REASONS[verdict]
-        self.missed()
+        if verdict == MISSED:
+            self.missed()
+        else:
+            self.reset()       # the session has the text; keep listening
         return None
 
     def missed(self):
-        """No turn followed the wake for self.at."""
-        took = turn_took_it(self.at)
-        if self.retries > 0 and not took:
-            gap = self.gaps[len(self.gaps) - self.retries]
-            self.next_at = self.clock() + gap
-            record_missed(self.at, tries=self.tries, max_tries=self.max_tries,
-                          gave_up=False, next_at=self.next_at, parked=False)
+        """The wake for self.at did not reach the session."""
+        if self.retries <= 0:
+            self.give_up()
             return
-        self.give_up(took)
+        # From the post, not from now: every turn end starts a new listener,
+        # and each would push the next try another whole gap away.
+        self.next_at = (self.at + JUDGE_AFTER
+                        + self.gaps[len(self.gaps) - self.retries])
+        record_missed(self.at, tries=self.tries, max_tries=self.max_tries,
+                      gave_up=False, next_at=self.next_at, parked=False)
 
-    def give_up(self, took=False):
+    def give_up(self):
         """No more tries: the text goes to wake.undelivered, listening goes on."""
         at, tries = self.at, self.tries
         self.retries = 0
         self.reset()
         if at is None:
             return
-        parked = resolve_posted(landed=False, at=at)
         record_missed(at, tries=tries, max_tries=self.max_tries, gave_up=True,
-                      next_at=None, parked=parked, transcript=took,
-                      reload=True)
+                      next_at=None, parked=posted().settle(at), reload=True)
 
     def reset(self):
         self.at = self.first_at = self.deadline = self.next_at = None
@@ -1461,16 +1481,15 @@ class Wakes:
         A reason to stop listening, or None to go on."""
         repeat = []
         if self.at is not None and self.deadline is None:
-            # IN A GAP. Look for a turn once more before posting again: one
-            # that has run a tool since is the landing, and one the
-            # transcript shows taking the wake is reason enough not to repeat.
-            if tool_ran_since(self.at):
-                return STOP_REASONS[judge(self.at)]
-            took = turn_took_it(self.at)
-            if took or self.retries <= 0:
-                self.give_up(took)
-            elif read_posted(self.at) is None:
-                self.reset()       # settled by somebody else: nothing to repeat
+            # IN A GAP. Look once more before posting again: the wake may have
+            # arrived since, or a tool call handed its text over.
+            verdict = judge(self.at)
+            if verdict == LANDED:
+                return STOP_REASONS[LANDED]
+            if verdict != MISSED or posted().read(self.at) is None:
+                self.reset()       # settled: nothing to repeat
+            elif self.retries <= 0:
+                self.give_up()
             else:
                 repeat = self.blocks
         if not blocks and not repeat:
@@ -1480,10 +1499,13 @@ class Wakes:
             head = retry_head(self.clock() - self.first_at, self.tries + 1,
                               self.max_tries, bool(blocks))
             text = head + "\n\n" + wake_text(list(blocks) + list(repeat))
+            chain = {"replaces": self.at, "tries": self.tries + 1,
+                     "first_at": self.first_at}
         else:
-            text = wake_text(blocks)
-        replaces = self.at if repeat else None
-        at, outcome = post_wake(text, self.box, settle, replaces=replaces)
+            text, chain = wake_text(blocks), {}
+        carried = list(blocks) + list(repeat)
+        at, outcome = post_wake(kept.stamp(text), self.box, settle, carried,
+                                **chain)
         if outcome == POSTED:
             self.failures = 0
             self.not_before = 0.0
@@ -1493,7 +1515,7 @@ class Wakes:
             else:
                 self.tries = 1
                 self.first_at = at
-            self.blocks = list(blocks) + list(repeat)
+            self.blocks = carried
             self.at = at
             self.deadline = at + JUDGE_AFTER
             self.next_at = None
@@ -1526,122 +1548,6 @@ def log_inbox(line):
     print("%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), line), flush=True)
 
 
-def read_posted(at):
-    """The text wake.posted holds for the request `at`, or None."""
-    try:
-        with open(POSTED_PATH) as f:
-            posted = json.load(f) or {}
-        if abs(float(posted.get("at") or 0) - at) > 0.5:
-            return None
-        return posted.get("text") or None
-    except (OSError, ValueError, TypeError, AttributeError):
-        return None
-
-
-def turn_took_it(at):
-    """Did the session's transcript change after the post at `at`?
-
-    FOR NOT POSTING AGAIN, AND NOTHING ELSE. A turn that took the wake and
-    has run no tool yet looks exactly like a miss, and a transcript written
-    after the post is the cheapest sign of it. It is not a landing receipt:
-    the text is still parked when the chain ends. A missing or unreadable
-    path is no evidence.
-    """
-    path = os.environ.get(TRANSCRIPT_ENV)
-    if not path:
-        return False
-    try:
-        return os.path.getmtime(path) > at
-    except OSError:
-        return False
-
-
-def private_file(path, mode):
-    """Open `path` for writing as 0600 when it is created: these files hold
-    message text, and the rest of this machine's users have no business with
-    it."""
-    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | mode, 0o600),
-                     "w")
-
-
-def park(text):
-    """Append a wake's text to wake.undelivered. True if it was written."""
-    try:
-        os.makedirs(os.path.dirname(UNDELIVERED_PATH), exist_ok=True)
-        with private_file(UNDELIVERED_PATH, os.O_APPEND) as f:
-            f.write("--- %s\n%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), text))
-        return True
-    except OSError:
-        return False
-
-
-def keep_posted(text, replaces=None):
-    """Write wake.posted for the rewake note just written. A wake.posted left
-    by an EARLIER request is parked first: nothing ever proved it landed, and
-    replacing it would delete the only copy of its messages.
-
-    Unless this text carries it again: `replaces` names that request, and its
-    copy is dropped rather than parked, because the new one holds it."""
-    try:
-        with open(REWAKE_PATH) as f:
-            at = float((json.load(f) or {}).get("at") or 0)
-    except (OSError, ValueError, TypeError):
-        at = time.time()
-    if replaces is not None:
-        resolve_posted(landed=True, at=replaces)
-    resolve_posted(landed=False, unless_at=at)
-    try:
-        os.makedirs(os.path.dirname(POSTED_PATH), exist_ok=True)
-        tmp = own_tmp(POSTED_PATH)
-        with private_file(tmp, os.O_TRUNC) as f:
-            json.dump({"at": at, "text": text}, f)
-        os.replace(tmp, POSTED_PATH)
-    except OSError:
-        pass
-
-
-def resolve_posted(landed, at=None, unless_at=None):
-    """Settle wake.posted: deleted when its wake LANDED, its text moved to
-    wake.undelivered when it did not. True when text was parked.
-
-    `at` acts only on the wake posted for that request; `unless_at` acts on
-    any other. TAKEN BY RENAME, so a watcher and a Stop hook settling the same
-    file at once cannot both park it: the loser finds nothing to rename.
-    """
-    taken = own_tmp(POSTED_PATH) + ".taken"
-    try:
-        with open(POSTED_PATH) as f:
-            posted = json.load(f) or {}
-    except (OSError, ValueError):
-        posted = None
-    if posted is None:
-        if not os.path.exists(POSTED_PATH):
-            return False
-        posted = {}           # unreadable: remove it, it can say nothing
-    when = float(posted.get("at") or 0) if isinstance(posted, dict) else 0
-    if at is not None and abs(when - at) > 0.5:
-        return False
-    if unless_at is not None and abs(when - unless_at) <= 0.5:
-        return False
-    try:
-        os.rename(POSTED_PATH, taken)
-    except OSError:
-        return False          # somebody else settled it first
-    text = posted.get("text") if isinstance(posted, dict) else None
-    if not landed and text and not park(text):
-        # Could not park it: put it back rather than delete the only copy.
-        try:
-            os.rename(taken, POSTED_PATH)
-        except OSError:
-            pass
-        return False
-    try:
-        os.remove(taken)
-    except OSError:
-        pass
-    return bool(not landed and text)
-
-
 def watch_for_a_missed_wake():
     """Leave something alive that can notice this wake never landed.
 
@@ -1652,18 +1558,17 @@ def watch_for_a_missed_wake():
     therefore go deaf and nothing anywhere finds out.
 
     A detached child outlives the exit and can. It sleeps out the grace
-    window and then asks one question: is the rewake note still on disk? A
-    landing consumes it — `wake_landing` removes it as its first act — so a
-    note still sitting there means nothing came.
+    window and then asks `judge` whether the wake arrived: a landing consumes
+    the rewake note, so a note still there, for a wake the transcript does not
+    show, means nothing came.
 
     It runs whatever the project has decided about reloading, because the
     RECORD is useful to everybody and only the ACTION is somebody's call.
     """
-    try:
-        with open(REWAKE_PATH) as f:
-            at = float((json.load(f) or {}).get("at") or 0)
-    except (OSError, ValueError, TypeError):
+    note = rewake().read()
+    if note is None:
         return
+    at = float(note.get("at") or 0)
     try:
         subprocess.Popen(
             [sys.executable, os.path.abspath(__file__), "--watch", str(at)],
@@ -1678,7 +1583,7 @@ def tool_mark():
 
     The session's own `tool.ran`, because `probe/post-tool-use` belongs to the
     whole project: a neighbour's tool call would read as this session's turn,
-    and that now deletes the only copy of a wake nobody saw. With no session
+    and a wake nobody saw would be reported as landed. With no session
     id the project is the session, and the project's mark is the right one.
     """
     if _SID:
@@ -1706,10 +1611,14 @@ def tool_ran_since(at):
         return False
 
 
-TAKEN = "taken"       # a turn end or a session start consumed the note
+TAKEN = "taken"       # a turn end or a session start settled the request
 NEWER = "newer"       # a newer request replaced it
-LANDED = "landed"     # a tool ran after it: a turn is running
-MISSED = "missed"     # none of those: no turn followed
+LANDED = "landed"     # it arrived and a tool ran: its turn is running
+SEEN = "seen"         # it arrived; no tool has run
+HANDED = "handed"     # it did not arrive; a tool call handed its text over
+MISSED = "missed"     # none of those: the session does not have it
+# The verdicts that end a listener. SEEN and HANDED do not: the text is with
+# the session, and the listener goes on listening until a turn end replaces it.
 STOP_REASONS = {
     TAKEN: "a turn end or a session start took the wake; the listener it "
            "starts takes over (healthy)",
@@ -1725,52 +1634,59 @@ def watch(at):
     time.sleep(JUDGE_AFTER)
     if judge(at) != MISSED:
         return 0
-    record_missed(at, parked=resolve_posted(landed=False, at=at), reload=True)
+    record_missed(at, parked=posted().settle(at), reload=True)
     return 0
 
 
+def settled_early(at):
+    """Is there an answer before the wake's time is up? Only once a tool has
+    run, and never while the transcript can be read and does not show it: a
+    session that was already busy runs tools with the post still held."""
+    return tool_ran_since(at) and posted().receipt(at) is not False
+
+
 def judge(at):
-    """Did a turn follow the wake requested at `at`? TAKEN, NEWER, LANDED or
-    MISSED. A landing is recorded here; a miss is the caller's to record."""
-    try:
-        with open(REWAKE_PATH) as f:
-            pending = json.load(f) or {}
-    except (OSError, ValueError):
-        return TAKEN                 # consumed: a turn happened. Nothing owed.
-    if abs(float(pending.get("at") or 0) - at) > 0.5:
-        return NEWER                 # a NEWER request; this one was answered
-    # AN UNCONSUMED NOTE IS NOT YET A MISSED WAKE. `wake_landing` only runs
-    # when a turn ENDS, so a turn that started on this rewake and is still
-    # running at grace+margin leaves the note exactly where a wake that never
-    # arrived does. Recording a miss there would put "your wake did not land"
-    # in front of the very session it woke — and this record is about to be
-    # spoken to the agent (#20), so a plausible false positive is not a
-    # blemish, it is the thing that stops it being believed.
-    #
-    # A tool call after the request settles it: the model is running. That it
-    # also masks a genuine miss during BUSY work is correct rather than a
-    # hole — the delivery hook hands messages over within one tool call there,
-    # and the failure being reported is an IDLE session going deaf.
-    #
-    # AND IT IS A LANDING, which this used to leave unsaid. The receipt was
-    # written only by a Stop inside the grace window, so a woken turn that
-    # worked longer than that consumed its request and left none: one repo
-    # showed its last landing three weeks old through weeks of inbox wakes,
-    # and doctor said the wake path was NOT working.
-    if tool_ran_since(at):
-        record_landing("turn-started")
-        resolve_posted(landed=True, at=at)
-        try:
-            os.remove(REWAKE_PATH)
-        except OSError:
-            pass
-        return LANDED
-    return MISSED
+    """What became of the wake requested at `at`? One of the verdicts above. A
+    landing is recorded here; a miss is the caller's to record.
+
+    AN UNCONSUMED NOTE IS NOT YET A MISSED WAKE. `wake_landing` only runs when
+    a turn ENDS, so a woken turn still running at grace+margin leaves the note
+    exactly where a wake that never arrived does, and a miss is spoken to the
+    agent (#20): telling a session its wake did not land, in the turn that
+    wake started, is how the report stops being believed.
+
+    A TOOL CALL IS NOT THE ANSWER, though it was taken for one. The listener
+    posts into busy sessions too, and there the next tool call follows the
+    post whether or not the host let it in. Held posts were deleted that way
+    with nobody having read them. The transcript showing the wake is the
+    answer, and a tool call only says whether its turn is running yet.
+
+    WITH NO TRANSCRIPT TO READ the tool call is the best evidence there is. It
+    records the landing, but parks the text instead of deleting it.
+    """
+    note = rewake().read()
+    if note is None:
+        return TAKEN
+    if not kept.same_request(note.get("at"), at):
+        return NEWER
+    if note.get("handed"):
+        rewake().clear(at)
+        return HANDED
+    arrived, tool = posted().receipt(at), tool_ran_since(at)
+    if arrived is False or (arrived is None and not tool):
+        return MISSED
+    # The receipt used to be written only by a Stop inside the grace window,
+    # so a woken turn that worked longer than that left none, and doctor said
+    # the wake path was NOT working through weeks of wakes that landed.
+    record_landing("turn-started")
+    posted().settle(at)
+    rewake().clear(at)
+    return LANDED if tool else SEEN
 
 
 def record_missed(at, parked, tries=1, max_tries=1, gave_up=True,
-                  next_at=None, transcript=False, reload=False):
-    """Write wake.missed: NO TURN FOLLOWED the wake requested at `at`.
+                  next_at=None, reload=False):
+    """Write wake.missed: the wake requested at `at` DID NOT ARRIVE.
 
     The next tool call speaks it and `doctor` reports it. `tries` is how many
     times the text was posted, `gave_up` whether more are coming, and
@@ -1784,8 +1700,6 @@ def record_missed(at, parked, tries=1, max_tries=1, gave_up=True,
               "tries": tries, "max_tries": max_tries, "gave_up": gave_up,
               "next_at": int(next_at) if next_at is not None else None,
               "listening": os.getpid() if inbox_listener else None}
-    if transcript:
-        record["transcript_changed"] = True
     if reload and os.path.isfile(AUTO_RELOAD_PATH):
         # Opt-in, per project, and off unless somebody turned it on. The CLI
         # owns every refusal — not a VSCode host, more than one live session
@@ -1813,14 +1727,7 @@ def record_missed(at, parked, tries=1, max_tries=1, gave_up=True,
 def note_rewake():
     """Write wake.rewake for a request made now, and return its time."""
     at = time.time()
-    try:
-        os.makedirs(os.path.dirname(REWAKE_PATH), exist_ok=True)
-        tmp = own_tmp(REWAKE_PATH)
-        with open(tmp, "w") as f:
-            json.dump({"at": at, "pid": os.getpid()}, f)
-        os.replace(tmp, REWAKE_PATH)
-    except OSError:
-        pass
+    rewake().write(at)
     return at
 
 
@@ -1834,7 +1741,11 @@ def wake_landing(event="unknown"):
     Reported from a VSCode extension host where that is what happens, three
     times out of three.
 
-    EVIDENCE, NOT PROOF, and the difference is deliberate. A waker starting
+    THE TRANSCRIPT IS THE PROOF (llm_chat_posted.py): a wake it shows landed,
+    and one it does not show has not, whatever turn just ended.
+
+    WITHOUT ONE TO READ, TIMING IS ONLY EVIDENCE, and the rest of this is
+    about that case. A waker starting
     within REWAKE_GRACE of a rewake request is consistent with the harness
     having honoured it — and also with the human having typed something at
     that moment. So the positive claim is written only when the timing agrees,
@@ -1860,39 +1771,30 @@ def wake_landing(event="unknown"):
     an old marker as a confirmed Stop would preserve the bug for everybody who
     already has one.
     """
-    try:
-        with open(REWAKE_PATH) as f:
-            pending = json.load(f) or {}
-    except (OSError, ValueError):
+    note = rewake().read()
+    if note is None:
+        rewake().clear()          # unreadable: it can say nothing
         return
-    try:
-        os.remove(REWAKE_PATH)
-    except OSError:
-        pass
-    at = float(pending.get("at") or 0)
-    if event != "Stop" or time.time() - at > REWAKE_GRACE:
-        # The request is consumed either way — it has been answered, just not
-        # by anything that proves the point. Leaving it would let a LATER Stop,
-        # arriving long afterwards, claim a landing it did not earn.
-        #
-        # And a wake posted for it is NOT proved to have landed, so its text
-        # is parked rather than deleted: a duplicate in wake.undelivered is
-        # the cheap mistake, a deleted copy of claimed messages the dear one.
-        #
-        # UNLESS A TOOL RAN, for a turn that ended after the window and before
-        # the watcher looked. The watcher would have taken that as the turn,
-        # and which of the two got here first must not change the answer.
-        in_time = time.time() - at <= REWAKE_GRACE + WATCH_MARGIN
-        resolve_posted(landed=(event == "Stop" and in_time
-                               and tool_ran_since(at)), at=at)
+    at = float(note.get("at") or 0)
+    arrived = posted().receipt(at)
+    if arrived is False:
+        # NOTHING HAS ANSWERED THE WAKE, whatever turn just ended: the host
+        # may be holding it, and a person typed or a turn was already running
+        # (WAKE-004d). It stays owed. The listener this hook starts takes it
+        # over, the next tool call hands its text over, and on the exit-2
+        # path the watcher is still counting.
         return
-    # A STOP INSIDE THE GRACE WINDOW counts as the wake's turn, and deletes
-    # the posted text. It is evidence, not proof: a human typing in that
-    # window after an inbox dropped the post ends a turn here too, and the
-    # text is deleted for messages nobody saw (the questionable row
-    # WAKE-004d in docs/behaviors.md).
-    resolve_posted(landed=True, at=at)
-    record_landing(event)
+    # Consumed either way from here: leaving the note would let a LATER Stop
+    # claim a landing it did not earn. The text is deleted if the transcript
+    # shows it and parked if there was no telling: a duplicate in
+    # wake.undelivered is the cheap mistake, a deleted copy of claimed
+    # messages the dear one.
+    posted().settle(at)
+    rewake().clear(at)
+    if note.get("handed") or event != "Stop":
+        return
+    if arrived or time.time() - at <= REWAKE_GRACE:
+        record_landing(event)
 
 
 def record_landing(event):
@@ -2054,6 +1956,8 @@ def main() -> int:
             return 0
         # Could not start it: listen here the old way rather than not at all.
 
+    if transcript:
+        os.environ[TRANSCRIPT_ENV] = str(transcript)
     return listen(rooms, None)
 
 
@@ -2087,6 +1991,8 @@ def listen(rooms, box):
     # With an inbox, this process posts, judges, retries and goes on
     # listening (`Wakes`). Without one it exits 2 at its first wake.
     wakes = Wakes(box) if box is not None else None
+    if wakes is not None:
+        wakes.resume()
     synced = False
     checked_once = False
     while True:
@@ -2112,9 +2018,9 @@ def listen(rooms, box):
             synced = True
             sync_broadcasts()
 
-        # JUDGE A POSTED WAKE when its time is up, or as soon as a tool has
-        # run since it. A landing ends this listener: the turn's Stop arms
-        # the next one.
+        # JUDGE A POSTED WAKE when its time is up, or as soon as it has
+        # arrived and a tool has run. A landing ends this listener: the
+        # turn's Stop arms the next one.
         if wakes is not None:
             reason = wakes.check()
             if reason:

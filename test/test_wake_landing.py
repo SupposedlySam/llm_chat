@@ -223,9 +223,9 @@ class MissedWakeWatcherTest(unittest.TestCase):
         with open(self.mod.POSTED_PATH, "w") as f:
             json.dump({"at": 1000.0, "text": "the kept wake"}, f)
         self.mod.watch(1000.0)
+        self.assertFalse(os.path.exists(self.mod.POSTED_PATH))
         with open(self.mod.UNDELIVERED_PATH) as f:
             self.assertIn("the kept wake", f.read())
-        self.assertFalse(os.path.exists(self.mod.POSTED_PATH))
         record = self.missed()
         self.assertTrue(record["parked"])
         self.assertEqual((record["tries"], record["max_tries"],
@@ -419,23 +419,27 @@ class MissedWakeWatcherTest(unittest.TestCase):
         exit, so wake.posted is the copy the watcher parks on a miss."""
         order = []
         real_note = self.mod.note_rewake
-        real_keep = self.mod.keep_posted
+        real_posted = self.mod.posted
         real_watch = self.mod.watch_for_a_missed_wake
         real_wake = self.mod.wake
         self.mod.note_rewake = lambda: order.append("note")
-        self.mod.keep_posted = lambda text, replaces=None: order.append("keep")
+        self.mod.posted = lambda: type("Box", (), {
+            "keep": lambda *a, **kw: order.append("keep"),
+            "claimed": lambda *a: order.append("claimed")})()
         self.mod.watch_for_a_missed_wake = lambda: order.append("watch")
-        self.mod.wake = lambda blocks, settle=None: order.append("wake")
+        self.mod.wake = lambda text, settle: (order.append("wake"), settle())
         try:
-            self.mod.announce(["#room\n  [other] hi"])
+            self.mod.announce(["#room\n  [other] hi"],
+                              settle=lambda: order.append("claim"))
         except SystemExit:
             pass
         finally:
             self.mod.note_rewake = real_note
-            self.mod.keep_posted = real_keep
+            self.mod.posted = real_posted
             self.mod.watch_for_a_missed_wake = real_watch
             self.mod.wake = real_wake
-        self.assertEqual(order, ["note", "keep", "watch", "wake"])
+        self.assertEqual(order, ["note", "keep", "watch", "wake", "claim",
+                                 "claimed"])
 
     def test_a_corrupt_note_spawns_nothing(self):
         with open(self.mod.REWAKE_PATH, "w") as f:

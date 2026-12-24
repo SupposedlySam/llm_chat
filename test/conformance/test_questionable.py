@@ -11,6 +11,7 @@ cases assert the promise, all but one that still pins a gap.
 import json
 import signal
 import sys
+import time
 import unittest
 
 from .harness import Case, proves
@@ -104,13 +105,13 @@ class DocumentedWordingTest(Case):
 # inside the post, the overlap, the cursor that landed while its answer was
 # held), so a pass cannot come from the race simply not happening.
 #
-# One gap remains and is pinned, not fixed: WAKE-004d, a turn that starts for
-# another reason inside the grace window after a post the inbox dropped.
+# WAKE-004d and WAKE-004e were the last to close: a turn that was not the
+# wake's own used to settle it. The session's transcript settles it now.
 # docs/delivery-model.md walks each through the state model.
 
 class DeliveryGapTest(HostCase):
     rows_judged = ("DELIV-001", "DELIV-003b", "DELIV-003c", "DELIV-003d",
-                   "DELIV-003e", "WAKE-004c", "WAKE-004d")
+                   "DELIV-003e", "WAKE-004c", "WAKE-004d", "WAKE-004e")
 
     @proves("DELIV-003c")
     def test_a_listener_killed_inside_its_post_leaves_the_message_waiting(self):
@@ -135,6 +136,12 @@ class DeliveryGapTest(HostCase):
         self.assertIn("kept one", bob.tool_call())
         self.assertEqual(bob.tool_call(), "")
         self.assertEqual(bob.ok("read", room, "--json").json, [])
+        # Nor from the copy it kept, once that is old enough to be taken for a
+        # post that never arrived: it was never claimed.
+        kept = json.loads(bob.record("wake.posted"))
+        self.assertIn("kept one", kept["text"])
+        wait_until(lambda: time.time() > kept["at"] + 5.5)
+        self.assertEqual(bob.tool_call(), "")
 
     @proves("DELIV-003d")
     def test_a_tool_call_shows_fifteen_and_leaves_the_rest_for_the_next(self):
@@ -186,37 +193,78 @@ class DeliveryGapTest(HostCase):
             self.assertEqual(missed.get("listening"), pid)
             self.assertIn("wake.undelivered", bob.tool_call())
 
+    def claimed(self, bob, room):
+        """The post has returned and its message is claimed at the server."""
+        self.assertTrue(wait_until(
+            lambda: bob.ok("pending", room).json.get("pending") == 0),
+            bob.record("wake.exit"))
+
+    @proves("WAKE-004c")
+    def test_with_no_transcript_a_tool_call_does_not_delete_the_text(self):
+        # Nothing can say whether the wake arrived. The tool call is taken for
+        # its turn, and the text is saved all the same.
+        room = self.opened()
+        bob = self.host("bob", room, inbox_mode="hold", transcript=False)
+        pid = bob.armed()
+        self.say(room, "who can say", "--to", "bob")
+        self.wake_of(bob)
+        self.claimed(bob, room)
+        bob.tool_call()
+        self.say(room, "a ring", "--to", "bob")     # the listener looks again
+        self.assertTrue(bob.gone(pid), "the listener outlived the landing")
+        self.assertIn("who can say", bob.record("wake.undelivered") or "")
+
     @proves("WAKE-004d")
-    def test_a_turn_inside_the_grace_window_settles_a_dropped_wake(self):
-        # GAP, pinned. As above, but a turn starts for some other reason (a
-        # person typing) inside the grace window. Its Stop hook cannot tell
-        # that turn from the wake landing, so on macOS it deletes the kept text
-        # and the message is lost. On Linux the post failed and the wake was
-        # saved before any turn, so nothing is lost there.
+    def test_a_turn_that_was_not_the_wakes_own_does_not_settle_it(self):
+        # The inbox drops the post unread, and a turn that started for some
+        # other reason (a person typing) ends inside the grace window. The
+        # transcript shows no wake, so its Stop hook leaves the text owed and
+        # the next tool call hands it over. On Linux the close resets the
+        # connection, the post fails, and the text is saved before any turn.
         room = self.opened()
         bob = self.host("bob", room, inbox_mode="peek",
-                        env={"LLM_CHAT_REWAKE_GRACE_SEC": "4",
+                        env={"LLM_CHAT_REWAKE_GRACE_SEC": "30",
                              "LLM_CHAT_WAKE_RETRY_GAPS": ""})
         pid = bob.armed()
         self.say(room, "typed over", "--to", "bob")
         dropped = bob.inbox.wait_dropped()
         self.assertEqual(len(dropped), 1, "the inbox never saw the post")
-        # The post has returned and the message is claimed: counted as posted
-        # (macOS) or saved (Linux), by the listener that is still up judging.
-        finished = wait_until(
-            lambda: bob.ok("pending", room).json.get("pending") == 0)
-        self.assertTrue(finished, bob.record("wake.exit"))
+        self.claimed(bob, room)
         self.assertTrue(bob.running(pid), "the listener did not stay up")
         bob.stop()                       # the other turn ends, inside the grace
         self.assertIsNone(bob.record("wake.missed"),
                           "the turn did not end inside the grace window")
         self.assertTrue(bob.gone(pid), "the turn's listener did not replace it")
-        self.assertIsNone(bob.record("wake.posted"))
-        self.assertEqual(bob.ok("pending", room).json.get("pending"), 0)
-        if sys.platform == "darwin":
-            self.assertIsNone(bob.record("wake.undelivered"))   # the loss
-        else:
+        if sys.platform != "darwin":
             self.assertIn("typed over", bob.record("wake.undelivered") or "")
+            return
+        self.assertIsNone(bob.record("wake.landed"))
+        context = wait_until(bob.tool_call, 20.0)
+        self.assertIn("typed over", context or "")
+        self.assertEqual(bob.tool_call(), "")
+        self.assertIsNone(bob.record("wake.posted"))
+
+    @proves("WAKE-004e")
+    def test_a_held_post_in_a_BUSY_session_reaches_the_next_tool_call(self):
+        # The session is working when the message comes. Its host holds the
+        # post for an approval nobody gives, and the work goes on: tool calls
+        # that have nothing to do with the wake. They used to be read as the
+        # wake's own turn, and the only copy of the message was deleted.
+        room = self.opened()
+        bob = self.host("bob", room, inbox_mode="hold")
+        pid = bob.armed()
+        self.say(room, "while you work", "--to", "bob")
+        self.wake_of(bob)
+        self.claimed(bob, room)
+        # Just posted: the transcript may not have caught up. Not an answer.
+        self.assertNotIn("while you work", bob.tool_call())
+        self.assertIsNone(bob.record("wake.landed"))
+        context = wait_until(bob.tool_call, 20.0)
+        self.assertIn("while you work", context or "")
+        self.assertEqual(bob.tool_call(), "", "delivered twice")
+        self.assertTrue(bob.running(pid), "the listener did not stay up")
+        self.assertEqual(len(bob.inbox.posts), 1, bob.inbox.texts())
+        self.assertIsNone(bob.record("wake.undelivered"))
 
     @proves("DELIV-003b")
     def test_a_tool_call_during_a_hand_over_leaves_it_to_the_listener(self):

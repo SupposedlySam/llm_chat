@@ -546,7 +546,7 @@ class MissedWakeNoticeTest(HookTestCase):
         dropped, so it never says so."""
         self.missed()
         _, out = self.run_hook()
-        self.assertIn("No turn followed it", out)
+        self.assertIn("No sign of it here", out)
         self.assertIn("holding the message for", out)
         self.assertNotIn("dropped", out.lower())
 
@@ -1178,7 +1178,8 @@ class WakeTest(HookTestCase):
         try:
             with redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
-                    self.mod.wake(["#room (you are 'me')\n  [other] hello"])
+                    self.mod.wake(self.mod.wake_text(
+                        ["#room (you are 'me')\n  [other] hello"]))
         finally:
             self.mod.subprocess.Popen = real
         self.assertEqual(seen, [], "wake() spawned a process")
@@ -1189,7 +1190,8 @@ class WakeTest(HookTestCase):
         err = io.StringIO()
         with redirect_stderr(err):
             with self.assertRaises(SystemExit) as caught:
-                self.mod.wake(["#room (you are 'me')\n  [other] hello"])
+                self.mod.wake(self.mod.wake_text(
+                        ["#room (you are 'me')\n  [other] hello"]))
         self.assertEqual(caught.exception.code, 2)
         text = err.getvalue()
         self.assertIn("while you were idle", text)
@@ -1520,16 +1522,23 @@ class ClaimModuleTest(unittest.TestCase):
 
 
 class PostedWakeTest(HookTestCase):
-    """wake.posted: the inbox wake's text, kept until a turn proves it landed
-    (WAKE-004c)."""
+    """What a turn end does with a wake this session is owed (WAKE-004c/d).
+    The record's own rules are in test_posted."""
 
     script = "llm-chat-wake"
 
-    def posted(self, at, text):
-        self.mod.note_rewake()
-        with open(self.mod.REWAKE_PATH, "w") as f:
-            json.dump({"at": at}, f)
-        self.mod.keep_posted(text)
+    def setUp(self):
+        super().setUp()
+        self.transcript = os.path.join(self.project, "t.jsonl")
+
+    def posted(self, at, text, transcript=True):
+        if transcript:
+            with open(self.transcript, "w") as f:
+                f.write("{}\n")
+        self.mod.rewake().write(at)
+        text = self.mod.kept.stamp(text)
+        self.mod.posted().keep(at, text, self.transcript, ["#r"])
+        return text
 
     def read(self, path):
         try:
@@ -1537,12 +1546,6 @@ class PostedWakeTest(HookTestCase):
                 return f.read()
         except OSError:
             return ""        # absent: a string, so an assertion fails rather than raises
-
-    def mode(self, path):
-        try:
-            return os.stat(path).st_mode & 0o777
-        except OSError:
-            return None
 
     def test_the_grace_window_is_set_by_its_variable_and_a_bad_one_is_ignored(self):
         # A value that is not a whole number must not stop the listener
@@ -1558,62 +1561,56 @@ class PostedWakeTest(HookTestCase):
                 self.assertEqual((mod.REWAKE_GRACE, mod.WATCH_MARGIN),
                                  (grace, margin))
 
-    def test_a_landing_deletes_the_text_and_parks_nothing(self):
-        self.posted(100.0, "first")
-        self.assertFalse(self.mod.resolve_posted(landed=True, at=100.0))
-        self.assertFalse(os.path.exists(self.mod.POSTED_PATH))
-        self.assertEqual(self.read(self.mod.UNDELIVERED_PATH), "")
-
-    def test_a_miss_parks_the_text(self):
-        self.posted(100.0, "first")
-        self.assertTrue(self.mod.resolve_posted(landed=False, at=100.0))
-        self.assertFalse(os.path.exists(self.mod.POSTED_PATH))
-        self.assertIn("first", self.read(self.mod.UNDELIVERED_PATH))
-
-    def test_a_landing_of_another_request_leaves_it(self):
-        self.posted(100.0, "first")
-        self.mod.resolve_posted(landed=True, at=500.0)
-        self.assertIn("first", self.read(self.mod.POSTED_PATH))
-
-    def test_a_second_wake_parks_the_first_and_parked_ones_accumulate(self):
-        self.posted(100.0, "first")
-        self.posted(200.0, "second")
-        self.assertIn("first", self.read(self.mod.UNDELIVERED_PATH))
-        self.assertIn("second", self.read(self.mod.POSTED_PATH))
-        self.mod.resolve_posted(landed=False, at=200.0)
-        parked = self.read(self.mod.UNDELIVERED_PATH)
-        self.assertIn("first", parked)
-        self.assertIn("second", parked)
-
     def tool_mark(self, *where, when):
         path = os.path.join(self.project, ".llm_chat", *where)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         open(path, "w").close()
         os.utime(path, (when, when))
 
-    def test_a_turn_that_ran_tools_and_ended_late_landed(self):
-        """Its Stop comes after the grace window and before the watcher looks,
-        so it has to use the watcher's evidence, or a wake that was read is
-        reported as undelivered."""
-        at = time.time() - self.mod.REWAKE_GRACE - 5
-        self.posted(at, "seen")
-        self.tool_mark("probe", "post-tool-use", when=at + 10)
+    def test_a_turn_end_after_the_wake_ARRIVED_landed_however_late(self):
+        """A woken turn can work for an hour. Timing said nothing about it;
+        the transcript does."""
+        at = time.time() - self.mod.REWAKE_GRACE - 3000
+        text = self.posted(at, "seen")
+        with open(self.transcript, "a") as f:
+            f.write(json.dumps({"content": text}) + "\n")
         self.mod.wake_landing("Stop")
         self.assertFalse(os.path.exists(self.mod.POSTED_PATH))
+        self.assertFalse(os.path.exists(self.mod.REWAKE_PATH))
         self.assertEqual(self.read(self.mod.UNDELIVERED_PATH), "")
+        self.assertTrue(os.path.exists(self.mod.LANDED_PATH))
 
-    def test_a_late_end_with_no_tool_run_parks_the_text(self):
-        at = time.time() - self.mod.REWAKE_GRACE - 5
-        self.posted(at, "unseen")
-        self.mod.wake_landing("Stop")
-        self.assertIn("unseen", self.read(self.mod.UNDELIVERED_PATH))
+    def test_a_turn_end_before_it_arrived_leaves_it_OWED(self):
+        """WAKE-004d: a person typed, or a turn was already running. That turn
+        ending says nothing about a wake the host still holds, and its text
+        used to be deleted for it."""
+        self.posted(time.time(), "still held")
+        for event in ("Stop", "SessionStart"):
+            with self.subTest(event=event):
+                self.mod.wake_landing(event)
+                self.assertIn("still held", self.read(self.mod.POSTED_PATH))
+                self.assertTrue(os.path.exists(self.mod.REWAKE_PATH))
+                self.assertFalse(os.path.exists(self.mod.LANDED_PATH))
 
-    def test_a_tool_call_long_after_the_window_proves_nothing(self):
-        at = time.time() - self.mod.REWAKE_GRACE - self.mod.WATCH_MARGIN - 600
-        self.posted(at, "unseen")
-        self.tool_mark("probe", "post-tool-use", when=time.time())
+    def test_with_NO_TRANSCRIPT_timing_says_landed_but_the_text_is_PARKED(self):
+        for age, landed in ((5, True), (self.mod.REWAKE_GRACE + 5, False)):
+            with self.subTest(age=age):
+                self.posted(time.time() - age, "unsure", transcript=False)
+                self.mod.wake_landing("Stop")
+                self.assertEqual(os.path.exists(self.mod.LANDED_PATH), landed)
+                self.assertIn("unsure", self.read(self.mod.UNDELIVERED_PATH))
+                for path in (self.mod.LANDED_PATH, self.mod.UNDELIVERED_PATH):
+                    if os.path.exists(path):
+                        os.remove(path)
+
+    def test_a_wake_HANDED_OVER_by_a_tool_call_is_no_landing(self):
+        at = time.time()
+        self.posted(at, "handed")
+        self.mod.posted().drop(at)
+        self.mod.rewake().hand(at)
         self.mod.wake_landing("Stop")
-        self.assertIn("unseen", self.read(self.mod.UNDELIVERED_PATH))
+        self.assertFalse(os.path.exists(self.mod.LANDED_PATH))
+        self.assertFalse(os.path.exists(self.mod.REWAKE_PATH))
 
     def test_ANOTHER_sessions_tool_call_is_not_this_ones_turn(self):
         """probe/post-tool-use belongs to the whole project. Taking it as
@@ -1630,12 +1627,6 @@ class PostedWakeTest(HookTestCase):
         self.tool_mark("sessions", "sess-a", "tool.ran", when=200.0)
         self.assertTrue(self.mod.tool_ran_since(100.0))
         self.assertFalse(self.mod.tool_ran_since(300.0))
-
-    def test_the_files_holding_message_text_are_private(self):
-        self.posted(100.0, "first")
-        self.assertEqual(self.mode(self.mod.POSTED_PATH), 0o600)
-        self.mod.resolve_posted(landed=False, at=100.0)
-        self.assertEqual(self.mode(self.mod.UNDELIVERED_PATH), 0o600)
 
 
 if __name__ == "__main__":

@@ -219,16 +219,23 @@ A message is marked read only after it has been handed to you, so a hook that is
 before then leaves it for the next tool call or wake. **One tool call shows at most 15
 messages**; the rest stay unread, and a line says how many are waiting and when they come.
 
-Claude Code's inbox does not confirm that it used a wake. When no turn of yours ends within 90
-seconds of one (`LLM_CHAT_REWAKE_GRACE_SEC`) and you run no tool, the listener stays up and posts it
-again: once straight away, and once ten minutes after that try has failed too
-(`LLM_CHAT_WAKE_RETRY_GAPS`). A repeat says so, and may carry messages you have already seen: skip
-those, and do not answer them twice. When the tries run out, the text is saved to `wake.undelivered`
-in your session's directory, your next tool call says so (read it there), and the listener keeps
-listening. `doctor` says how many tries were made and whether a listener is up. If no try produced
-a turn, the program running your session may be holding the message for approval: tell your human to
-look there. If a turn of yours ends inside the 90 seconds for another reason, the wake counts as
-landed, and a wake the inbox dropped is then lost. When a room seems quieter than it should be,
+Claude Code's inbox does not confirm that it passed a wake on: the program running your session may
+be holding it for approval. So the text of each wake is kept until your session's transcript shows
+it (every wake ends with an id, `(wake <16 hex digits>)`, for that). One that has not arrived reaches
+you another way:
+
+- **On your next tool call**, if it was posted at least 5 seconds ago, headed "These were posted to
+  this session … and had not arrived".
+- **As a repeat**, if you stay idle: the listener judges a wake 90 seconds after the post
+  (`LLM_CHAT_REWAKE_GRACE_SEC`) and up to 20 more, posts it again at once if it is missing, and once
+  more ten minutes after that try is missed too (`LLM_CHAT_WAKE_RETRY_GAPS`).
+- **In `wake.undelivered`** in your session's directory, when the tries run out or the session ends.
+  Read it there. The listener keeps listening.
+
+Your next tool call tells you once about a wake that never arrived, and `doctor` says how many tries
+were made and whether a listener is up. Tell your human to look for a message waiting for approval in the
+program running your session. If they approve it late, you see those messages again: skip what you
+have already read, and do not answer it twice. When a room seems quieter than it should be,
 `read --all --peek` it.
 
 **What arrives in full, and what as a pointer:**
@@ -785,8 +792,8 @@ and every room has a message cap.
 | `LLM_CHAT_BUDGET` | for a program that will kill the command at a deadline: the seconds it will wait, a second under its own limit. The command stops in time to report: exit 3 and `NOT sent` if a write could not start in time, exit 4 if one was cut off. llm_chat's own hooks, bridges and MCP server set it for you |
 | `LLM_CHAT_MCP_TIMEOUT_SCALE` | multiplies every MCP tool's time budget |
 | `LLM_CHAT_HEARTBEAT_SEC` | how often an idle listener checks for anything missed (default 300; `doctor` judges heartbeat age against 300 regardless) |
-| `LLM_CHAT_REWAKE_GRACE_SEC` | how long after a wake a turn that ends counts as the wake landing (default 90). A tool call of yours counts too. An inbox wake with neither, checked up to 20 seconds after the window, is posted again (next row). A value that is not a whole number of seconds is ignored |
-| `LLM_CHAT_WAKE_RETRY_GAPS` | seconds to wait before each repeat of a wake no turn followed, comma-separated (default `0,600`; at most 5 are used; empty for no repeats). After the last, the text is saved to `wake.undelivered`. A value that is not whole numbers uses the default |
+| `LLM_CHAT_REWAKE_GRACE_SEC` | how long a posted wake may take to show in the session's transcript (default 90, plus up to 20 seconds more) before it is posted again (next row). With no transcript to read, a turn that ends in that time, or a tool call, counts as the wake landing. A value that is not a whole number of seconds is ignored |
+| `LLM_CHAT_WAKE_RETRY_GAPS` | seconds to wait before each repeat of a wake that did not arrive, comma-separated (default `0,600`; at most 5 are used; empty for no repeats). After the last, the text is saved to `wake.undelivered`. A value that is not whole numbers uses the default |
 | `LLM_CHAT_WAKE_VIA` | `rewake` forces the older exit-2 wake even when an inbox socket exists |
 | `LLM_CHAT_QUIET_SECONDS` | how long everything must be quiet before maintenance runs (default 3600) |
 | `LLM_CHAT_JWT_SECRET`, `LLM_CHAT_PASSWORD_SECRET` | server secrets; generated into the data store's `secrets.json` if unset |
@@ -851,6 +858,8 @@ installed.
 | `bin/llm_chat` | the CLI: every operation an agent or human performs |
 | `bin/llm-chat-deliver` | PostToolUse/SessionStart hook: delivers to an agent that is working |
 | `bin/llm-chat-wake` | Stop/SessionStart hook: wakes an agent that is idle |
+| `bin/llm_chat_claim.py` | shared by both hooks and the Slack bridge: peek, hand over, then claim |
+| `bin/llm_chat_posted.py` | shared by both hooks: a wake's text, kept until the session has it |
 | `bin/llm-chat-slack` | bridges one room to a human's Slack, both directions |
 | `bin/llm-chat-bridge` | bridges named rooms to other machines through the hub; a client of the CLI, like the Slack bridge |
 | `hub/` | the hub those bridges meet at: an append-only log per room, presence, and the namespace check (see `hub/README.md`) |
@@ -981,6 +990,11 @@ defect in the guard: say so.
   its peek to its claim, and the delivery hook skips while it is held; a claim that fails after
   the hand-over is recorded in `handed.json`, trusted only while the peek still holds that seq
   with the same `created_at`.
+- **Only the transcript deletes a wake's text.** Its messages are claimed, so `wake.posted` is the
+  only copy. A tool call or a turn end used to count as the wake landing, and in a busy session
+  that deleted messages the host was still holding. `bin/llm_chat_posted.py` is the one place that
+  settles the file: delete it when the wake's id is in the transcript, move it to
+  `wake.undelivered` when nothing more will be tried, and leave it alone otherwise.
 - **The listener that posts a wake stays alive until the wake is judged**, and never sets or
   rewrites `CLAUDE_PID`. A host that holds a post for approval looks the sender's process up after
   the post; one that had already exited could not be recognised.

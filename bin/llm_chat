@@ -6668,10 +6668,10 @@ def do_reopen(server, name, max_messages=None):
 
 
 EXPECTED_HOOKS = ("llm-chat-deliver", "llm-chat-wake")
-# WHAT THE HOOKS RUN, not only what is registered: both import the claim
-# module, so a tree whose hooks are current but whose module is not runs code
-# nobody hashed. Registration checks keep using EXPECTED_HOOKS.
-HOOK_CODE = EXPECTED_HOOKS + ("llm_chat_claim.py",)
+# WHAT THE HOOKS RUN, not only what is registered: both import the shared
+# modules, so a tree whose hooks are current but whose modules are not runs
+# code nobody hashed. Registration checks keep using EXPECTED_HOOKS.
+HOOK_CODE = EXPECTED_HOOKS + ("llm_chat_claim.py", "llm_chat_posted.py")
 
 
 def wiring_fingerprint(root=None) -> str:
@@ -7913,8 +7913,8 @@ def missed_wake_detail(project):
     """The lines under "NEVER LANDED": the tries, where the text is, the
     likely cause and whether anything is listening. [] with no record.
 
-    NEVER "DROPPED". The listener knows the inbox took the post and that no
-    turn followed; it does not know why. The case measured on 2026-12-23 was
+    NEVER "DROPPED". The listener knows the inbox took the post and that the
+    session shows no sign of it; it does not know why. The case measured on 2026-12-23 was
     a HOLD: the host asked the program running the session to approve the
     post and nobody answered. So this says where to look, not what happened.
     """
@@ -7936,12 +7936,8 @@ def missed_wake_detail(project):
                      "%s." % (tries, most, "due now" if due <= 0
                               else "in %ds" % due))
     else:
-        lines.append("  It was posted %d of %d times and no turn followed "
-                     "any of them; no more\n  tries are coming." % (tries, most))
-    if record.get("transcript_changed"):
-        lines.append("  The session's transcript changed after the post, so "
-                     "it was not posted again:\n  a turn may have taken it "
-                     "without running a tool.")
+        lines.append("  It was posted %d of %d times with no sign that it "
+                     "arrived; no more\n  tries are coming." % (tries, most))
     if record.get("parked"):
         lines.append("  Its text is in %s."
                      % wake_file(project, "wake.undelivered"))
@@ -8864,7 +8860,7 @@ def do_doctor(server):
                     # the failure intact — which is the ordinary case, because
                     # the delivery hook fires on every tool call.
                     print("  BUT A WAKE WAS REQUESTED %dm AFTER THAT AND "
-                          "NEVER LANDED (%dm ago):\n  no turn followed it. So "
+                          "NEVER LANDED (%dm ago):\n  no sign of it here. So "
                           "the newer evidence says the wake path is NOT\n  "
                           "working, whatever the line above says about "
                           "earlier. Until a turn follows\n  a wake, count on "
@@ -8889,7 +8885,7 @@ def do_doctor(server):
                 missed = missed_since_the_last_wake(project, None)
                 if missed is not None:
                     print("  A WAKE WAS REQUESTED AND NEVER LANDED (recorded "
-                          "%dm ago): no turn followed it." % (missed // 60))
+                          "%dm ago): no sign of it here." % (missed // 60))
                     for line in missed_wake_detail(project):
                         print(line)
                 if wake_host:

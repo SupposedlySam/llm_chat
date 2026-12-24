@@ -100,6 +100,27 @@ class Base(unittest.TestCase):
             pass
         os.utime(self.mark, (self.clock.t + 0.1, self.clock.t + 0.1))
 
+    def transcript(self):
+        """Give the session a transcript, as every real host does. It shows
+        what `arrives` puts there and nothing else."""
+        path = os.path.join(self.tmp.name, "t.jsonl")
+        with open(path, "w") as f:
+            f.write('{"type":"user"}\n')
+        os.environ[self.mod.TRANSCRIPT_ENV] = path
+        return path
+
+    def arrives(self, text=None):
+        """The host lets a post in: its text appears in the transcript."""
+        with open(os.environ[self.mod.TRANSCRIPT_ENV], "a") as f:
+            f.write(json.dumps({"content": text or self.posts[-1][1]}) + "\n")
+
+    def nothing_can_be_saved(self):
+        class Unsaved(self.mod.kept.PostedWake):
+            def save(self, text):
+                return False
+        self.mod.posted = lambda: Unsaved(self.mod.POSTED_PATH,
+                                          self.mod.UNDELIVERED_PATH)
+
     def until_judged(self, w):
         self.clock.t = w.deadline
         return w.check()
@@ -148,13 +169,58 @@ class JudgingTest(Base):
         self.assertTrue(w.holding(), "still judging: a turn may be running")
 
     def test_a_tool_call_while_judging_is_a_landing_seen_at_once(self):
+        self.transcript()
         w = self.wakes()
         w.post(["#r\n  x"], lambda: None)
+        self.arrives()
         self.clock.t += 3
+        self.assertIsNone(w.check())
+        self.assertTrue(w.judging(), "it arrived; its turn has run nothing")
         self.tool_runs()
         self.assertEqual(w.check(), self.mod.STOP_REASONS[self.mod.LANDED])
         self.assertFalse(os.path.exists(self.mod.POSTED_PATH))
         self.assertFalse(os.path.exists(self.mod.UNDELIVERED_PATH))
+
+    def test_a_TOOL_CALL_IN_A_BUSY_SESSION_is_not_a_landing(self):
+        """The bug this rule exists for: the listener posts into a session
+        that is already working, the host holds the post, and the work's next
+        tool call was read as the wake's own turn. The text was deleted."""
+        self.transcript()
+        w = self.wakes()
+        w.post(["#r\n  [bob] held"], lambda: None)
+        self.clock.t += 3
+        self.tool_runs()
+        self.assertIsNone(w.check())
+        self.assertTrue(w.judging())
+        self.assertIn("[bob] held", self.posted()["text"])
+        self.assertIsNone(self.until_judged(w))
+        self.assertEqual(self.missed()["tries"], 1, "judged a miss")
+        self.assertFalse(os.path.exists(self.mod.LANDED_PATH))
+        self.assertIn("[bob] held", self.posted()["text"])
+
+    def test_with_NO_TRANSCRIPT_a_tool_call_lands_it_and_the_text_is_KEPT(self):
+        w = self.wakes()
+        w.post(["#r\n  [bob] unsure"], lambda: None)
+        self.clock.t += 3
+        self.tool_runs()
+        self.assertEqual(w.check(), self.mod.STOP_REASONS[self.mod.LANDED])
+        self.assertTrue(os.path.exists(self.mod.LANDED_PATH))
+        self.assertFalse(os.path.exists(self.mod.POSTED_PATH))
+        self.assertIn("[bob] unsure", self.read(self.mod.UNDELIVERED_PATH))
+
+    def test_a_tool_call_that_HANDED_the_text_over_ends_the_chain_only(self):
+        self.transcript()
+        w = self.wakes()
+        w.post(["#r\n  x"], lambda: None)
+        # what llm-chat-deliver does after it printed the text
+        self.mod.posted().drop(w.at)
+        self.mod.rewake().hand(w.at)
+        self.assertIsNone(self.until_judged(w), "it goes on listening")
+        self.assertFalse(w.holding())
+        self.assertFalse(w.due())
+        for path in (self.mod.REWAKE_PATH, self.mod.MISSED_PATH,
+                     self.mod.LANDED_PATH, self.mod.UNDELIVERED_PATH):
+            self.assertFalse(os.path.exists(path), path)
 
     def test_a_turn_end_that_took_the_note_ends_the_listener(self):
         w = self.wakes()
@@ -264,11 +330,13 @@ class RetryTest(Base):
         self.assertIn("try 3 of 3", text)
         self.assertTrue(w.judging())
 
-    def test_a_TOOL_CALL_in_a_gap_is_the_landing_and_nothing_is_reposted(self):
+    def test_a_LANDING_in_a_gap_is_seen_and_nothing_is_reposted(self):
+        self.transcript()
         w = self.wakes()
         w.post(["#r\n  x"], lambda: None)
         self.until_judged(w)
         self.clock.t += 5
+        self.arrives()               # approved late, and its turn is working
         self.tool_runs()
         self.clock.t += 1
         self.assertEqual(w.post([], lambda: None),
@@ -277,23 +345,42 @@ class RetryTest(Base):
         self.assertFalse(os.path.exists(self.mod.POSTED_PATH))
         self.assertFalse(os.path.exists(self.mod.UNDELIVERED_PATH))
 
-    def test_a_transcript_written_after_the_post_STOPS_the_repeat(self):
-        """A long turn that took the wake and has run no tool looks like a
-        miss. Its transcript has moved, so the text is not posted again."""
-        transcript = os.path.join(self.tmp.name, "t.jsonl")
-        os.environ[self.mod.TRANSCRIPT_ENV] = transcript
+    def test_a_text_HANDED_OVER_in_a_gap_is_not_carried_by_the_next_wake(self):
+        self.transcript()
+        w = self.wakes(gaps=(600,))
+        w.post(["#r\n  [bob] first"], lambda: None)
+        self.until_judged(w)
+        self.mod.posted().drop(w.at)
+        self.mod.rewake().hand(w.at)
+        self.clock.t += 5
+        w.post(["#r\n  [bob] second"], lambda: None)
+        self.assertNotIn("[bob] first", self.posts[-1][1])
+        self.assertIn("[bob] second", self.posts[-1][1])
+        self.assertEqual(self.posted()["tries"], 1, "a chain of its own")
+
+    def test_a_wake_that_ARRIVED_with_no_tool_run_is_not_posted_again(self):
+        """A long turn that took the wake and has run no tool looked like a
+        miss. The transcript shows the wake, so there is nothing to repeat."""
+        self.transcript()
         w = self.wakes()
         w.post(["#r\n  x"], lambda: None)
-        with open(transcript, "w") as f:
-            f.write("{}\n")
-        os.utime(transcript, (self.clock.t + 1, self.clock.t + 1))
+        self.arrives()
+        self.assertIsNone(self.until_judged(w))
+        self.assertFalse(w.holding())
+        self.assertFalse(w.due())
+        self.assertFalse(os.path.exists(self.mod.MISSED_PATH))
+        self.assertTrue(os.path.exists(self.mod.LANDED_PATH))
+        self.assertFalse(os.path.exists(self.mod.POSTED_PATH))
+        self.assertFalse(os.path.exists(self.mod.UNDELIVERED_PATH))
+
+    def test_a_transcript_that_only_GREW_is_no_evidence(self):
+        self.transcript()
+        w = self.wakes()
+        w.post(["#r\n  x"], lambda: None)
+        self.arrives("somebody typed")
         self.until_judged(w)
-        self.assertEqual(len(self.posts), 1)
-        m = self.missed()
-        self.assertTrue(m["gave_up"])
-        self.assertTrue(m.get("transcript_changed"))
-        self.assertIn("x", self.read(self.mod.UNDELIVERED_PATH),
-                      "not a landing receipt: the text is still kept")
+        self.assertFalse(self.missed()["gave_up"])
+        self.assertTrue(w.due())
 
     def test_a_transcript_OLDER_than_the_post_or_missing_is_no_evidence(self):
         transcript = os.path.join(self.tmp.name, "t.jsonl")
@@ -324,8 +411,83 @@ class RetryTest(Base):
         self.assertTrue(os.path.exists(self.mod.POSTED_PATH),
                         "a turn may be running: its Stop settles the text")
         w.close(session_gone=True)
-        self.assertIn("[bob] keep", self.read(self.mod.UNDELIVERED_PATH))
         self.assertFalse(os.path.exists(self.mod.POSTED_PATH))
+        self.assertIn("[bob] keep", self.read(self.mod.UNDELIVERED_PATH))
+
+
+class ResumeTest(Base):
+    """A turn that ends while a wake is still held starts a new listener. The
+    chain goes on there: still owed, still bounded."""
+
+    def held(self, gaps=(0, 600)):
+        self.transcript()
+        old = self.wakes(gaps)
+        old.post(["#r\n  [bob] held"], lambda: None)
+        return old
+
+    def test_a_new_listener_goes_on_JUDGING_and_retries_with_the_text(self):
+        old = self.held()
+        self.clock.t += 4
+        new = self.wakes()
+        new.resume()
+        self.assertTrue(new.judging())
+        self.assertEqual(new.deadline, old.deadline, "the same wait")
+        self.assertIsNone(self.until_judged(new))
+        new.post([], lambda: None)
+        self.assertIn("[bob] held", self.posts[-1][1])
+        self.assertIn("try 2 of 3", self.posts[-1][1])
+
+    def test_the_tries_already_made_COUNT(self):
+        old = self.held(gaps=(0,))
+        self.until_judged(old)
+        old.post([], lambda: None)           # try 2 of 2
+        new = self.wakes(gaps=(0,))
+        new.resume()
+        self.assertEqual((new.tries, new.retries), (2, 0))
+        self.until_judged(new)
+        self.assertEqual(len(self.posts), 2)
+        self.assertTrue(self.missed()["gave_up"])
+        self.assertIn("[bob] held", self.read(self.mod.UNDELIVERED_PATH))
+
+    def test_a_new_listener_does_not_push_the_next_try_AWAY(self):
+        old = self.held(gaps=(600,))
+        self.until_judged(old)
+        due = old.next_at
+        self.clock.t += 400
+        new = self.wakes(gaps=(600,))
+        new.resume()
+        new.check()
+        self.assertEqual(new.next_at, due)
+
+    def test_the_note_names_the_new_listener(self):
+        self.held()
+        note = self.mod.rewake()
+        note.write(note.read()["at"], pid=1)
+        self.wakes().resume()
+        self.assertEqual(note.read()["pid"], os.getpid())
+
+    def test_with_no_request_waiting_the_text_is_SETTLED(self):
+        for blocks, claimed, clear in ((["#r"], True, True),
+                                       (["#r"], False, False),
+                                       ([], True, False)):
+            with self.subTest(blocks=blocks, claimed=claimed):
+                self.mod.posted().keep(self.clock.t, "left over", None, blocks)
+                if claimed:
+                    self.mod.posted().claimed(self.clock.t)
+                self.mod.rewake().write(self.clock.t)
+                if clear:
+                    self.mod.rewake().clear()
+                w = self.wakes()
+                w.resume()
+                self.assertFalse(w.holding())
+                self.assertFalse(os.path.exists(self.mod.POSTED_PATH))
+                self.assertIn("left over", self.read(self.mod.UNDELIVERED_PATH))
+                os.remove(self.mod.UNDELIVERED_PATH)
+
+    def test_with_nothing_left_there_is_nothing_to_resume(self):
+        w = self.wakes()
+        w.resume()
+        self.assertFalse(w.holding())
 
 
 class FailedPostTest(Base):
@@ -348,7 +510,7 @@ class FailedPostTest(Base):
     def test_failed_posts_WAIT_longer_each_time(self):
         w = self.wakes()
         self.accept = False
-        self.mod.park = lambda text: False     # nothing claimed: it stays due
+        self.nothing_can_be_saved()            # nothing claimed: it stays due
         waits = []
         for _ in range(7):
             claimed = []
@@ -433,7 +595,7 @@ class ListenLoopTest(Base):
         unclaimed and due on every pass. Each attempt waits longer."""
         self.messages = ["stuck"]
         self.accept = False
-        self.mod.park = lambda text: False
+        self.nothing_can_be_saved()
         self.assertEqual(self.run_listen(), 0)
         times = [t for t, _ in self.posts]
         gaps = [b - a for a, b in zip(times, times[1:])]
@@ -468,6 +630,17 @@ class ListenLoopTest(Base):
                                 "nothing is posted while judging")
         self.assertIn("[bob] two", second[1])
         self.assertIn("[bob] one", second[1], "and the miss is retried with it")
+
+    def test_the_loop_TAKES_OVER_a_wake_left_by_the_last_listener(self):
+        self.transcript()
+        old = self.wakes()
+        old.post(["#r\n  [bob] left"], lambda: None)
+        self.posts.clear()
+        self.end_at = self.clock.t + self.mod.JUDGE_AFTER + 5
+        self.run_listen()
+        self.assertEqual(len(self.posts), 1)
+        self.assertIn("[bob] left", self.posts[0][1])
+        self.assertIn("try 2 of 3", self.posts[0][1])
 
     def test_a_landing_ENDS_the_listener_with_a_true_reason(self):
         self.messages = ["one"]

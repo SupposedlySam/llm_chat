@@ -355,9 +355,9 @@ them a second time. If a claim fails after the hand-over, the hook notes what it
 `handed.json` beside the lock, and the next tool call does not show it again. You never receive
 your own messages back as new input.
 
-A message is handed over once whichever path reaches it first, with one gap left: a listener
-killed after its post reached Claude Code and before its claim leaves the message unclaimed, so
-the next tool call shows it again.
+A message is handed over once whichever path reaches it first. It can be shown again in two
+cases, both rare: a listener killed after its post reached Claude Code and before its claim, and a
+wake that Claude Code was still holding when its messages were delivered another way (below).
 
 **One tool call shows at most 15 messages.** The rest are not claimed, and a line says how many
 are waiting and when they come: on the next tool call, or also when the turn ends if one of them
@@ -367,22 +367,32 @@ would wake the agent.
 `.llm_chat/sessions/<session id>/wake.undelivered` in the agent's repo (`.llm_chat/wake.undelivered`
 for a terminal with no Claude Code session), and `doctor` reports it.
 
-**Claude Code's inbox does not confirm that it used a wake**, so a post it accepted can still
-come to nothing. The listener therefore keeps the text of each wake it posts in `wake.posted`,
-and counts the wake as landed when a turn ends within the grace window: 90 seconds, which
-`LLM_CHAT_REWAKE_GRACE_SEC` changes. A turn that is still running counts too, once it has run a
-tool in that session. The listener stays up to check, up to 20 seconds after the window closes. A
-message that arrives while it is checking waits until then, or until your agent's next tool call.
+**Claude Code's inbox does not confirm that it passed a wake on.** The program running the session
+may be holding it for approval. So the listener keeps the text of each wake in `wake.posted` until
+the session has it. Each wake ends with an id of its own, like `(wake 5b0c2f9e81d7a346)`, and
+Claude Code writes what a session receives to the session's transcript: the id appearing there is
+the proof. A tool call or a turn ending is not, because a session that is busy, or that you are
+typing in, does both while the wake is still held.
 
-**If no turn followed, the listener posts the wake again**: once straight away, and once ten
-minutes after that try has failed too. `LLM_CHAT_WAKE_RETRY_GAPS` changes the waits (seconds,
-comma-separated; empty for no repeats). Each repeat says it may repeat a wake already seen. A new
-message that arrives between tries is posted at once and carries the earlier text with it. When
-the tries run out, the text moves to `wake.undelivered` and the listener keeps listening, so the
-next message is still posted. (The exit-code-2 fallback has no listener left to try again: its text
-is saved after the first miss.)
+A wake that has not arrived reaches your agent in one of three ways:
 
-`doctor` reports a wake that no turn followed, with how many times it was posted and whether a
+- **The next tool call hands it over**, if the wake was posted at least 5 seconds ago. The messages
+  are headed "These were posted to this session … and had not arrived", and are not posted again.
+- **The listener posts it again** if the session stays idle: once straight after it is judged
+  missed, and once ten minutes after the second try is. A wake is judged when the grace window
+  closes: 90 seconds after the post (`LLM_CHAT_REWAKE_GRACE_SEC`) and up to 20 more.
+  `LLM_CHAT_WAKE_RETRY_GAPS` changes the waits (seconds, comma-separated; empty for no repeats).
+  Each repeat says it may repeat a wake already seen. A new message that arrives between tries is
+  posted at once and carries the earlier text with it. A turn that ends meanwhile hands the
+  remaining tries to the listener it starts.
+- **It is saved to `wake.undelivered`** when the tries run out or the session ends. The listener
+  keeps listening, so the next message is still posted. (The exit-code-2 fallback has no listener
+  left to try again: its text is saved after the first miss.)
+
+A message that arrives while the listener is judging a wake waits until that is done, or until
+your agent's next tool call.
+
+`doctor` reports a wake that never arrived, with how many times it was posted and whether a
 listener is still up. The session itself is told once, on its next tool call:
 
 ```
@@ -392,14 +402,11 @@ llm_chat: A WAKE WAS REQUESTED FOR THIS SESSION AND NEVER LANDED (7m ago).
 The usual cause is that the program running the session is **holding the message for approval**, so
 look there first.
 
-Two mistakes are possible, because the inbox gives no answer:
-
-- **A repeat of something already seen.** A woken turn that runs past the window without using a
-  tool looks like no turn. If the session's transcript changed after the post, the listener does
-  not post again, but a copy may still be left in `wake.undelivered`.
-- **A lost message.** A turn that ends inside the window for another reason, such as you typing
-  over it, counts as the landing. If the inbox had dropped that wake, its messages were claimed,
-  never seen, and not saved.
+What this can cost is a repeat, not a message: approving a held wake after its messages came another
+way shows them again. If Claude Code names no transcript,
+or it cannot be read, llm_chat falls back on timing: a tool call after the post, or a turn ending
+inside the grace window, counts as the wake landing, and the text is saved to `wake.undelivered` in
+case it was not.
 
 ### Reloading the window
 

@@ -238,8 +238,10 @@ class InboxTest(unittest.TestCase):
         self.assertEqual(self.mod.announce(blocks, (self.box.path, "t")),
                          self.mod.POSTED)
         [lines] = self.box.lines()
-        self.assertEqual(lines[1]["message"]["content"],
-                         self.mod.wake_text(blocks))
+        head, _, last = lines[1]["message"]["content"].rpartition("\n")
+        self.assertEqual(head, self.mod.wake_text(blocks))
+        self.assertRegex(last, r"^\(wake [0-9a-f]{16}\)$",
+                         "the line the transcript is searched for")
         self.assertIn("[other] hello", lines[1]["message"]["content"])
         # Accepted is not landed, and the listener is not done: it stays up
         # to judge the post, so it writes no exit record here at all.
@@ -251,12 +253,14 @@ class InboxTest(unittest.TestCase):
         watcher is armed: the listener that posted is the one that judges."""
         order = []
         self.mod.note_rewake = lambda: order.append("note") or 1000.0
-        self.mod.keep_posted = lambda text, replaces=None: order.append("keep")
+        self.mod.posted = lambda: type("Box", (), {
+            "keep": lambda *a, **kw: order.append("keep"),
+            "claimed": lambda *a: order.append("claimed")})()
         self.mod.post_to_inbox = lambda *a: order.append("post") or True
         self.mod.watch_for_a_missed_wake = lambda: order.append("watch")
         self.mod.announce(["#r\n  x"], (self.box.path, "t"),
                           lambda: order.append("claim"))
-        self.assertEqual(order, ["note", "keep", "post", "claim"])
+        self.assertEqual(order, ["note", "keep", "post", "claim", "claimed"])
 
     def test_a_FAILED_post_keeps_the_claimed_text(self):
         """The messages were already read. Losing them silently is the one
@@ -273,8 +277,12 @@ class InboxTest(unittest.TestCase):
         """No post and no file means nobody has the text, so the server must
         keep it waiting. A claim here would lose it."""
         self.quiet_announce()
-        self.mod.park = lambda text: False
-        self.mod.resolve_posted = lambda **kw: False
+
+        class Unsaved(self.mod.kept.PostedWake):
+            def save(self, text):
+                return False
+        self.mod.posted = lambda: Unsaved(self.mod.POSTED_PATH,
+                                          self.mod.UNDELIVERED_PATH)
         claimed = []
         missing = os.path.join(self.box.dir, "gone.sock")
         self.assertEqual(self.mod.announce(

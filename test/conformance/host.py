@@ -35,6 +35,12 @@ part marked UNOBSERVED.
                       whether it reads before closing, a bad token. The fake
                       records a token mismatch; it never claims the host
                       refuses one.
+  transcript          `transcript_path` in the stdin JSON names a JSONL file.
+                      A post the host lets in is written to it, its text
+                      whole; one it holds, or closes unread, leaves nothing.
+                      MEASURED 2026-12-24 over this machine's transcripts:
+                      4,904 arrived wakes, their text present, and held posts
+                      with no line at all.
   a turn              NOT modelled. A case that wants one calls `turn()`,
                       which fires PostToolUse then Stop, the hooks a real turn
                       fires. Inferred.
@@ -149,7 +155,10 @@ class FakeInbox:
     """The session's inbox socket, at a path short enough for sun_path.
 
     modes:
-      "read"   read each connection to EOF, record it, close.
+      "read"   read each connection to EOF, record it, let it in (write it
+               to the transcript), close.
+      "hold"   as "read", but HELD FOR AN APPROVAL nobody has given: nothing
+               is written to the transcript until the case calls `approve()`.
       "peek"   ACCEPT AND CLOSE UNREAD: wait until the bytes of a post are in
                the socket buffer (MSG_PEEK, which consumes nothing), then
                close without reading them. The client's sendall has returned
@@ -162,8 +171,9 @@ class FakeInbox:
                was confirmed.
     """
 
-    def __init__(self, token, mode="read"):
+    def __init__(self, token, mode="read", transcript=None):
         self.token, self.mode = token, mode
+        self.transcript = transcript
         self.dir = tempfile.mkdtemp(dir="/tmp", prefix="lci")
         self.path = os.path.join(self.dir, "inbox.sock")
         self.posts = []        # {"auth", "user", "token_ok", "pid", "at"}
@@ -235,10 +245,27 @@ class FakeInbox:
                          if ln.strip()]
                 auth = next((ln for ln in lines if ln.get("type") == "auth"), {})
                 user = next((ln for ln in lines if ln.get("type") == "user"), {})
+                if self.mode == "read":
+                    self._let_in(user)
                 self.posts.append({"auth": auth, "user": user,
                                    "token_ok": auth.get("token") == self.token,
                                    "pid": pid, "at": time.monotonic()})
             self.cond.notify_all()
+
+    def _let_in(self, user):
+        """The session receives a post: it shows in the transcript."""
+        if self.transcript:
+            with open(self.transcript, "a") as f:
+                f.write(json.dumps({"type": "queue-operation",
+                                    "operation": "enqueue",
+                                    "content": (user.get("message") or {})
+                                    .get("content")}) + "\n")
+
+    def approve(self):
+        """Somebody approves what a "hold" inbox holds: all of it goes in."""
+        with self.cond:
+            for post in self.posts:
+                self._let_in(post["user"])
 
     def texts(self):
         with self.cond:
@@ -339,18 +366,27 @@ class FakeHost:
     """Claude Code for one session of one agent's project."""
 
     def __init__(self, case, agent, session=None, inbox=True,
-                 inbox_mode="read", env=None, name=None, inherited=None):
+                 inbox_mode="read", env=None, name=None, inherited=None,
+                 transcript=True):
         """`agent` names the project (each agent is its own project); `name`
         is who the session speaks as, the project's name unless given, so two
         sessions can share one project. `inherited` is the environment the
         host itself was started with: this process's, unless a case hands it
-        a hostile one."""
+        a hostile one. `transcript=False` is a host whose transcript cannot
+        be read."""
         self.case, self.agent, self.name = case, agent, name or agent
         self.session = session or "%s-%s" % (self.name, secrets.token_hex(4))
         self.token = secrets.token_hex(16)
         self.extra = dict(env or {})
         self.inherited = os.environ if inherited is None else inherited
-        self.inbox = FakeInbox(self.token, inbox_mode) if inbox else None
+        self.transcript = os.path.join(case.project(agent),
+                                       self.session + ".jsonl")
+        if transcript:
+            with open(self.transcript, "a") as f:
+                f.write('{"type":"user"}\n')
+        self.inbox = (FakeInbox(self.token, inbox_mode,
+                                transcript and self.transcript)
+                      if inbox else None)
         if self.inbox:
             case.addCleanup(self.inbox.remove)
 
@@ -406,7 +442,7 @@ class FakeHost:
         project = self.case.project(self.agent)
         data = {"session_id": self.session, "hook_event_name": event,
                 "cwd": project,
-                "transcript_path": os.path.join(project, "transcript.jsonl")}
+                "transcript_path": self.transcript}
         if event == "SessionStart":
             data["source"] = "startup"
         if event == "PostToolUse":

@@ -734,11 +734,14 @@ MUTATIONS = [
      "the read returns prose, which does not parse, and every wake is "
      "dropped as nothing waiting"),
 
-    ("a woken turn still running is recorded as a landing", "bin/llm-chat-wake",
-     '        record_landing("turn-started")\n',
-     "",
-     "a woken turn that works past the grace window leaves no landing, and "
-     "doctor reports the wake path NOT working on a three-week-old receipt"),
+    ("a woken turn still running is recorded as a landing",
+     "bin/llm-chat-wake",
+     '    record_landing("turn-started")\n'
+     "    posted().settle(at)\n",
+     "    posted().settle(at)\n",
+     "a woken turn that works past the grace window leaves no landing, "
+     "and doctor reports the wake path NOT working on a three-week-old "
+     "receipt"),
 
     ("a landing records the event that proved it", "bin/llm-chat-wake",
      '            json.dump({"at": time.time(), "event": event,',
@@ -2407,13 +2410,11 @@ MUTATIONS = [
      "agent land in one arbitrary thread"),
 
     ("a STALE rewake is not evidence it landed", "bin/llm-chat-wake",
-     '    if event != "Stop" or time.time() - at > REWAKE_GRACE:\n'
-     '        # The request is consumed',
-     '    if event != "Stop":\n'
-     '        # The request is consumed',
-     "a turn beginning an hour after the rewake was requested is recorded as "
-     "proof the host wakes, restoring the false green this marker exists to "
-     "remove — doctor would say 'listening' on a host that never wakes"),
+     "    if arrived or time.time() - at <= REWAKE_GRACE:\n",
+     "    if True:\n",
+     "with no transcript to read, a turn beginning an hour after the "
+     "rewake was requested is recorded as proof the host wakes: doctor "
+     "would say 'listening' on a host that never wakes"),
 
     ("THREAD REPLIES REACH THE ROOM", "bin/llm-chat-slack",
      "    return relayed + pump_threads(config, slack, messages, threads, "
@@ -3075,12 +3076,14 @@ MUTATIONS = [
     # exit-2 contract. A stale anchor is reported as ANCHOR MISSING rather
     # than passing quietly, which is the only reason this was noticed.
     ("a missed wake is NOTICED at all", "bin/llm-chat-wake",
-     "        watch_for_a_missed_wake()\n        wake(blocks, settle)",
-     "        wake(blocks, settle)",
-     "nothing outlives the exit, so a wake the harness ignores is never seen "
-     "by anything: no turn means no Stop, no Stop means no waker, no waker "
-     "means nobody looks — the circularity that lets an idle session go deaf "
-     "in silence"),
+     "        watch_for_a_missed_wake()\n"
+     "\n"
+     "        def claim_it():",
+     "        def claim_it():",
+     "nothing outlives the exit, so a wake the harness ignores is never "
+     "seen by anything: no turn means no Stop, no Stop means no waker, "
+     "no waker means nobody looks — the circularity that lets an idle "
+     "session go deaf in silence"),
 
     ("reloading on a missed wake is OPT-IN", "bin/llm-chat-wake",
      "    if reload and os.path.isfile(AUTO_RELOAD_PATH):",
@@ -3090,12 +3093,12 @@ MUTATIONS = [
      "on machines whose owner never asked for it"),
 
     ("a SESSION START is not a wake landing", "bin/llm-chat-wake",
-     '    if event != "Stop" or time.time() - at > REWAKE_GRACE:',
-     "    if time.time() - at > REWAKE_GRACE:",
-     "a window reload inside the grace window writes a receipt for a wake "
-     "that never happened — and a reload is exactly what tends to happen near "
-     "an unanswered wake, so doctor reported the path healthy for 90 minutes "
-     "while every wake failed"),
+     '    if note.get("handed") or event != "Stop":',
+     '    if note.get("handed"):',
+     "a window reload inside the grace window writes a receipt for a "
+     "wake that never happened — and a reload is exactly what tends to "
+     "happen near an unanswered wake, so doctor reported the path "
+     "healthy for 90 minutes while every wake failed"),
 
     ("what is WAITING beats what landed once", "bin/llm_chat",
      "                stuck = waiting_longer_than_the_last_wake(server, "
@@ -4023,8 +4026,8 @@ MUTATIONS = [
      "to report"),
 
     ("a missed wake is SAID, not merely filed", "bin/llm-chat-deliver",
-     "    missed = missed_wake_note(session_id)",
-     "    missed = ''",
+     "        missed = missed_wake_note(session_id, handed=bool(held))",
+     "        missed = ''",
      "the waker has been spawning a detached watcher to record a rewake that "
      "went nowhere, into a file nothing in this repo ever opened — which is "
      "#20 exactly: a message sat 32 minutes, `doctor` could state the live "
@@ -4058,11 +4061,11 @@ MUTATIONS = [
      "expensive to stop believing"),
 
     ("a turn still running is not a missed wake", "bin/llm-chat-wake",
-     '    if tool_ran_since(at):\n        record_landing("turn-started")',
-     '    if False:\n        record_landing("turn-started")',
-     "`wake_landing` only consumes the note when a turn ENDS, so any turn "
-     "longer than the grace window records a miss — and the record is now "
-     "spoken, so the session that WAS woken gets told its wake never landed, "
+     "    if arrived is False or (arrived is None and not tool):",
+     "    if arrived is not True:",
+     "`wake_landing` only consumes the note when a turn ENDS, so with no "
+     "transcript any turn longer than the grace window records a miss — "
+     "and the session that WAS woken gets told its wake never landed, "
      "which is how a report stops being believed"),
 
     ("a stale tool mark is not a running turn", "bin/llm-chat-wake",
@@ -4434,24 +4437,28 @@ MUTATIONS = [
      "a second time"),
 
     ("the waker claims only after the post", "bin/llm-chat-wake",
-     "    at = note_rewake()\n    keep_posted(text, replaces=replaces)",
-     "    at = note_rewake()\n    settle()\n"
-     "    keep_posted(text, replaces=replaces)",
+     "    if post_to_inbox(box[0], box[1], text):\n"
+     "        settle()\n",
+     "    settle()\n"
+     "    if post_to_inbox(box[0], box[1], text):\n",
      "a listener killed while posting has already claimed what it never "
      "delivered (DELIV-003c)"),
 
     ("an exit-2 wake keeps its text until it is judged", "bin/llm-chat-wake",
-     "        note_rewake()\n        keep_posted(text)\n"
-     "        watch_for_a_missed_wake()\n",
-     "        note_rewake()\n        watch_for_a_missed_wake()\n",
+     "        posted().keep(at, text, transcript_path(), blocks)\n",
+     "",
      "a wake the host never acted on took the only copy of its claimed "
      "messages with it: the watcher found nothing to save"),
 
     ("a wake no turn followed is posted again", "bin/llm-chat-wake",
-     "        if self.retries > 0 and not took:",
-     "        if False:",
-     "the wake is never tried again, and a held or ignored post leaves its "
-     "messages in a file nobody reads until a person types"),
+     "        if self.retries <= 0:\n"
+     "            self.give_up()\n"
+     "            return\n",
+     "        if True:\n"
+     "            self.give_up()\n"
+     "            return\n",
+     "the wake is never tried again, and a held or ignored post leaves "
+     "its messages in a file nobody reads until a person types"),
 
     ("the tries of a wake are bounded", "bin/llm-chat-wake",
      "            if repeat:\n                self.tries += 1\n"
@@ -4473,17 +4480,17 @@ MUTATIONS = [
      "an inbox refusing every post, with a full disk, is posted to on every "
      "pass, as fast as the loop turns"),
 
-    ("a changed transcript stops a repeat", "bin/llm-chat-wake",
-     "        return os.path.getmtime(path) > at\n    except OSError:\n"
-     "        return False\n",
-     "        return False\n    except OSError:\n        return False\n",
-     "a long turn that took the wake and runs no tool gets the same messages "
-     "posted again on top of it"),
+    ("the transcript decides whether a wake arrived", "bin/llm-chat-wake",
+     "    arrived, tool = posted().receipt(at), tool_ran_since(at)\n",
+     "    arrived, tool = None, tool_ran_since(at)\n",
+     "a long turn that took the wake and runs no tool gets the same "
+     "messages posted again on top of it, and a busy session's own tool "
+     "calls read as a landing"),
 
-    ("a try replaces its own earlier copy, not parks it", "bin/llm-chat-wake",
-     "    if replaces is not None:\n"
-     "        resolve_posted(landed=True, at=replaces)\n",
-     "",
+    ("a try replaces its own earlier copy, not parks it",
+     "bin/llm_chat_posted.py",
+     "        if replaces is None or self.read(replaces) is None:\n",
+     "        if True:\n",
      "every try parks the copy it carries again, so a wake that lands on "
      "its second try still reads as undelivered in doctor"),
 
@@ -4506,21 +4513,22 @@ MUTATIONS = [
      "wake.posted, where no Stop will come to settle it"),
 
     ("giving up parks the text", "bin/llm-chat-wake",
-     "        parked = resolve_posted(landed=False, at=at)\n",
-     "        parked = False\n",
-     "the last try's text is deleted instead of saved when the tries run out"),
+     "                      next_at=None, parked=posted().settle(at), "
+     "reload=True)",
+     "                      next_at=None, parked=False, reload=True)",
+     "when the tries run out the last text stays in wake.posted, "
+     "reported nowhere"),
 
     ("the exit-2 watcher parks a missed wake", "bin/llm-chat-wake",
-     "    record_missed(at, parked=resolve_posted(landed=False, at=at), reload=True)\n",
+     "    record_missed(at, parked=posted().settle(at), reload=True)\n",
      "    record_missed(at, parked=False, reload=True)\n",
      "an exit-2 wake no turn followed is never saved"),
 
     ("a judged miss is acted on", "bin/llm-chat-wake",
-     "        self.missed()\n"
-     "        return None\n",
-     "        return None\n",
-     "a miss is never recorded nor tried again: the session is deaf until a "
-     "turn ends, the 2026-12-23 incident"),
+     "        if verdict == MISSED:\n",
+     "        if False:\n",
+     "a miss is never recorded nor tried again: the session is deaf "
+     "until a turn ends, the 2026-12-23 incident"),
 
     ("doctor calls a judging listener healthy", "bin/llm_chat",
      "    return max(0, now_ms() // 1000 - at)\n",
@@ -4534,17 +4542,18 @@ MUTATIONS = [
      "after a miss, doctor cannot tell a session still listening from a deaf "
      "one"),
 
-    ("a missed inbox wake's text is parked", "bin/llm-chat-wake",
-     "    if not landed and text and not park(text):",
-     "    if False:",
-     "a post the host accepted and dropped is deleted with the only copy of "
-     "messages already marked read (WAKE-004c)"),
+    ("a missed inbox wake's text is parked", "bin/llm_chat_posted.py",
+     '        if save and record and not save(record["text"]):',
+     "        if False:",
+     "a post the host accepted and dropped is deleted with the only copy "
+     "of messages already marked read (WAKE-004c)"),
 
-    ("a landing settles only its own wake's text", "bin/llm-chat-wake",
-     "    if at is not None and abs(when - at) > 0.5:\n        return False",
-     "    if False:\n        return False",
-     "a later wake's landing deletes the text of an earlier one that never "
-     "landed"),
+    ("a landing settles only its own wake's text", "bin/llm_chat_posted.py",
+     "            if at is not None and not "
+     'same_request(record.get("at"), at):',
+     "            if False:",
+     "a later wake's landing deletes the text of an earlier one that "
+     "never landed"),
 
     ("a neighbour's tool call is not this session's turn",
      "bin/llm-chat-wake",
@@ -4554,17 +4563,16 @@ MUTATIONS = [
      "wake this session never saw is deleted"),
 
     ("a failed post that was not saved is not claimed", "bin/llm-chat-wake",
-     "    if resolve_posted(landed=False) or park(text):",
-     "    if resolve_posted(landed=False) or park(text) or True:",
-     "no post and a full disk: the messages are marked read and nobody has "
-     "them"),
+     "    if posted().park() or posted().save(text):",
+     "    if posted().park() or posted().save(text) or True:",
+     "no post and a full disk: the messages are marked read and nobody "
+     "has them"),
 
-    ("a late turn that ran tools is a landing", "bin/llm-chat-wake",
-     '        resolve_posted(landed=(event == "Stop" and in_time\n'
-     "                               and tool_ran_since(at)), at=at)",
-     "        resolve_posted(landed=False, at=at)",
-     "a wake that was read is reported as undelivered whenever its turn ends "
-     "just after the grace window"),
+    ("only the transcript deletes a kept text", "bin/llm_chat_posted.py",
+     "        if self.receipt(at) is True:",
+     "        if self.receipt(at) is not False:",
+     "with no transcript to read, a tool call or a turn end that had "
+     "nothing to do with the wake deletes the only copy of its messages"),
 
     ("a reload is not a tool call", "bin/llm-chat-deliver",
      '    if event == "PostToolUse":      # a reload runs this too',
@@ -4573,23 +4581,154 @@ MUTATIONS = [
      "text is deleted"),
 
     ("an earlier unproved wake is parked, not overwritten",
-     "bin/llm-chat-wake",
-     "    resolve_posted(landed=False, unless_at=at)\n    try:",
-     "    try:",
-     "a second wake before the first is settled overwrites wake.posted, and "
-     "the first wake's messages are gone"),
+     "bin/llm_chat_posted.py",
+     "        if replaces is None or self.read(replaces) is None:\n",
+     "        if False:\n",
+     "a second wake before the first is settled overwrites wake.posted, "
+     "and the first wake's messages are gone"),
 
-    ("parked wakes accumulate", "bin/llm-chat-wake",
-     "        with private_file(UNDELIVERED_PATH, os.O_APPEND) as f:",
-     "        with private_file(UNDELIVERED_PATH, os.O_TRUNC) as f:",
+    ("parked wakes accumulate", "bin/llm_chat_posted.py",
+     "            with _private(self.undelivered, os.O_APPEND) as f:",
+     "            with _private(self.undelivered, os.O_TRUNC) as f:",
      "each parked wake erases the one parked before it"),
 
-    ("message text on disk is private", "bin/llm-chat-wake",
-     '    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | mode, '
-     '0o600),',
-     '    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | mode, '
-     '0o644),',
+    ("message text on disk is private", "bin/llm_chat_posted.py",
+     "    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | "
+     "mode, 0o600),",
+     "    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | "
+     "mode, 0o644),",
      "every user on the machine can read the messages a wake carried"),
+
+    ("a tool call in a busy session is not a landing", "bin/llm-chat-wake",
+     "    if arrived is False or (arrived is None and not tool):",
+     "    if not arrived and not tool:",
+     "the listener posts into a session that is working, the host holds "
+     "the post, and that work's next tool call settles the wake nobody "
+     "received (WAKE-004e)"),
+
+    ("a busy session's tool call does not cut the judging short",
+     "bin/llm-chat-wake",
+     "    return tool_ran_since(at) and posted().receipt(at) is not "
+     "False",
+     "    return tool_ran_since(at)",
+     "a wake held for two seconds is called a miss at the first tool "
+     "call, and posted again into the queue that is holding it"),
+
+    ("an exit-2 wake says when its messages are claimed", "bin/llm-chat-wake",
+     "            settle()\n            posted().claimed(at)\n",
+     "            settle()\n",
+     "a tool call never hands over the text of an exit-2 wake the host "
+     "ignored: the copy reads as still waiting at the server"),
+
+    ("a turn end does not settle a wake that never arrived",
+     "bin/llm-chat-wake",
+     "    if arrived is False:\n",
+     "    if False:\n",
+     "the turn a person started ends, and the wake the host still holds "
+     "is put away as if that turn had answered it (WAKE-004d)"),
+
+    ("a new listener takes over the wake it finds", "bin/llm-chat-wake",
+     "                and rewake().is_for(at)):",
+     "                and False):",
+     "every turn end puts a held wake away instead of leaving it to the "
+     "next listener, so the tries end at the first turn"),
+
+    ("a listener that died before its claim leaves nothing to repeat",
+     "bin/llm-chat-wake",
+     '        if not (record.get("blocks") and record.get("claimed")\n',
+     '        if not (record.get("blocks")\n',
+     "the server still has the messages waiting, and the next listener "
+     "posts the copy as well as them"),
+
+    ("the tries of an earlier listener count", "bin/llm-chat-wake",
+     "        self.retries = max(0, len(self.gaps) - (self.tries - 1))",
+     "        self.retries = len(self.gaps)",
+     "each turn end gives a held wake a full set of tries again, so the "
+     "bound on them is gone"),
+
+    ("a gap is timed from the post", "bin/llm-chat-wake",
+     "        self.next_at = (self.at + JUDGE_AFTER\n",
+     "        self.next_at = (self.clock()\n",
+     "each turn end starts a listener that begins the gap again, and in "
+     "a session that is used the next try never comes"),
+
+    ("a failed post leaves no request behind", "bin/llm-chat-wake",
+     "    rewake().clear(at)\n"
+     "    if posted().park()",
+     "    if posted().park()",
+     "the next turn end counts as the answer to a wake that was never "
+     "posted, and doctor reports a landing"),
+
+    ("a tool call hands over a wake that never arrived",
+     "bin/llm-chat-deliver",
+     "    held = held_wake()\n"
+     "\n",
+     "    held = None\n"
+     "\n",
+     "the messages of a held post are claimed, so no tool call finds "
+     "them: a working session never hears what was said to it"),
+
+    ("a reload hands over no held wake", "bin/llm-chat-deliver",
+     '        return (owed.not_arrived(time.time()) if event == "PostToolUse"\n'
+     "                else None)",
+     "        return owed.not_arrived(time.time())",
+     "a window reload is given messages with no turn to read them in, "
+     "and their only copy is deleted"),
+
+    ("a held wake is looked at again under the lock", "bin/llm-chat-deliver",
+     "        held = held_wake() if held and lock != claim.BUSY else "
+     "None",
+     "        held = held if lock != claim.BUSY else None",
+     "the listener settles or replaces the wake while the hook waits, "
+     "and the session is shown it a second time"),
+
+    ("a busy listener keeps its held wake", "bin/llm-chat-deliver",
+     "        held = held_wake() if held and lock != claim.BUSY else "
+     "None",
+     "        held = held_wake() if held else None",
+     "the listener is posting a wake again while a tool call hands the "
+     "same messages over"),
+
+    ("a held wake is handed over ONCE", "bin/llm-chat-deliver",
+     '            owed.drop(held["at"])\n',
+     "            pass\n",
+     "every tool call after a held wake shows its messages again"),
+
+    ("a hand-over ends the tries of a wake", "bin/llm-chat-deliver",
+     '            asked.hand(held["at"])\n',
+     "            pass\n",
+     "the listener calls a wake whose messages a tool call delivered a "
+     "miss, and the session is told it never arrived"),
+
+    ("an unclaimed copy is the server's to deliver", "bin/llm_chat_posted.py",
+     '                and record.get("claimed") and record.get("blocks")\n',
+     '                and record.get("blocks")\n',
+     "a listener dies inside its post, and the next tool call shows its "
+     "messages twice: from the copy and from the server (DELIV-003c)"),
+
+    ("a wake just posted is given time to arrive", "bin/llm_chat_posted.py",
+     '        if (record and now - float(record.get("at") or 0) >= ARRIVAL_SEC\n',
+     "        if (record\n",
+     "a tool call in the moment before the transcript line is written "
+     "shows messages the session is about to receive"),
+
+    ("the receipt is looked for after the post", "bin/llm_chat_posted.py",
+     "                    f.seek(start)\n",
+     "                    f.seek(0)\n",
+     "each check reads the whole transcript, tens of megabytes in a long "
+     "session, and text from before the post counts as its receipt"),
+
+    ("the claim is written down", "bin/llm_chat_posted.py",
+     "            self._write(dict(record, claimed=True))",
+     "            pass",
+     "no kept wake is ever handed over or taken over: every one reads as "
+     "still waiting at the server"),
+
+    ("a text that cannot be saved is put back", "bin/llm_chat_posted.py",
+     "                os.rename(taken, self.path)\n",
+     "                pass\n",
+     "a full disk while a wake is put away loses the only copy of its "
+     "messages"),
 
     # ── ONE OWNER FOR THE DEADLINE (timeouts leaf) ──────────────────────────
     ("the CLI takes its budget out of its own environment", "bin/llm_chat",
@@ -4766,12 +4905,42 @@ NOT_SWEPT = {
     "bin/llm-chat-wake:log_inbox": "a timestamped line in the listener's "
         "own log; faked in the Wakes tests, its format asserted in "
         "LogInboxTest",
-    "bin/llm-chat-wake:read_posted": "SHOULD BE SWEPT — only the in-a-gap "
-        "check that somebody else settled the text uses it, and no test "
-        "settles it from outside between tries",
-    "bin/llm-chat-wake:drop_rewake": "SHOULD BE SWEPT — removing the note "
-        "of a post that failed, so a later Stop does not count it as "
-        "answered, is not asserted",
+    "bin/llm-chat-wake:posted": "the two paths of this session's kept wake, "
+        "nothing else; every RetryTest reads what it returns",
+    "bin/llm-chat-wake:rewake": "the path of this session's note, as above",
+    "bin/llm-chat-wake:transcript_path": "one environment variable; the "
+        "conformance host names a transcript and RetryWakeTest fails without "
+        "it",
+    "bin/llm-chat-deliver:owed_wake": "three paths in the session's state; "
+        "HeldWakeTest writes them itself, so a wrong one hands nothing over",
+    "bin/llm-chat-deliver:held_block": "wording and the wake's own blocks, "
+        "both asserted in HeldWakeTest; when it is used is swept",
+    "bin/llm_chat_posted.py:stamp": "asserted directly in StampTest: an id of "
+        "its own, last in the text",
+    "bin/llm_chat_posted.py:own_tmp": "the CLI's copy is swept, and "
+        "test_doorbell asserts they are all equal",
+    "bin/llm_chat_posted.py:same_request": "a half-second tolerance; which "
+        "request a text belongs to is swept through PostedWake.read",
+    "bin/llm_chat_posted.py:_size": "0 for a transcript not there yet; the "
+        "offset it gives is swept through PostedWake.receipt",
+    "bin/llm_chat_posted.py:PostedWake.__init__": "two paths",
+    "bin/llm_chat_posted.py:PostedWake.drop": "_take with nothing to save; "
+        "asserted in SettleTest, and its use is swept in the delivery hook",
+    "bin/llm_chat_posted.py:PostedWake.park": "_take with somewhere to save; "
+        "asserted in SettleTest",
+    "bin/llm_chat_posted.py:PostedWake._write": "written beside and renamed "
+        "over; KeepTest asserts a write that fails leaves the old record",
+    "bin/llm_chat_posted.py:RewakeNote.__init__": "one path",
+    "bin/llm_chat_posted.py:RewakeNote.read": "asserted in NoteTest: an "
+        "unreadable note is no note",
+    "bin/llm_chat_posted.py:RewakeNote.write": "written beside and renamed "
+        "over; every case that judges a wake reads what it wrote",
+    "bin/llm_chat_posted.py:RewakeNote.is_for": "asserted through clear and "
+        "hand in NoteTest, and swept through Wakes.resume",
+    "bin/llm_chat_posted.py:RewakeNote.hand": "asserted in NoteTest; that "
+        "the delivery hook calls it is swept",
+    "bin/llm_chat_posted.py:RewakeNote.clear": "asserted in NoteTest: only "
+        "the request it is given",
     "bin/llm-chat-slack:_Skipped.__bool__": "_Skipped is falsy so a caller asking "
         "only 'was it delivered?' hears no; pump_in and pump_threads compare "
         "`is SKIPPED`, so its truth value decides nothing they do, and "
@@ -5391,12 +5560,7 @@ NOT_SWEPT = {
         "plus a payload with no tool_response and one whose tool_response is "
         "not a dict — this runs after every Bash call, so odd input must "
         "return \"\" rather than raise",
-    "bin/llm-chat-wake:own_tmp": "the CLI's copy is swept; all three are "
-        "asserted equal to each other and asserted not to be the "
-        "destination-named form, which is the whole property. Duplicated the "
-        "same way doorbell_dir is, and pinned the same way — three standalone "
-        "scripts with no shared module",
-    "bin/llm-chat-slack:own_tmp": "as above; this file's four state writes "
+    "bin/llm-chat-slack:own_tmp": "a copy of the CLI's; this file's four state writes "
         "are the ones most exposed, since the bridge is a long-lived loop "
         "writing while commands run beside it",
     "bin/llm_chat:do_owed": "its three exit codes are the contract other "
