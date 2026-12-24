@@ -37,6 +37,18 @@ class InboxWakeTest(HostCase):
         self.assertIn("the build is green", text)
         self.assertEqual(len(bob.inbox.posts), 1)
 
+    @proves("WAKE-005b", "WAKE-005c")
+    def test_a_waiting_listener_says_who_and_since_when(self):
+        bob = self.host("bob", self.opened())
+        started = int(time.time())
+        pid = bob.armed()
+        self.assertTrue(pid and bob.running(pid), bob.record("wake.exit"))
+        self.assertTrue(bob.ours(pid), "no registered command names it")
+        alive = json.loads(bob.record("wake.alive"))
+        self.assertEqual(alive["pid"], pid)
+        self.assertGreaterEqual(alive["at"], started)
+        self.assertLessEqual(alive["at"], time.time())
+
     @proves("WAKE-002")
     def test_a_wake_names_the_room_you_and_who_addressed_you(self):
         room = self.opened()

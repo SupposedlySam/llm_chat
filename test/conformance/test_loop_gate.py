@@ -45,13 +45,20 @@ class LoopShapedTest(Case):
         for text in ("thanks thanks thanks zebra",       # three in four
                      " ".join(["thanks"] * 13),           # over twelve words
                      "is that ok?",                      # a question
-                     "." * 11):                           # no words, too long
+                     "." * 11,                           # no words, too long
+                     "\u00e9t\u00e9"):                       # a word, not a mark
             self.ok("say", self.room_, text)
 
     @proves("LOOP-001b")
     def test_twelve_words_or_a_short_mark_alone_are_held(self):
         self.assert_held(" ".join(["thanks"] * 12), "only acknowledges")
         self.assert_held("." * 10, "only acknowledges")
+
+    @proves("LOOP-001b")
+    def test_an_emoji_is_no_word_alone_or_beside_one(self):
+        for text in ("\U0001F44D", "thanks \U0001F44D",
+                     "ok \U0001F44D \U0001F389"):
+            self.assert_held(text, "only acknowledges")
 
     @proves("LOOP-002")
     def test_a_reply_to_a_message_that_closed_its_topic_is_held(self):

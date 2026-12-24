@@ -23,6 +23,22 @@ def wired(path):
 
 class ProjectDirTest(Case):
     @proves("ENV-001")
+    def test_a_join_is_recorded_in_the_project(self):
+        # Beside the setup cases below: this one judges a program that cannot
+        # wire hooks yet.
+        room = self.opened()
+        join = [self.program, "--server", self.url, "join", room, "--as", "bob"]
+        r = self.run_program(join, agent="carol",
+                             env={"CLAUDE_PROJECT_DIR": None})
+        self.assertEqual(r.code, 0, r)
+        self.assertIn(room, self.joined_file("carol") or {})
+        self.assertIsNone(self.joined_file("bob"))
+        r = self.run_program(join, agent="carol",
+                             env={"CLAUDE_PROJECT_DIR": self.project("bob")})
+        self.assertEqual(r.code, 0, r)
+        self.assertIn(room, self.joined_file("bob") or {})
+
+    @proves("ENV-001")
     def test_unset_the_current_directory_is_the_project(self):
         r = self.run_program([self.program, "--server", self.url, "setup",
                               self.room(), "--as", "acme"],

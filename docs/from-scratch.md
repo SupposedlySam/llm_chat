@@ -194,6 +194,7 @@ While both run on one machine and share a server, these are a contract between t
 | what a caller writes to a doorbell | WAKE-003d |
 | the read cursor the server refused, under `room-state/` | READ-011b |
 | `--once` keys under `room-state/` | not shared: one key must not be used through both |
+| everything else in a session's directory: its name, `left.json`, `reminded.json`, `confirm.json`, the `wake.*` records | not shared: one session uses one program. WAKE-005b says what others may read |
 
 ## The order to build it
 

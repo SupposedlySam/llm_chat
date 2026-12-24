@@ -600,19 +600,6 @@ class FakeHost:
                 return False
         return False
 
-    def watchers(self):
-        """The missed-wake watchers (`llm-chat-wake --watch AT`) running for
-        this case, by pid: each one passes `ours` too."""
-        listing = subprocess.run(["ps", "-ax", "-ww", "-o", "pid=,command="],
-                                 capture_output=True, text=True).stdout
-        found = []
-        for line in listing.splitlines():
-            pid, _, command = line.strip().partition(" ")
-            if pid.isdigit() and "llm-chat-wake" in command \
-                    and " --watch " in command and self.ours(int(pid)):
-                found.append(int(pid))
-        return found
-
     def reap(self):
         """End every process this case's hooks left behind, and nothing else."""
         candidates = set()
