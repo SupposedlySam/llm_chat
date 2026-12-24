@@ -4,7 +4,7 @@ Both are read through their documented JSON: `pending <room>` prints it by
 default, `owed --json` on request. No session is needed; each agent is its own
 project, as two agents in two repos are.
 """
-from .harness import Case, proves
+from .harness import Case, FakeZonai, proves
 
 
 class PendingTest(Case):
@@ -133,3 +133,44 @@ class OwedTest(Case):
         self.assertNotEqual(self.owed(), [])
         self.ok("leave", room, agent="bob")
         self.assertEqual(self.owed(), [])
+
+
+class ManyRoomsTest(Case):
+    """`owed` over several rooms: what it costs, and one it cannot reach."""
+
+    needs_faults = True        # counts requests, and stops a server
+
+    def requests(self):
+        before = len(self.server.wire)
+        self.assertEqual(self.cli("owed", "--json", agent="bob").code, 0)
+        return len(self.server.wire) - before
+
+    @proves("OWED-004")
+    def test_more_rooms_make_no_more_requests(self):
+        self.joined(self.opened(), "bob")
+        one = self.requests()
+        for n in range(5):
+            self.joined(self.opened(room=self.room("extra-%d" % n)), "bob")
+        self.assertEqual(self.requests(), one)
+
+    @proves("OWED-005")
+    def test_each_room_is_asked_of_the_server_it_was_joined_on(self):
+        here = self.opened()
+        self.joined(here, "bob")
+        self.ok("say", here, "can you check the build?", "--to", "bob")
+        other = FakeZonai().start()
+        self.addCleanup(other.stop)
+        away = self.room("away")
+        self.ok("open", away, server=other.url)
+        self.ok("join", away, agent="bob", server=other.url)
+        self.ok("say", away, "and the deploy?", "--to", "bob",
+                server=other.url)
+        both = self.cli("owed", "--json", agent="bob")
+        self.assertEqual(both.code, 1, both)
+        self.assertEqual(sorted(r["room"] for r in both.json["owed"]),
+                         sorted([here, away]))
+        other.stop()
+        blind = self.cli("owed", "--json", agent="bob")
+        self.assertEqual(blind.code, 2, blind)
+        self.assertEqual([r["room"] for r in blind.json["unreachable"]], [away])
+        self.assertEqual([r["room"] for r in blind.json["owed"]], [here])

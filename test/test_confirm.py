@@ -37,6 +37,16 @@ class AckOnlyTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertFalse(cli.ack_only(text))
 
+    def test_the_words_are_exactly_the_ones_PROMISED(self):
+        # From outside only a missing word shows; an extra one here would hold
+        # real work that behaviors.md says is sent.
+        path = os.path.join(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))), "docs", "behaviors.md")
+        with open(path) as f:
+            listed = f.read().split("The words of LOOP-001b:", 1)[1]
+        self.assertEqual(set(listed.split("```")[1].split()),
+                         set(cli.ACK_WORDS))
+
 
 def msg(seq, sender, text="a statement", audience=None, minutes_ago=0):
     return {"seq": seq, "from_identity": sender, "text": text,

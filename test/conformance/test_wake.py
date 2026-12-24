@@ -376,6 +376,8 @@ class RetryWakeTest(HostCase):
         self.assertEqual(run.code, 2, run)
         saved = wait_until(lambda: bob.record("wake.undelivered"), self.LONG)
         self.assertIn("via exit two", saved or "")
+        # Saved first, then recorded: the text must outlive a crash in between.
+        wait_until(lambda: self.missed(bob).get("gave_up"), self.LONG)
         record = self.missed(bob)
         self.assertTrue(record.get("gave_up"), record)
         self.assertEqual(record.get("tries"), 1, record)

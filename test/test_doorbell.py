@@ -500,6 +500,31 @@ class ProbeIsNotARingTest(unittest.TestCase):
                                        "server": self.server}})
         self.assertFalse(waker.wait_for_ring({self.bell: "room"}, 2))
 
+    def test_a_probe_does_not_END_THE_WAIT(self):
+        """Returning at a probe is what the caller takes for its heartbeat,
+        so it checked every room: the cost the probe was meant to avoid."""
+        cli.bell_answers("room", "me", self.server)
+        started = time.monotonic()
+        self.assertIs(waker.wait_for_ring({self.bell: "room"}, 0.5), False)
+        self.assertGreaterEqual(time.monotonic() - started, 0.5)
+
+    def test_a_ring_after_a_probe_is_heard_in_the_same_wait(self):
+        cli.bell_answers("room", "me", self.server)
+        later = threading.Timer(0.3, cli.ring, ("room", "me", self.server))
+        later.start()
+        self.addCleanup(later.join)
+        self.assertIs(waker.wait_for_ring({self.bell: "room"}, 5), True)
+
+    def test_a_caller_that_stalls_before_it_writes_counts_as_a_ring(self):
+        """It is still there, so it is not a probe, and what it came to say
+        must not wait for the heartbeat."""
+        slow = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(slow.close)
+        slow.connect(os.path.join(waker.doorbell_dir(self.server),
+                                  waker.doorbell_name("room", "me",
+                                                      self.server)))
+        self.assertIs(waker.wait_for_ring({self.bell: "room"}, 2), True)
+
     def test_a_real_RING_still_does(self):
         self.assertTrue(cli.ring("room", "me", self.server))
         self.assertTrue(waker.wait_for_ring({self.bell: "room"}, 2))

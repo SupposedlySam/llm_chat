@@ -651,45 +651,56 @@ def wait_for_ring(bells, seconds):
     if not bells:
         time.sleep(seconds)
         return False
-    ready, _, _ = select.select(list(bells), [], [], seconds)
-    if not ready:
-        return False
-    # A RING CARRIES A BYTE; A PROBE CARRIES NONE. Every sender's `ring`
-    # writes one, while `open_doorbell` deciding whether a bell is held, and
-    # `doctor` asking whether it answers, connect and write nothing. Counting
-    # those as rings made every probe cost the holder a full pass — and since
-    # #52 every waker probes its missing bells on every pass, two wakers
-    # holding each other's could ring each other indefinitely.
-    #
-    # A REFRESH CARRIES `r` (#58). The CLI's join and leave send it to the
-    # bells this session held before, so a running listener re-reads its rooms
-    # now instead of at the next heartbeat. It is kept apart from a ring so it
-    # costs a reconcile, not a poll of every room. Any other byte, or a mix,
-    # is a ring.
-    rang = False
-    refresh = False
-    for bell in ready:
-        try:
-            conn, _ = bell.accept()
-        except OSError:
-            # Something arrived and cannot be read: count it, because never
-            # missing a real ring outranks skipping a probe.
-            rang = True
-            continue
-        try:
-            conn.settimeout(0.5)
-            data = conn.recv(64)
-            if data and set(data) == set(REFRESH_RING):
-                refresh = True
-            elif data:
-                rang = True
-        except OSError:
-            pass
-        finally:
-            conn.close()
-    if rang:
+    # A PROBE DOES NOT END THE WAIT. This used to return False for one, which
+    # is what "time is up" returns, so the caller took each probe for its
+    # heartbeat and checked every room. It waits out what is left instead, so
+    # probes cost nothing and cannot put the heartbeat off either.
+    deadline = time.monotonic() + seconds
+    while True:
+        left = max(0, deadline - time.monotonic())
+        ready, _, _ = select.select(list(bells), [], [], left)
+        if not ready:
+            return False
+        said = [heard_at(bell) for bell in ready]
+        if True in said:
+            return True
+        if REFRESH in said:
+            return REFRESH
+
+
+def heard_at(bell):
+    """What one caller at `bell` wanted: True, REFRESH, or None for a probe.
+
+    A RING CARRIES A BYTE; A PROBE CARRIES NONE. Every sender's `ring` writes
+    one, while `open_doorbell` deciding whether a bell is held, and `doctor`
+    asking whether it answers, connect and write nothing. Counting those as
+    rings made every probe cost the holder a full pass — and since #52 every
+    waker probes its missing bells on every pass, two wakers holding each
+    other's could ring each other indefinitely.
+
+    A REFRESH CARRIES `r` (#58). The CLI's join and leave send it to the bells
+    this session held before, so a running listener re-reads its rooms now
+    instead of at the next heartbeat. It is kept apart from a ring so it costs
+    a reconcile, not a poll of every room. Any other byte, or a mix, is a ring.
+
+    WHAT CANNOT BE READ IS A RING, because never missing a real one outranks
+    skipping a probe. A probe closes at once; a caller still there after half
+    a second is a sender that stalled before it wrote.
+    """
+    try:
+        conn, _ = bell.accept()
+    except OSError:
         return True
-    return REFRESH if refresh else False
+    try:
+        conn.settimeout(0.5)
+        data = conn.recv(64)
+    except OSError:
+        return True
+    finally:
+        conn.close()
+    if data and set(data) == set(REFRESH_RING):
+        return REFRESH
+    return True if data else None
 
 
 REFRESH_RING = b"r"     # MIRRORED in bin/llm_chat, which sends it

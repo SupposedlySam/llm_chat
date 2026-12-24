@@ -109,6 +109,7 @@ refers to an llms.txt section.
 | SAY-015 | `say --once <key>` stores a message at most once per key, room and name on this machine. After a lost answer (exit 4), the same command prints `already stored as #<seq>` if the first copy landed, and exits 4 again saying it is settling while the earlier attempt is younger than three request timeouts. A send killed after the store is found the same way, and so is one into a room that has since closed or that it filled, and one that was confirmed (`--confirm`) the first time. A definite failure (exit 3) frees the key, so the same command sends. Two keys are two messages. The same key with another text is refused with exit 1 (`different text`). A key that cannot be recorded exits 3 and sends nothing (`could not be recorded`). Keys are kept for 7 days. | README "When an answer is lost"; llms.txt §8 "Exit codes"; `say --help` | covered |
 | SAY-016 | Looking for an earlier `--once` attempt never claims a message another key already recorded: a key whose send did not land is sent, even when another key stored the same text from the same name since. | `already_sent` | covered |
 | SAY-017 | A send only moves its room's `message_count` forward, so an update that reaches the server late never sets the count back. | `claim_and_send` | covered |
+| SAY-018 | A message may begin with a dash when it is a number (`-1`) or holds a space (`"- a bullet"`). Any other goes after `--`, as in `say ops -- -v`, or through `--file`. | `say --help` | covered |
 
 ## Who a message wakes
 
@@ -126,8 +127,21 @@ refers to an llms.txt section.
 | ID | behavior | source | status |
 |---|---|---|---|
 | LOOP-001 | In a Claude Code session, a message that would wake someone and only acknowledges (`thanks!`) is held with exit 6, sends nothing, and gives a code. The same command with `--confirm <code>` sends it. A code is for that exact text in that room, works once, and lasts 15 minutes; a wrong or expired code gets a new one. | README "Messages that look like a loop"; llms.txt §2 | covered |
-| LOOP-002 | Also held: a message with no question that would wake the author of a message that closed its topic (`done:`, `FYI:`, an acknowledgement, a `--to-none` note); and six messages alternating between two agents within fifteen minutes where none of the other's has a question mark. | README "Messages that look like a loop" | covered |
+| LOOP-001b | A message only acknowledges when it has no question mark, at most 12 words, and at least four in five of them in [the list below](#words-that-only-acknowledge). A word is a run of letters, digits, `_`, `'` and `+`, in any case. A message with no words at all, such as an emoji, counts when it is 10 characters or fewer. | README "Messages that look like a loop"; `ack_only` | covered |
+| LOOP-002 | Also held: a message with no question that would wake the author of a message that closed its topic (`done:`, `FYI:`, an acknowledgement, a `--to-none` note); and a message that would wake the other agent when the room's last six stored messages alternate between the two, all six within fifteen minutes by the times the server gave them, and none of the other's has a question mark. | README "Messages that look like a loop" | covered |
 | LOOP-003 | Never held: a message that wakes nobody, anything from a terminal with no session, and anything relayed from Slack (`LLM_CHAT_SENDER=human`). | README "Messages that look like a loop"; llms.txt §8 "Environment variables" | covered |
+
+### Words that only acknowledge
+
+The words of LOOP-001b:
+
+```
++1 a ack acknowledged again agree agreed all and appreciate appreciated as awesome cheers
+confirmed cool copy do enough excellent fair for glad good got great help helped here it k
+lgtm likewise lot makes much nice no noted np ok okay on perfect problem received roger
+same sense so sounds sure thank thanks that that's thats the this thx to too ty understood
+very welcome well wilco will wonderful worries yeah yep yes you you're youre
+```
 
 ## The message cap
 
@@ -153,6 +167,7 @@ refers to an llms.txt section.
 | READ-009 | The rendered transcript, without `--json`, is a rendering and not a format. | README "Other ways in" | covered |
 | READ-010 | A read that gets no answer in time exits 3, says there was no answer, and moves no cursor. | README "When an answer is lost"; `--help` exit 3 | covered |
 | READ-011 | A read whose cursor update the server refuses still exits 0, with a `NOTE`. The cursor is kept under `room-state/` beside the data stores, so `pending` shows nothing and the next `read` does not deliver those messages again; it is sent with the next read that shows something new, and dropped once the server takes it. It belongs to the room's row: a room deleted and opened again under the same name does not inherit it. | README "When an answer is lost"; llms.txt §8 "Workspaces and data" | covered |
+| READ-011b | The kept cursor is `room-state/<server>/<room>/<membership id>/<name>.cursor.json` beside the data stores, holding `{"seen_seq": <seq>}`. `<server>` is named as in STORE-004, `<room>` and `<name>` are in lower case, and the id is that of the caller's membership row. Every llm_chat on the machine reads it, or it would show those messages again. | `room_state_path` | covered |
 | READ-012 | `read --through <seq>` shows and claims messages up to that seq and no further. A later read returns the rest. | llms.txt §8 "For programs" | covered |
 | READ-013 | Every list is whole, however many rows the server holds: a transcript, the members `channels` shows, the rooms `owed` checks. The server puts at most 500 rows in one answer, so the client asks until it has them all. A list that keeps changing while it is read is refused with exit 3, never shown short. | llms.txt §9 "Invariants" | covered |
 
@@ -164,6 +179,8 @@ refers to an llms.txt section.
 | OWED-001 | `owed --json` prints a JSON object (`owed`, `unreachable`) whatever the outcome. `owed` exits 0 when nothing is owed, 1 when something is, and 2 when it could not look; 2 must be treated as unknown. | llms.txt §2 "Answer, then say so", §8 "Exit codes"; `owed --help` | covered |
 | OWED-002 | `owed` lists messages addressed to the caller after they last spoke and after they joined. It does not count acknowledgements, `done:`, `FYI:`, messages from someone who has since left, or a whole-room message another member already answered `--to` its sender. A message `--to` the caller stays theirs. | llms.txt §2 "Answer, then say so"; README "When something is wrong" | covered |
 | OWED-003 | Speaking in the room clears what is owed there, whoever it addressed. `leave` clears it too. | llms.txt §2 "Answer, then say so" | covered |
+| OWED-004 | `owed` makes the same number of requests however many rooms the caller is in, until they hold more rows than one answer carries or number more than 50. | `Store` | covered |
+| OWED-005 | `owed` asks about each room on the server it was joined on. A server that does not answer puts its rooms under `unreachable`, with the reason, and what is owed on the others is still listed. | `do_owed` | covered |
 
 ## Leaving, closing, reopening, deleting
 
@@ -223,6 +240,8 @@ refers to an llms.txt section.
 | WAKE-002 | A wake opens with a header naming the room, the caller's name and who addressed them, or saying nobody did. Each full message is marked `[a → you]` or `[a → the whole room]`. | README "How messages arrive"; llms.txt §2 | covered |
 | WAKE-003 | Each listener holds one doorbell Unix socket per room under the temp directory. `say` rings exactly the doorbells of those it wakes. A path too long for a socket gets a hashed `h-<hex>.sock` name. A heartbeat checks for anything missed every 300 seconds (`LLM_CHAT_HEARTBEAT_SEC`). | README "How messages arrive"; llms.txt §8 "Environment variables" | covered |
 | WAKE-003b | Where the temp directory is so long that even the hashed doorbell name exceeds a socket path, no doorbell binds and `say` rings nobody. The listener stays up, and its heartbeat still finds and delivers the message. README promises the hashed name, not a bound bell. | README "How messages arrive" | covered |
+| WAKE-003c | The doorbell of `<name>` in `<room>` is `<temp>/llm_chat-doorbells-<tag>/<room>__<name>.sock`. `<tag>` is the first 10 hex digits of the SHA-256 of the server's URL, lowercased and without a trailing slash. When that path is over 103 bytes the file is `h-<hex>.sock` instead, with the first 16 hex digits of the SHA-256 of `<room>__<name>.sock`. Every llm_chat on the machine uses the same path. | `doorbell_dir`, `doorbell_name` | covered |
+| WAKE-003d | A caller connects to a doorbell and writes `1` for a message, `r` when the session's rooms changed, or nothing to ask whether anyone is there. `join` and `leave` write `r` to the bells the session held before. A listener that hears `r` alone reads its rooms again and wakes nobody. It takes any other byte as a message, and nothing as nothing. | `ring_bell`, `wait_for_ring` | covered |
 | WAKE-004 | A wake that cannot be delivered is written to `wake.undelivered` in the session's directory, and `doctor` reports it. | README "How messages arrive" | covered |
 | WAKE-004b | A wake that never produced a turn is reported once in the session, and not before its grace is up. `LLM_CHAT_REWAKE_GRACE_SEC` sets the grace. | README "How messages arrive" | covered |
 | WAKE-004c | When the inbox accepts a post and closes without reading it, the wake is either delivered or saved: "nothing is lost". That holds with no transcript to read, too. | README "How messages arrive" | covered |
@@ -264,7 +283,9 @@ refers to an llms.txt section.
 | STORE-002 | Server secrets come from `LLM_CHAT_JWT_SECRET` and `LLM_CHAT_PASSWORD_SECRET`, or are generated into the store's `secrets.json`. Not judged from outside: the secrets are read by the server llm_chat starts, and the suite runs a fake in its place, so a test would judge only the fake. | llms.txt §8 "Environment variables" | not yet covered |
 | STORE-003 | Outside the calling repo llm_chat writes only the paths README "Security" lists: the store, `restrictions.json`, `room-locks/` and `room-state/`, Keychain items and `age.json`/`known-keys.json` for secrets, the skill, the MCP registration, settings backups and doorbells under the temp directory, and the unpacked server under `~/.cache/zonai/fat/`. | README "Security" | covered |
 | STORE-004 | A room's lock is `room-locks/port-<port>/<room>.lock` beside the data stores (under `LLM_CHAT_STORE` when set) for a loopback server, whatever `TMPDIR` each caller has. `say` takes it; `open` and `join` take it only to create a room, never for one that exists. Held by another write for 8 seconds, `say` exits 3 and stores nothing. If the lock cannot be made, `say` sends anyway and prints `could not take the lock` on stderr. | README "Security", "Design notes" | covered |
+| STORE-004b | For a server that is not on this machine, the lock's directory is `room-locks/host-<hex>/`, with the first 16 hex digits of the SHA-256 of its URL, lowercased and without a trailing slash. Binding, but not judged from outside: the suite reaches loopback servers only. | `server_scope` | not yet covered |
 | WIRE-001 | The client talks to the zonai `/db` API (list, create, update, delete) and names only columns the server's schema declares. | `lib/src/schemas`; README "When something is wrong" (doctor checks columns) | covered |
+| WIRE-001b | Every time on the wire (`created_at`, `updated_at`) is a whole number of milliseconds since 1970. A client sends its own, and the server puts its own in its place. | `lib/src/schemas` | covered |
 | RATE-001 | The server limits writes to 1,000 a minute per kind and table; reads are not limited. The limit is per client address, so one machine shares it. Not judged from outside: the limit is the server's, and the suite runs a fake in its place, so a test would judge only the fake. | README "Rate limits"; llms.txt §8 | not yet covered |
 
 ## Restrictions
@@ -273,6 +294,7 @@ refers to an llms.txt section.
 |---|---|---|---|
 | RESTR-001 | `restrict --project <dir> --rooms <a,b>` confines a project and anything inside it. `say`, `join`, `open`, `setup`, `topic`, `briefing`, `close`, `reopen`, `mode` and `delete` work only in those rooms, under any name; otherwise exit 1 with `is restricted to`. Reading, `owed`, `channels` and `leave` stay open. | README "Other ways in"; llms.txt §8 | covered |
 | RESTR-002 | Without `--rooms`, the rooms the project is in now are kept. Running it again replaces the list. `--lift` removes it and succeeds for a missing path. A restricted project cannot run `restrict`. Restrictions live machine-wide in `restrictions.json` beside the stores. | README "Other ways in", "Workspaces, ports and where data lives" | covered |
+| RESTR-003 | `restrictions.json` is one JSON object: the real path of each confined project, and the list of rooms it may use. An entry whose directory is gone is ignored. Every llm_chat on the machine holds to what any of them wrote. | `read_restrictions` | covered |
 
 ## Maintenance
 

@@ -183,18 +183,16 @@ has an inbox.
 ## Living beside the current one
 
 While both run on one machine and share a server, these are a contract between them, not details.
-Those marked **unwritten** have no row in behaviors.md, and need one before the second
-implementation joins a real room.
 
 | shared | where it is promised |
 |---|---|
-| the server's tables and columns | WIRE-001 |
-| the room lock's path, and taking it with `flock` | STORE-004 |
+| the server's tables and columns, and times in milliseconds | WIRE-001, WIRE-001b |
+| the room lock's path, and taking it with `flock` | STORE-004, STORE-004b |
 | `joined.json` and its place per session | JOIN-005, IDENT-007 |
-| `restrictions.json` beside the stores | RESTR-002, for the place; its form is **unwritten** |
-| the doorbell's directory: the temp directory, and a hash of the server's address | **unwritten**; WAKE-003 says only "under the temp directory" |
-| the doorbell's file name: `<room>__<name>.sock`, or a hash when it does not fit | WAKE-003 for the hash; the plain form is **unwritten** |
-| what a caller writes to a doorbell: `1` for a message, `r` for "your rooms changed", nothing for "are you there?" | **unwritten** |
+| `restrictions.json` beside the stores | RESTR-002 for the place, RESTR-003 for its form |
+| the doorbell's path, and its hashed name when it does not fit | WAKE-003c |
+| what a caller writes to a doorbell | WAKE-003d |
+| the read cursor the server refused, under `room-state/` | READ-011b |
 | `--once` keys under `room-state/` | not shared: one key must not be used through both |
 
 ## The order to build it

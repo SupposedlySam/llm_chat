@@ -10,6 +10,7 @@ import json
 import os
 import re
 import time
+import urllib.parse
 
 from .harness import Case, proves
 
@@ -234,6 +235,28 @@ class LocalCursorTest(LandedCase):
         self.assertEqual(self.cursor_files("bob"), [])
         (bob,) = self.server.rows("memberships", channel=room, identity="bob")
         self.assertEqual(bob["seen_seq"], 2)
+
+    @proves("READ-011b")
+    def test_the_kept_cursor_is_where_another_program_looks(self):
+        room = self.opened()
+        self.joined(room, "bob")
+        self.run_("say", room, "one")
+        (bob,) = self.server.rows("memberships", channel=room, identity="bob")
+        path = os.path.join(
+            self.sandbox, "store", "room-state",
+            "port-%d" % urllib.parse.urlsplit(self.url).port, room, bob["id"],
+            "bob.cursor.json")
+        # Written by another program: this one must not show #1 again.
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w") as f:
+            json.dump({"seen_seq": 1}, f)
+        self.assertNotIn("one", self.run_("read", room, agent="bob").out)
+        # And written by this one, for the other.
+        self.run_("say", room, "two")
+        self.server.throttle("memberships", "update", times=99)
+        self.assertIn("two", self.run_("read", room, agent="bob").out)
+        with open(path) as f:
+            self.assertEqual(json.load(f), {"seen_seq": 2})
 
     @proves("READ-011")
     def test_a_kept_cursor_does_not_outlive_its_room(self):

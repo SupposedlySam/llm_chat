@@ -5523,7 +5523,7 @@ ACK_WORDS = frozenset("""
     cool agreed agree yes yep yeah sure glad to help helped the a for that
     this and all again received same here likewise excellent wonderful lgtm
     +1 too as well confirmed copy that's thats fair enough on it sounds
-    great! wilco roger lot
+    wilco roger lot
 """.split())
 
 

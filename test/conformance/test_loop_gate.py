@@ -1,8 +1,18 @@
 """Messages `say` holds back as loop-shaped, and the ones it never holds."""
+import re
+
 from .harness import Case, proves
+from .test_meta import BEHAVIORS
 
 SESSION = "b7e0c2d4-1234-4abc-8def-0123456789ab"
 HELD = 6
+
+
+def ack_words():
+    """The words of LOOP-001b, read from the promise itself."""
+    with open(BEHAVIORS) as f:
+        listed = f.read().split("The words of LOOP-001b:", 1)[1]
+    return re.search(r"```\n(.*?)```", listed, re.S).group(1).split()
 
 
 class LoopShapedTest(Case):
@@ -19,6 +29,29 @@ class LoopShapedTest(Case):
         self.assertIn("NOT SENT", held.both)
         self.assertIn(why, held.both)
         self.assertEqual(len(self.transcript(self.room_)), before)
+
+    @proves("LOOP-001b")
+    def test_every_listed_word_counts_as_an_acknowledgement(self):
+        # Four in five is just enough, so one word missing from a group sends it.
+        words = ack_words()
+        self.assertGreater(len(words), 50)
+        for start in range(0, len(words), 8):
+            group = (words[start:start + 8] + words)[:8]
+            self.assert_held(" ".join(group + ["zebra", "quartz"]),
+                             "only acknowledges")
+
+    @proves("LOOP-001b")
+    def test_what_says_more_than_received_is_sent(self):
+        for text in ("thanks thanks thanks zebra",       # three in four
+                     " ".join(["thanks"] * 13),           # over twelve words
+                     "is that ok?",                      # a question
+                     "." * 11):                           # no words, too long
+            self.ok("say", self.room_, text)
+
+    @proves("LOOP-001b")
+    def test_twelve_words_or_a_short_mark_alone_are_held(self):
+        self.assert_held(" ".join(["thanks"] * 12), "only acknowledges")
+        self.assert_held("." * 10, "only acknowledges")
 
     @proves("LOOP-002")
     def test_a_reply_to_a_message_that_closed_its_topic_is_held(self):

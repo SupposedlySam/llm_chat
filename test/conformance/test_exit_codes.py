@@ -1,4 +1,6 @@
 """Exit codes 0-6: what a caller deciding whether to retry is promised."""
+import time
+
 from .harness import Case, closed_port, proves
 
 
@@ -148,3 +150,15 @@ class WireTest(Case):
         self.ok("channels", "--json", agent=None)
         self.assertEqual(self.server.unknown, [])
         self.assertTrue(self.server.wrote("messages", "create"))
+
+    @proves("WIRE-001b")
+    def test_times_on_the_wire_are_whole_milliseconds(self):
+        before = int(time.time() * 1000) - 1000
+        room = self.opened()
+        self.ok("say", room, "hi")
+        for table in ("channels", "memberships", "messages"):
+            for _, _, _, request in self.server.wrote(table, "create"):
+                sent = (request.get("object") or {}).get("created_at")
+                self.assertIs(type(sent), int, (table, request))
+                self.assertGreaterEqual(sent, before, (table, request))
+                self.assertLess(sent, before + 60 * 1000, (table, request))

@@ -18,6 +18,15 @@ class SayTest(Case):
                          [(1, "acme", "hello"), (2, "acme", "again")])
         self.assertEqual(self.room_info(room)["message_count"], 2)
 
+    @proves("SAY-018")
+    def test_a_message_may_begin_with_a_dash(self):
+        room = self.opened()
+        for text in ("-1", "- a bullet", "--dry-run is what I used"):
+            self.ok("say", room, text)
+        self.ok("say", room, "--as", "acme", "--", "-v", agent=None)
+        self.assertEqual([m["text"] for m in self.transcript(room)],
+                         ["-1", "- a bullet", "--dry-run is what I used", "-v"])
+
     @proves("SAY-002")
     def test_a_long_positional_message_is_refused_and_not_sent(self):
         room = self.opened()

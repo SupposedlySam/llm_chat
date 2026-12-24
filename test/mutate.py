@@ -1573,16 +1573,28 @@ MUTATIONS = [
      "it is listening"),
 
     ("a REFRESH is not a ring", "bin/llm-chat-wake",
-     "            if data and set(data) == set(REFRESH_RING):\n",
-     "            if False:\n",
+     "    if data and set(data) == set(REFRESH_RING):\n",
+     "    if False:\n",
      "every join and leave makes the listener poll every room instead of "
      "re-reading its bells"),
 
     ("a REFRESH is heard at all", "bin/llm-chat-wake",
-     "    return REFRESH if refresh else False\n",
-     "    return False\n",
+     "        if REFRESH in said:\n",
+     "        if False:\n",
      "a join's refresh is dropped, and the new room stays deaf until the next "
      "heartbeat"),
+
+    ("a PROBE does not end the wait", "bin/llm-chat-wake",
+     "        if REFRESH in said:\n            return REFRESH\n",
+     "        return REFRESH if REFRESH in said else False\n",
+     "every `doctor`, `channels --live` and neighbouring listener that checks a "
+     "bell makes its holder ask the server about every room"),
+
+    ("a caller that STALLED before writing is a ring", "bin/llm-chat-wake",
+     "        data = conn.recv(64)\n    except OSError:\n        return True\n",
+     "        data = conn.recv(64)\n    except OSError:\n        return None\n",
+     "a sender slowed down between its connect and its byte is taken for a "
+     "probe, and its message waits for the heartbeat"),
 
     ("a refresh that bound a NEW bell polls now", "bin/llm-chat-wake",
      "                if reconcile_doorbells(joined_rooms(), bells):\n"
