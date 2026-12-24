@@ -2498,7 +2498,7 @@ MUTATIONS = [
     ("a message that may still go is not claimed", "bin/llm-chat-slack",
      "        stopped = (kind, error, OPERATOR_FIX.get(error)\n"
      '                   if kind == "operator" else None)\n        break',
-     "        settle(config, seq)\n        continue",
+     "        settle(config, record)\n        continue",
      "the old behaviour exactly: Slack is down, the message is claimed anyway, "
      "and what an agent said to a person is gone"),
 
@@ -2676,6 +2676,142 @@ MUTATIONS = [
      "    if False:",
      "Slack refuses every post and `say` prints nothing, so the sender "
      "believes a person has read it"),
+
+    # SLACK-006: the bridge reads from its own position, so another reader
+    # using its identity cannot keep a message from Slack.
+    ("a message another reader took is still posted", "bin/llm-chat-slack",
+     '    return later, [r["seq"] for r in later if r["seq"] not in unclaimed]',
+     '    return [r for r in later if r["seq"] in unclaimed], []',
+     "the old behaviour: a repo that joined the room under the bridge's name "
+     "reads a question meant for a person, and Slack never shows it"),
+
+    ("the position is saved before the claim", "bin/llm-chat-slack",
+     '    save_position(config, record)\n'
+     '    if commit(config["room"], config["identity"], seq):\n'
+     '        return True',
+     '    if commit(config["room"], config["identity"], seq):\n'
+     '        save_position(config, record)\n'
+     '        return True',
+     "a post that went but whose claim failed is posted again after a "
+     "restart, once the Slack look can no longer find it"),
+
+    ("the position is saved at all", "bin/llm-chat-slack",
+     '    save_position(config, record)\n'
+     '    if commit(config["room"], config["identity"], seq):',
+     '    if commit(config["room"], config["identity"], seq):',
+     "the bridge never has a position, reads only past the shared cursor, "
+     "and what another reader took is lost as before"),
+
+    ("the position in memory wins over the file", "bin/llm-chat-slack",
+     '    position = _OUT["position"]\n    if position is None:\n'
+     '        position = read_position(config)',
+     '    position = read_position(config)',
+     "a position file that cannot be written drops the bridge back to the "
+     "shared cursor at once, not at the next restart"),
+
+    ("a position file that cannot be written is said once",
+     "bin/llm-chat-slack",
+     '        if not _OUT["unsaved"]:',
+     '        if True:',
+     "the bridge log repeats the same failure for every message it posts"),
+
+    ("a position for another server, room or identity is not used",
+     "bin/llm-chat-slack",
+     '    if any(found.get(k) != v for k, v in position_key(config).items()):'
+     '\n        return None',
+     '    if False:\n        return None',
+     "slack.json pointed at another identity or room reads from the old "
+     "one's place, skipping or repeating whole conversations"),
+
+    ("a room made again is not read from the old position",
+     "bin/llm-chat-slack",
+     '        if born_of(room, fresh=True) != position.get("born"):',
+     '        if born_of(room, fresh=True) == position.get("born"):',
+     "a room deleted and opened again under the same name is read from the "
+     "old seq, so its first messages never reach Slack, and one deleted "
+     "message is taken for a new room"),
+
+    ("the room's birth is looked up afresh when it decides",
+     "bin/llm-chat-slack",
+     '    if fresh or _OUT["born"] is None:',
+     '    if _OUT["born"] is None:',
+     "the birth remembered when the position was saved is compared with "
+     "itself, so a room deleted and opened again is never noticed"),
+
+    ("a saved position is claimed once after a restart", "bin/llm-chat-slack",
+     '    if not _OUT["caught_up"]:\n'
+     '        _OUT["caught_up"] = commit(room, identity, seq)',
+     '    if False:\n'
+     '        _OUT["caught_up"] = commit(room, identity, seq)',
+     "a post whose claim failed before a restart stays unclaimed, so the "
+     "server's pending count for the bridge never falls"),
+
+    ("what another reader took is said once", "bin/llm-chat-slack",
+     '    new = [seq for seq in taken if seq > _OUT["taken_seen"]]',
+     '    new = list(taken)',
+     "a taken message Slack is not taking yet is reported again every poll "
+     "and counted again each time"),
+
+    ("what another reader took reaches the heartbeat", "bin/llm-chat-slack",
+     '        if _OUT["shared"]:\n            record["shared"] = _OUT["shared"]',
+     '        if False:\n            record["shared"] = _OUT["shared"]',
+     "the bridge log says it and `doctor` does not, so nobody looks for the "
+     "other reader"),
+
+    ("a stopped bridge forgets its position", "bin/llm-chat-slack",
+     '    return (CURSOR, THREADS, REPLIES, CLAIMED)',
+     '    return (CURSOR, THREADS, REPLIES)',
+     "a new room of the same name inherits the deleted room's position"),
+
+    ("the room list says when a room was made", "bin/llm_chat",
+     '            "created_at": c.get("created_at"),\n'
+     '        } for c in sorted(chans, key=lambda c: c.get("created_at") or 0)]))',
+     '        } for c in sorted(chans, key=lambda c: c.get("created_at") or 0)]))',
+     "the bridge cannot tell a room made again from the old one"),
+
+    ("doctor names a bridge something else read beside", "bin/llm_chat",
+     '    if isinstance(shared, dict) and isinstance(shared.get("at"), '
+     '(int, float)):',
+     '    if False:',
+     "the bridge posted what another reader took and said so in its log, and "
+     "`doctor` reports it bridged and fine"),
+
+    ("that report is forgotten after a day", "bin/llm_chat",
+     '        if ago <= BRIDGE_SHARED_MS:',
+     '        if True:',
+     "one stray read a month ago is reported by `doctor` forever"),
+
+    # SLACK-007: one bridge per checkout.
+    ("a second bridge refuses to start", "bin/llm-chat-slack",
+     '    if lock == claim.BUSY:',
+     '    if False:',
+     "two bridges post every message twice"),
+
+    ("a lock that cannot be taken is not a second bridge",
+     "bin/llm-chat-slack",
+     '    if lock == claim.BUSY:',
+     '    if lock in (claim.BUSY, claim.UNLOCKED):',
+     "a state directory the bridge cannot lock in stops the escalation path, "
+     "reported as a bridge that is not there"),
+
+    ("a restart waits for the old bridge to exit", "bin/llm-chat-slack",
+     '    with claim.handover(STATE, START_WAIT_SEC, name=LOCK_NAME, clock=mono,',
+     '    with claim.handover(STATE, 0, name=LOCK_NAME, clock=mono,',
+     "an upgrade restarts the bridge while the old one is still exiting, and "
+     "the new one refuses, leaving no bridge at all"),
+
+    ("a dead predecessor is named", "bin/llm-chat-slack",
+     '    elif pid and pid != os.getpid() and pid_alive(pid) is False:',
+     '    elif False:',
+     "a bridge that crashed is taken over without a word in the log"),
+
+    ("a child of the lock holder does not keep the lock",
+     "bin/llm_chat_claim.py",
+     '        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)',
+     '        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)\n'
+     '        os.set_inheritable(fd, True)',
+     "a CLI child outlives a bridge that died and keeps its lock, so every "
+     "restart refuses; and a hook's hand-over lock is kept by a watcher"),
 
     ("a doorbell is keyed by MEMBERSHIP, not identity", "bin/llm_chat",
      '    name = "%s__%s.sock" % (channel, identity)\n'
@@ -6078,6 +6214,37 @@ NOT_SWEPT = {
         "whose three behaviours are swept there",
     "bin/llm-chat-slack:commit": "one call into llm_chat_claim.claim_through, "
         "whose --through is swept there",
+    "bin/llm-chat-slack:since_records": "a run_cli wrapper read end to end by "
+        "ChainTest's consumed-message and long-backlog tests; a failed read "
+        "is None, the same 'could not read' a failed peek gives",
+    "bin/llm-chat-slack:room_born": "a run_cli wrapper read end to end by "
+        "ChainTest's room-list test; a room it cannot find is None, which "
+        "the birth-cannot-be-told test asserts is treated as a new room",
+    "bin/llm-chat-slack:position_key": "its three fields are asserted in the "
+        "saved file by the saved-for-server-room-and-identity test, and a "
+        "change to each by the ANOTHER identity, room or server subTests",
+    "bin/llm-chat-slack:server_of": "the default is asserted by the saved-"
+        "position test; the LLM_CHAT_SERVER branch is not, and a wrong value "
+        "only makes the bridge start afresh from the server's position",
+    "bin/llm-chat-slack:forget_position": "neither of its two effects is "
+        "visible alone: a position left behind is found not to match on the "
+        "next poll and forgotten again, so the room is still read from the "
+        "server's position",
+    "bin/llm-chat-slack:last_beat": "reads the heartbeat for the refusal; "
+        "the pid and age it gives are asserted by OneBridgeTest, and a "
+        "missing or corrupt file only drops them from the message",
+    "bin/llm-chat-slack:pid_alive": "a copy of the CLI's; OneBridgeTest "
+        "swaps it to name a dead predecessor, and StartSeamTest asserts the "
+        "real one on a live pid, a reaped child's and nonsense directly",
+    "bin/llm-chat-slack:mono": "a one-line seam over time.monotonic(), "
+        "swapped in OneBridgeTest so the start-up wait is measured without "
+        "sleeping",
+    "bin/llm-chat-slack:nap": "a one-line seam over time.sleep(), swapped in "
+        "OneBridgeTest for the same reason as mono; StartSeamTest runs the "
+        "real one against a fake time module",
+    "bin/llm_chat:shared_says": "its wording, count, last seq and age are "
+        "asserted directly by SharedBridgeTest's doctor test; whether it is "
+        "reached at all is swept in bridge_for",
     "bin/llm_chat_claim.py:read_handed": "read by every handed.json test; its "
         "guards turn an unreadable file into {}, which costs one duplicate "
         "and is not asserted",

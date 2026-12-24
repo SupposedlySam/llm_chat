@@ -275,6 +275,54 @@ class HeldBridgeTest(BridgeVerdictTest):
         self.assertIn("KEPT", says)
 
 
+class SharedBridgeTest(BridgeVerdictTest):
+    """SLACK-006. Something else read as the bridge's identity; the bridge
+    posted those messages anyway and wrote `shared` into its heartbeat. The
+    verdict comes from `bridge_for` alone, so `doctor` and `say` agree."""
+
+    HOLD = HeldBridgeTest.HOLD
+    beat_with = HeldBridgeTest.beat_with
+
+    def shared(self, ago_ms=0):
+        return {"seqs": [4, 6], "count": 3, "at": cli.now_ms() - ago_ms}
+
+    def test_a_bridge_another_reader_shared_is_its_own_verdict(self):
+        self.configure("acme_human")
+        self.beat_with(pid=os.getpid(), shared=self.shared())
+        state, detail = cli.bridge_for("acme_human")
+        self.assertEqual(state, "shared")
+        self.assertEqual((detail["count"], detail["identity"]), (3, "someone"))
+
+    def test_it_is_forgotten_after_a_DAY(self):
+        self.configure("acme_human")
+        self.beat_with(pid=os.getpid(), shared=self.shared(
+            ago_ms=cli.BRIDGE_SHARED_MS + 60000))
+        self.assertEqual(cli.bridge_for("acme_human")[0], "live")
+
+    def test_HELD_and_STALE_outrank_it(self):
+        self.configure("acme_human")
+        self.beat_with(pid=os.getpid(), shared=self.shared(), held=self.HOLD)
+        self.assertEqual(cli.bridge_for("acme_human")[0], "held")
+        self.beat_with(ago_ms=cli.BRIDGE_FRESH_MS + 60000,
+                       shared=self.shared())
+        self.assertEqual(cli.bridge_for("acme_human")[0], "stale")
+
+    def test_doctor_names_the_identity_count_and_last_seq(self):
+        self.configure("acme_human")
+        self.beat_with(pid=os.getpid(), shared=self.shared(ago_ms=120000))
+        says = cli.bridge_says("acme_human")
+        self.assertIn("SOMETHING ELSE READ AS 'someone'", says)
+        self.assertIn("3 messages, last #6, 2m ago", says)
+        self.assertIn("posted them anyway", says)
+
+    def test_say_tells_the_sender_it_still_went(self):
+        self.configure("acme_human")
+        self.beat_with(pid=os.getpid(), shared=self.shared())
+        note = cli.bridge_note("acme_human")
+        self.assertIn("SOMETHING ELSE READ AS 'someone'", note)
+        self.assertIn("posted those messages anyway", note)
+
+
 class AgeWordingTest(unittest.TestCase):
     """Minutes, hours, days. A duration a person reads on a phone.
 
