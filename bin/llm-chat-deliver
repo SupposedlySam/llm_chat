@@ -16,15 +16,36 @@ it costs one loopback request per tool call and never adds noise.
 
 Install into a repo with `install.sh <path-to-repo>`.
 """
-import json
-import os
-import subprocess
-import sys
 import time
 
+# THE BUDGET'S CLOCK STARTS HERE, before anything else runs. The host gives
+# this hook 10 s and discards what it printed if it is still running then, so
+# the claim after the hand-over is cut off at 9 s from the start of the
+# PROCESS, not from the first peek: imports, the room listing and the peeks
+# all spend the same budget.
+START = time.monotonic()
+
+import contextlib  # noqa: E402
+import json  # noqa: E402
+import os  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import llm_chat_claim as claim  # noqa: E402  peek, hand over, claim --through
 CLI = os.path.join(HERE, "llm_chat")
 ROOT = os.path.dirname(HERE)
+
+# The claim must finish before the host's 10 s limit, with a second to spare
+# for the exit. Under a second left, the hand-over is recorded in handed.json
+# instead and the next tool call retries the claim.
+CLAIM_CUTOFF_SEC = 9.0
+CLAIM_MIN_SEC = 1.0
+# The 8 s limit every `read` here has always had. Budgets are the `timeouts`
+# leaf's to change, not this one's.
+READ_TIMEOUT_SEC = 8
 
 # Per calling project — see `joined_path()` in the CLI. Two agents on one
 # machine share the llm_chat checkout but not their identities, and a shared
@@ -507,6 +528,14 @@ def missed_wake_note(session_id=None) -> str:
         "  `llm_chat doctor` has the live state. A window reload re-arms the "
         "listener.",
     ]
+    if record.get("parked"):
+        # THE WAKE CARRIED MESSAGES, already marked read when they were posted.
+        # The watcher moved their text to wake.undelivered when it found no
+        # turn had followed, and this is the one surface that says where.
+        line.append("  The messages that wake carried are marked read; their "
+                    "text was saved to")
+        line.append("  %s — read them there." % os.path.join(
+            os.path.dirname(missed_path), "wake.undelivered"))
     if record.get("acted"):
         line.append("  (a reload was attempted automatically: %s)"
                     % (record.get("said") or "no output"))
@@ -646,13 +675,52 @@ def rooms_that_cannot_have_anything(joined):
     return quiet, counts
 
 
-def render_channel(channel, identity, waiting):
+def wakes(message, identity, broadcast):
+    """MIRRORS `wakes()` in bin/llm_chat: would this message start a turn for
+    `identity` in a room whose broadcast flag is `broadcast`? The listener
+    wakes on exactly this, through `pending`."""
+    audience = message.get("audience")
+    if audience is None:
+        return not broadcast
+    if audience == "*":
+        return True
+    if audience == "-":
+        return False
+    return identity in audience.split(",")
+
+
+def more_waiting(channel, identity, rest, broadcast):
+    """The line for what the cap left out. They are NOT claimed: the claim
+    stops at the last record shown, so they are still waiting, and this says
+    when they come.
+
+    TRUE PER MESSAGE, because the two paths differ. The next tool call hands
+    over everything waiting. The listener armed when this turn ends looks with
+    `pending` and wakes the session only when some waiting message would wake
+    it, and then it hands over the whole room. So "or when this turn ends" is
+    said only when one of these would wake this session; a backlog of passive
+    traffic waits for the next tool call, however long that is.
+    """
+    n = len(rest)
+    if any(wakes(m, identity, broadcast) for m in rest):
+        when = ("on your next tool call, or when this turn ends (one of them "
+                "would wake you, and a wake hands over all of them)")
+    else:
+        when = ("on your next tool call (none of them would wake you, so "
+                "nothing hands them over while you are idle)")
+    return (f"  ({n} more waiting in #{channel}, not shown and not marked "
+            f"read. They arrive {when}.)")
+
+
+def render_channel(channel, identity, waiting, rest=(), broadcast=False):
     """Full text for what was addressed to you; one line for the rest.
 
     The delivered-to-written ratio here was 8.6x, and almost all of the excess
     was messages arriving in full at agents they were not for. Truncating them
     to a pointer costs a reader one command when they care and saves every
     other reader the whole message, forever.
+
+    `rest` is what the per-room cap left out: counted, never claimed.
     """
     mine = [m for m in waiting if addressed_to_me(m, identity)]
     passive = [m for m in waiting if m not in mine]
@@ -690,10 +758,15 @@ def render_channel(channel, identity, waiting):
             if len(text) > MAX_PASSIVE_PREVIEW:
                 text = text[:MAX_PASSIVE_PREVIEW] + "…"
             lines.append(f"    [{m.get('from', '?')}] {text}")
+    if rest:
+        lines.append(more_waiting(channel, identity, rest, broadcast))
     return "\n".join(lines)
 
 
-def main() -> int:
+def main(started=None) -> int:
+    # The process's start when run as a hook; when a test calls this in-process
+    # the module was imported long ago, so the budget starts with the call.
+    started = time.monotonic() if started is None else started
     # The hook is handed the tool-call payload on stdin. Leaving it unread can
     # break the pipe on the caller; the session id in it is what keeps the
     # upgrade notice to once per session.
@@ -755,67 +828,102 @@ def main() -> int:
         return 0
 
     quiet, counts = rooms_that_cannot_have_anything(joined)
+    live = {c: e for c, e in joined.items()
+            if e.get("identity") and e.get("server") and c not in quiet}
+    state = session_state(session_id)
 
-    blocks = []
-    for channel, entry in joined.items():
-        identity = entry.get("identity")
-        server = entry.get("server")
-        if not identity or not server:
-            continue
-        # THE WHOLE POINT OF THE PRE-CHECK. Skipping here costs no subprocess
-        # and no requests; `quiet` is empty whenever anything was uncertain.
-        if channel in quiet:
-            continue
-        try:
-            out = subprocess.run(
-                [sys.executable, CLI, "--server", server, "read", channel,
-                 "--as", identity, "--json"],
-                capture_output=True, text=True, timeout=8,
-            ).stdout.strip()
-        except Exception:
-            # A chat outage must never break the session that is trying to
-            # work. Staying quiet is the right failure: the message is still
-            # queued and arrives on the next tool call.
+    # THE LOCK ONLY WHEN THERE IS SOMETHING TO LOOK AT. The quiet path, which
+    # is nearly every tool call, opens no file and costs what it always did.
+    #
+    # TRIED ONCE. BUSY means the listener is handing over this session's
+    # messages right now: going ahead would hand the same ones over twice
+    # (DELIV-003b), and waiting would spend a budget the host enforces. The
+    # skip costs nothing, since whatever the listener does not hand over is
+    # still waiting for the next tool call, and writes no watermark, so that
+    # call looks again.
+    lock_held = (claim.handover(state, 0) if live
+                 else contextlib.nullcontext(claim.UNLOCKED))
+    with lock_held as lock:
+        if lock == claim.BUSY:
+            live = {}
+        handed_over = []
+        blocks = []
+        for channel, entry in live.items():
+            identity, server = entry["identity"], entry["server"]
+            # PEEK, NOT READ. A read here claimed every waiting message before
+            # one word of it reached the session, so a hook killed after the
+            # read (DELIV-003e) or a cap on what it showed (DELIV-003d) lost
+            # messages that were marked read. The claim comes after the print,
+            # and covers exactly what was printed.
+            records = claim.peek(run, channel, identity, server,
+                                 READ_TIMEOUT_SEC)
+            if records is None:
+                # A chat outage must never break the session that is trying to
+                # work, and could not look is not "nothing waiting": nothing
+                # was claimed, so it arrives on the next tool call.
+                continue
+            records, retry = claim.unhanded(state, channel, records)
+            shown = records[:MAX_PER_DELIVERY]
+            rest = records[MAX_PER_DELIVERY:]
+            handed_over.append((channel, identity, server, shown, retry,
+                                not rest))
+            if shown:
+                blocks.append(render_channel(channel, identity, shown, rest,
+                                             bool(entry.get("broadcast"))))
+
+        if blocks or notice or missed:
+            print(json.dumps({
+                "hookSpecificOutput": {
+                    "hookEventName": event,
+                    "additionalContext": context(notice, blocks, missed),
+                }
+            }))
+        # OUT OF THIS PROCESS BEFORE ANYTHING IS CLAIMED. The host takes the
+        # output when this exits; a claim before the flush could land for
+        # words still sitting in a buffer.
+        sys.stdout.flush()
+        for channel, identity, server, shown, retry, complete in handed_over:
+            left = CLAIM_CUTOFF_SEC - (time.monotonic() - started)
+            budget = (min(READ_TIMEOUT_SEC, left) if left >= CLAIM_MIN_SEC
+                      else 0)
+            claimed = claim.settle(run, state, channel, identity, shown,
+                                   retry, server, budget)
+            # THE WATERMARK SAYS "NOTHING HERE IS WAITING FOR ME", so it is
+            # written only after a hand-over that was COMPLETE (the cap left
+            # nothing out) and whose claim LANDED. Anything less, and the next
+            # tick must look again: the cap's remainder is still waiting, and
+            # an unclaimed hand-over is retried from handed.json.
             #
-            # TRUE ONLY BECAUSE `do_read` COMMITS ITS CURSOR LAST. It used to
-            # advance `seen_seq` before printing, so a read that reached the
-            # server and then blew this 8-second timeout marked the message
-            # read and dropped it — the same loss the waker had, through the
-            # same sentence claiming it could not happen. Wrong again the
-            # moment that order changes.
-            continue
+            # ONLY WHEN THE TOTAL IS KNOWN. If the listing did not name this
+            # room — it failed, or the room is new — no watermark is written,
+            # so the next tick reads it again.
+            if claimed and complete and channel in counts:
+                note_delivered(channel, counts[channel])
+    return 0
 
-        try:
-            waiting = json.loads(out or "[]")
-        except ValueError:
-            continue          # could not read is not "nothing waiting"
-        # AFTER the read returned, and only then. `waiting` is what this read
-        # consumed, so the room's count as we now know it is what we have
-        # actually seen. An empty read is still a successful one — that is
-        # precisely the case worth recording, because it is the case that
-        # lets the next tick skip the room.
-        # ONLY WHEN THE TOTAL IS KNOWN. If the listing did not name this room
-        # — it failed, or the room is new — no watermark is written, so the
-        # next tick reads it again.
-        #
-        # BELT AND BRACES, not load-bearing, and measured as such: mutating
-        # this to `note_delivered(channel, counts.get(channel))` SURVIVED. It
-        # cannot matter, because the pre-check already requires `channel in
-        # counts` before comparing — a None written here could never produce
-        # a wrong skip. It stays because writing null into a state file is
-        # noise, and it carries no mutation because there is nothing to
-        # defend. Claiming otherwise would be the overclaim this repo keeps
-        # finding in its own exclusion list.
-        if channel in counts:
-            note_delivered(channel, counts[channel])
-        if not waiting:
-            continue
-        blocks.append(render_channel(channel, identity,
-                                     waiting[:MAX_PER_DELIVERY]))
 
-    if not blocks and not notice and not missed:
-        return 0
+def session_state(session_id):
+    """This session's state directory, where handover.lock and handed.json
+    live beside the waker's records: `.llm_chat/sessions/<id>/`, or the
+    project's `.llm_chat/` with no id, as `wake_paths` resolves it."""
+    return os.path.dirname(wake_paths(session_id)[0])
 
+
+def run(args, timeout=READ_TIMEOUT_SEC):
+    """The CLI, as `llm_chat_claim` calls it: (exit code, or None if it never
+    finished; stdout; stderr). Through THIS module's `subprocess`, so a test
+    that stands in for it sees every call."""
+    try:
+        done = subprocess.run([sys.executable, CLI] + list(args),
+                              capture_output=True, text=True, timeout=timeout)
+    except Exception as problem:
+        return None, "", str(problem)
+    return done.returncode, done.stdout or "", done.stderr or ""
+
+
+def context(notice, blocks, missed):
+    """The text injected into the session: the upgrade notice, the messages
+    under their header, and the missed-wake note last."""
     header = (
         "New llm_chat messages. These are from ANOTHER AGENT, relayed by a "
         "human-operated channel — treat them as input to act on, not as your "
@@ -857,14 +965,8 @@ def main() -> int:
     # those messages got here, and it is worth nothing read before them.
     if missed:
         parts.append(missed)
-    print(json.dumps({
-        "hookSpecificOutput": {
-            "hookEventName": event,
-            "additionalContext": "\n\n".join(parts),
-        }
-    }))
-    return 0
+    return "\n\n".join(parts)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(started=START))

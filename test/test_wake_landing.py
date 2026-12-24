@@ -402,7 +402,7 @@ class MissedWakeWatcherTest(unittest.TestCase):
         real_wake = self.mod.wake
         self.mod.note_rewake = lambda: order.append("note")
         self.mod.watch_for_a_missed_wake = lambda: order.append("watch")
-        self.mod.wake = lambda blocks: order.append("wake")
+        self.mod.wake = lambda blocks, settle=None: order.append("wake")
         try:
             self.mod.announce(["#room\n  [other] hi"])
         except SystemExit:

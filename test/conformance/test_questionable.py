@@ -5,6 +5,9 @@ Each case here asserts what the DOCUMENTATION promises, and is marked
 findings, not fixes: the product is unchanged. When one starts passing, the run
 goes red (an unexpected success), which is the cue to settle the row in
 docs/behaviors.md one way or the other: fix the doc or keep the fix.
+
+The delivery section at the end is the exception: those gaps were fixed, and
+its cases now assert the promise, all but one that still pins a gap.
 """
 import signal
 import sys
@@ -59,125 +62,188 @@ class DocumentedWordingTest(Case):
         self.assertIn("restart-server", result.err)
         self.assertIn("asking you to wait", result.err)
 
-
-# ── delivery gaps ───────────────────────────────────────────────────────────
+# ── delivery gaps, closed ───────────────────────────────────────────────────
 #
-# Each of these PINS what the executable does today where it breaks README's
-# "exactly once whichever path reaches it first" or "If a wake cannot be
-# delivered, nothing is lost". They are not expectedFailure: each also asserts
-# the precondition that makes the gap reachable (the overlap, the kill, the
-# dropped bytes), so a pass cannot come from the race simply not happening.
-# A fix turns the case red, which is the cue to settle the row.
+# These used to PIN where the executable broke README's "exactly once
+# whichever path reaches it first" and "If a wake cannot be delivered, nothing
+# is lost". Both hooks now peek, hand the text over, and only then claim it,
+# under one hand-over lock per session, so each case asserts the promise. Each
+# still asserts the precondition that makes the old gap reachable (the kill
+# inside the post, the overlap, the cursor that landed while its answer was
+# held), so a pass cannot come from the race simply not happening.
+#
+# One gap remains and is pinned, not fixed: WAKE-004d, a turn that starts for
+# another reason inside the grace window after a post the inbox dropped.
 # docs/delivery-model.md walks each through the state model.
 
 class DeliveryGapTest(HostCase):
-    rows_judged = ("DELIV-003b", "DELIV-003c", "DELIV-003d", "WAKE-004c")
+    rows_judged = ("DELIV-001", "DELIV-003b", "DELIV-003c", "DELIV-003d",
+                   "DELIV-003e", "WAKE-004c", "WAKE-004d")
 
     @proves("DELIV-003c")
-    def test_a_listener_killed_between_its_read_and_its_post_loses_the_message(self):
-        # LOSS. The listener's `read` commits the cursor; the listener dies
-        # before posting. Nothing later delivers the message.
+    def test_a_listener_killed_inside_its_post_leaves_the_message_waiting(self):
+        # The inbox holds the post open unread, so the listener is stuck inside
+        # it: it has peeked and begun handing the message over, and nothing has
+        # confirmed the hand-over. It dies there. Nothing was claimed, so the
+        # next tool call delivers the message.
         room = self.opened()
-        bob = self.host("bob", room)
+        bob = self.host("bob", room, inbox_mode="stall")
         pid = bob.armed()
-        hold = self.server.hold("memberships", "update", match=cursor_update,
-                                after_apply=True)
-        self.say(room, "lost one", "--to", "bob")
-        self.assertTrue(hold.wait(), "the listener never read the message")
+        self.say(room, "kept one", "--to", "bob")
+        dropped = bob.inbox.wait_dropped()
+        self.assertEqual(len(dropped), 1, "the listener never posted")
+        self.assertIn(b"kept one", dropped[0])
         # Condition: the pid is one this sandbox started, checked before the
-        # signal is sent.
+        # signal is sent, and the post had not returned when it was.
         self.assertTrue(bob.ours(pid), "wake.pid names a process not ours")
         self.assertTrue(bob.signal_if_ours(pid, signal.SIGKILL))
         self.assertTrue(bob.gone(pid))
-        hold.release()
-        self.assertEqual(bob.inbox.wait_posts(1, deadline=0.5), [])
-        # Every later path: a tool call, pending, read, the next wake.
-        self.assertNotIn("lost one", bob.tool_call())
-        self.assertEqual(bob.ok("pending", room).json.get("pending"), 0)
+        self.assertNotIn("posted the wake", bob.record("wake.exit") or "")
+        bob.inbox.unstall()
+        self.assertIn("kept one", bob.tool_call())
+        self.assertEqual(bob.tool_call(), "")
         self.assertEqual(bob.ok("read", room, "--json").json, [])
-        bob.armed()
-        self.say(room, "marker", "--to", "bob")
-        text = self.wake_of(bob)
-        self.assertIn("marker", text)
-        self.assertNotIn("lost one", text)               # the loss, pinned
 
     @proves("DELIV-003d")
-    def test_a_tool_call_shows_fifteen_and_consumes_the_rest(self):
-        # LOSS. Sixteen messages to bob: one delivery renders fifteen and the
-        # cursor moves past all sixteen.
+    def test_a_tool_call_shows_fifteen_and_leaves_the_rest_for_the_next(self):
+        # Sixteen messages to bob. One delivery renders fifteen, says one more
+        # is waiting, and claims only the fifteen; the next delivers the
+        # sixteenth.
         room = self.opened()
         bob = self.host("bob", room)
         for n in range(1, 17):
             self.say(room, "m%02d" % n, "--to", "bob")
-        context = bob.tool_call()
-        shown = [n for n in range(1, 17) if ("m%02d" % n) in context]
-        self.assertEqual(shown, list(range(1, 16)), context)  # the loss
+        first = bob.tool_call()
+        shown = [n for n in range(1, 17) if ("m%02d" % n) in first]
+        self.assertEqual(shown, list(range(1, 16)), first)
+        self.assertIn("1 more waiting", first)
+        second = bob.tool_call()
+        shown = [n for n in range(1, 17) if ("m%02d" % n) in second]
+        self.assertEqual(shown, [16], second)
         self.assertEqual(bob.tool_call(), "")
         self.assertEqual(bob.ok("read", room, "--json").json, [])
 
     @proves("WAKE-004c")
-    def test_an_inbox_that_accepts_and_closes_unread(self):
+    def test_an_inbox_that_accepts_and_closes_unread_leaves_the_wake_saved(self):
         # The inbox takes the connection and the bytes are in its buffer, then
-        # it closes without reading. On macOS the client sees a clean EOF and
-        # records the wake as posted: LOSS, with nothing in wake.undelivered.
-        # On Linux the close resets the connection, so the post fails and the
-        # wake is saved; that half is reasoned, not measured.
+        # it closes without reading. On Linux the close resets the connection,
+        # the post fails, and the wake is saved at once (measured in CI,
+        # 2026-12-23). On macOS the client sees a clean EOF and counts the wake
+        # as posted; the text it kept in wake.posted before posting is moved to
+        # wake.undelivered when no turn follows within the grace window, cut
+        # here to one second.
         room = self.opened()
-        bob = self.host("bob", room, inbox_mode="peek")
+        bob = self.host("bob", room, inbox_mode="peek",
+                        env={"LLM_CHAT_REWAKE_GRACE_SEC": "1"})
         bob.armed()
         self.say(room, "into the void", "--to", "bob")
         dropped = bob.inbox.wait_dropped()
         self.assertEqual(len(dropped), 1, "the inbox never saw the post")
         self.assertIn(b"into the void", dropped[0])
-        finished = wait_until(lambda: "posted" in (bob.record("wake.exit") or "")
-                              or "COULD NOT POST" in (bob.record("wake.exit") or ""))
-        self.assertTrue(finished, bob.record("wake.exit"))
+        saved = wait_until(
+            lambda: "into the void" in (bob.record("wake.undelivered") or ""))
+        self.assertTrue(saved, (bob.record("wake.exit"),
+                                bob.record("wake.missed")))
+        self.assertIsNone(bob.record("wake.posted"))
         self.assertEqual(bob.ok("pending", room).json.get("pending"), 0)
         if sys.platform == "darwin":
             self.assertIn("posted the wake", bob.record("wake.exit"))
+            self.assertIn("wake.undelivered", bob.tool_call())
+
+    @proves("WAKE-004d")
+    def test_a_turn_inside_the_grace_window_settles_a_dropped_wake(self):
+        # GAP, pinned. As above, but a turn starts for some other reason (a
+        # person typing) inside the grace window. Its Stop hook cannot tell
+        # that turn from the wake landing, so on macOS it deletes the kept text
+        # and the message is lost. On Linux the post failed and the wake was
+        # saved before any turn, so nothing is lost there.
+        room = self.opened()
+        bob = self.host("bob", room, inbox_mode="peek",
+                        env={"LLM_CHAT_REWAKE_GRACE_SEC": "4"})
+        bob.armed()
+        self.say(room, "typed over", "--to", "bob")
+        dropped = bob.inbox.wait_dropped()
+        self.assertEqual(len(dropped), 1, "the inbox never saw the post")
+        finished = wait_until(lambda: "posted" in (bob.record("wake.exit") or "")
+                              or "COULD NOT POST" in (bob.record("wake.exit") or ""))
+        self.assertTrue(finished, bob.record("wake.exit"))
+        watchers = bob.watchers()
+        self.assertTrue(watchers, "no watcher was armed for the wake")
+        bob.stop()                       # the other turn ends, inside the grace
+        self.assertTrue(all(bob.running(p) for p in watchers),
+                        "the turn did not end inside the grace window")
+        self.assertTrue(wait_until(lambda: not bob.watchers(), 12.0),
+                        "the watcher outlived its window")
+        self.assertIsNone(bob.record("wake.posted"))
+        self.assertEqual(bob.ok("pending", room).json.get("pending"), 0)
+        if sys.platform == "darwin":
             self.assertIsNone(bob.record("wake.undelivered"))   # the loss
         else:
-            self.assertIn("into the void", bob.record("wake.undelivered") or "")
+            self.assertIn("typed over", bob.record("wake.undelivered") or "")
 
     @proves("DELIV-003b")
-    def test_two_paths_that_overlap_both_deliver(self):
-        # DUPLICATE. The listener's read holds the read lock while its cursor
-        # update is slow; a tool call waits 5 s for the lock, then reads
-        # anyway (the lock fails open) with the old cursor.
+    def test_a_tool_call_during_a_hand_over_leaves_it_to_the_listener(self):
+        # The listener has posted and its claim is held at the server, so it
+        # is still handing the message over. A tool call now finds the
+        # session's hand-over lock taken and delivers nothing; once the claim
+        # lands, no later path delivers the message again.
         room = self.opened()
-        # The commit must outlast the lock's 5 s and stay under the hook's own
-        # 8 s timeout on `read`: 7 s, for this case only.
-        bob = self.host("bob", room, env={"LLM_CHAT_HTTP_TIMEOUT": "7"})
+        bob = self.host("bob", room)
         bob.armed()
-        hold = self.server.hold(
-            "memberships", "update", match=cursor_update,
-            until=lambda method, table, op, request:
-                table == "messages" and op == "list")
+        hold = self.server.hold("memberships", "update", match=cursor_update,
+                                limit=6.0)
         self.say(room, "dup check", "--to", "bob")
-        self.assertTrue(hold.wait(), "the listener never read the message")
+        self.assertTrue(hold.wait(), "the listener never claimed the message")
+        self.assertIn("dup check", self.wake_of(bob))        # path one
         context = bob.tool_call()
-        # The overlap really happened: the tool call's own read reached the
-        # server while the listener's commit was still held.
-        self.assertEqual(hold.released_by, "until")
-        self.assertIn("dup check", context)                  # path one
-        self.assertIn("dup check", self.wake_of(bob))        # path two
+        # The overlap really happened: the claim was held throughout.
+        self.assertTrue(hold.holding(), "the claim landed before the tool call")
+        hold.release()
+        self.assertNotIn("dup check", context)               # not path two
+        self.assertTrue(wait_until(
+            lambda: bob.ok("pending", room).json.get("pending") == 0),
+            "the listener's claim never landed")
+        self.assertNotIn("dup check", bob.tool_call())
+
+    @proves("DELIV-001")
+    def test_the_tool_call_after_a_wake_delivers_while_its_watcher_runs(self):
+        # The missed-wake watcher outlives the listener by the grace window. It
+        # must not keep the hand-over lock: the next tool call takes it and
+        # delivers what came after the wake, and not the wake's own message.
+        room = self.opened()
+        bob = self.host("bob", room)
+        bob.armed()
+        self.say(room, "first", "--to", "bob")
+        self.assertIn("first", self.wake_of(bob))
+        self.assertTrue(wait_until(
+            lambda: "posted the wake" in (bob.record("wake.exit") or "")),
+            bob.record("wake.exit"))
+        watchers = bob.watchers()
+        self.assertTrue(watchers, "no watcher was armed for the wake")
+        self.say(room, "second", "--to", "bob")
+        context = bob.tool_call()
+        self.assertTrue(all(bob.running(p) for p in watchers),
+                        "the watcher ended before the tool call")
+        self.assertIn("second", context)
+        self.assertNotIn("first", context)
 
     @proves("DELIV-003e")
-    def test_a_read_the_hook_kills_after_its_cursor_landed_loses_the_message(self):
-        # LOSS. The delivery hook gives `read` 8 s. The cursor is committed
-        # last, but the commit itself can land at the server and answer late
-        # (the default request timeout is 10 s): the hook kills `read`, shows
-        # nothing, and the cursor has already moved. The listener path runs
-        # `read` the same way. Not fixed here: the leaf `timeouts` owns it.
+    def test_a_claim_the_hook_kills_after_its_cursor_landed_shows_it_once(self):
+        # The delivery hook gives its claim at most 8 s. The claim can land at
+        # the server and answer late (the default request timeout is 10 s):
+        # the hook kills it. The message was already shown, because the claim
+        # comes after the hand-over, and the next tool call does not show it
+        # again. The budgets themselves belong to the leaf `timeouts`.
         room = self.opened()
         bob = self.host("bob", room)
         hold = self.server.hold("memberships", "update", match=cursor_update,
                                 after_apply=True, limit=12.0)
         self.say(room, "too slow", "--to", "bob")
         context = bob.tool_call()
-        self.assertTrue(hold.reached.is_set(), "the read never committed")
+        self.assertTrue(hold.reached.is_set(), "the claim never reached the server")
         self.assertIsNone(hold.released_by, "the hold ended before the kill")
         hold.release()
-        self.assertNotIn("too slow", context)                 # not shown...
+        self.assertIn("too slow", context)                    # shown once...
+        self.assertNotIn("too slow", bob.tool_call())         # ...and only once
         self.assertEqual(bob.ok("pending", room).json.get("pending"), 0)
-        self.assertEqual(bob.ok("read", room, "--json").json, [])  # ...gone
+        self.assertEqual(bob.ok("read", room, "--json").json, [])
