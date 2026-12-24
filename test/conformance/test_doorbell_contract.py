@@ -186,3 +186,20 @@ class RestrictionsFileTest(HostCase):
         refused = self.cli("open", self.room("other"))
         self.assertEqual(refused.code, 1, refused)
         self.assertIn("is restricted to", refused.both)
+
+    @proves("RESTR-003b")
+    def test_a_damaged_file_lifts_nothing_and_is_not_replaced(self):
+        room = self.opened()
+        for torn in ('{"/projects/acme": ["room"', "[]"):
+            with self.subTest(torn=torn):
+                with open(self.path(), "w") as f:
+                    f.write(torn)
+                for args in (("say", room, "hello"),
+                             ("restrict", "--project", self.project("bob"),
+                              "--rooms", room)):
+                    refused = self.cli(*args)
+                    self.assertEqual(refused.code, 1, refused)
+                    self.assertIn(self.path(), refused.both)
+                self.ok("read", room, "--all", "--peek")
+                with open(self.path()) as f:
+                    self.assertEqual(f.read(), torn)

@@ -2059,10 +2059,47 @@ MUTATIONS = [
     # #46: a room inherited from the checkout's pre-session record, under a
     # name another live session holds there now.
     ("a room read from the PROJECT file is marked inherited", "bin/llm_chat",
-     '                    entry.setdefault("inherited", True)',
-     "                    pass",
+     '                entry.setdefault("inherited", True)',
+     "                pass",
      "nothing marks an inherited room, so the refusal can never fire and a "
      "new session posts under job-runner with only a NOTE, as in #46"),
+
+    ("a DAMAGED record is not an empty one", "bin/llm_chat",
+     '        return {}, f"{path} cannot be read: {problem}"',
+     "        return {}, None",
+     "a torn joined.json reads as no rooms: `owed` opens its gate, and the "
+     "next join writes one room over all the others. A torn "
+     "restrictions.json lifts every limit on the machine"),
+
+    ("JSON of the wrong shape is damaged too", "bin/llm_chat",
+     "    if not isinstance(record, dict):\n"
+     '        return {}, f"{path} cannot be read: it is not a JSON object"\n',
+     "",
+     "a list where the object belongs crashes the first command that asks "
+     "for a room in it, with a traceback instead of the file's name"),
+
+    ("a damaged record is kept aside, not written over", "bin/llm_chat",
+     '        os.replace(path, path + ".damaged")',
+     "        pass",
+     "the names of the rooms the agent was in are gone, and the message says "
+     "they were kept"),
+
+    ("owed cannot look when the record is damaged", "bin/llm_chat",
+     '        unreachable.append(("joined.json", damage, False))',
+     "        pass",
+     "exit 0, \"nothing owed\", from a check that saw no room at all"),
+
+    ("doctor says a damaged record, not no rooms", "bin/llm_chat",
+     "    elif damage:",
+     "    elif False:",
+     "`this project has joined no rooms` sends the reader to join one, which "
+     "is the write that moves the evidence aside"),
+
+    ("a damaged restrictions file lifts nothing", "bin/llm_chat",
+     "    data, why = read_record(restrictions_path())\n    if why:",
+     "    data, why = read_record(restrictions_path())\n    if False:",
+     "one typo in the file and every confined worker writes in any room, "
+     "with nothing said to anybody"),
 
     ("only an INHERITED name is refused, not one the session chose",
      "bin/llm_chat",
@@ -2404,8 +2441,8 @@ MUTATIONS = [
      "the transcript gives no way to tell them apart"),
 
     ("the project file is a fallback, not a shared write", "bin/llm_chat",
-     '    for path in (own, os.path.join(project_state_dir(), "joined.json")):',
-     '    for path in (os.path.join(project_state_dir(), "joined.json"), own):',
+     "    return own if os.path.isfile(own) else os.path.join(",
+     "    return own if False else os.path.join(",
      "a session reads the shared file even after it has its own, so leaving a "
      "room silently re-inherits it on the next read"),
 
@@ -5507,6 +5544,8 @@ NOT_SWEPT = {
     "bin/llm_chat:create": "error-to-exit asserted directly",
     "bin/llm_chat:update": "error-to-exit asserted directly",
     "bin/llm_chat:read_joined": "missing and corrupt records asserted directly",
+    "bin/llm_chat:joined_source": "the session's file or the project's; both "
+        "are read back by the inherited-name tests",
     "bin/llm_chat:identity_for": "fallback and refusal asserted directly",
     "bin/llm_chat:joined_path": "derived from project_dir, which IS swept",
     "bin/llm_chat:server_up": "all three answers asserted directly",

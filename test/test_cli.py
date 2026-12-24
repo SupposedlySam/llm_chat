@@ -625,7 +625,11 @@ class IdentityMemoryTest(unittest.TestCase):
         os.makedirs(d)
         with open(os.path.join(d, "joined.json"), "w") as f:
             f.write("{not json")
-        self.assertEqual(cli.read_joined(), {})
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            self.assertEqual(cli.read_joined(), {})
+            self.assertEqual(cli.read_joined(), {})
+        self.assertEqual(said.getvalue().count("cannot be read"), 1)
 
     def test_remembering_is_atomic(self):
         """Written to a temp file and renamed: a hook reading it concurrently

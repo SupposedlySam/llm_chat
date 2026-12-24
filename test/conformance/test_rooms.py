@@ -1,4 +1,6 @@
 """Rooms: names, open and join, judged from the outside."""
+import os
+
 from .harness import Case, proves
 
 
@@ -133,6 +135,43 @@ class JoinTest(Case):
         self.joined(room, "bob")
         record = self.joined_file("bob")
         self.assertEqual(record[room]["identity"], "bob")
+
+
+class DamagedRecordTest(Case):
+    def setUp(self):
+        super().setUp()
+        self.first = self.opened(agent="bob")
+        self.joined(self.first, "acme")
+        self.path = os.path.join(self.project("acme"), ".llm_chat",
+                                 "joined.json")
+        self.torn = '{"%s": {"identity": "ac' % self.first
+
+    def damage(self, text):
+        with open(self.path, "w") as f:
+            f.write(text)
+
+    @proves("JOIN-005b")
+    def test_it_is_not_taken_for_no_rooms(self):
+        for text in (self.torn, "[]"):
+            with self.subTest(text=text):
+                self.damage(text)
+                owed = self.cli("owed", "--json")
+                self.assertEqual(owed.code, 2, owed)
+                self.assertIn(self.path, owed.json["unreachable"][0]["why"])
+                self.assertIn(self.path, self.cli("say", self.first, "hello",
+                                                  "--as", "acme").err)
+                self.assertIn(self.path, self.cli("doctor").out)
+
+    @proves("JOIN-005b")
+    def test_the_next_join_keeps_it_aside(self):
+        self.damage(self.torn)
+        second = self.opened(room=self.room("second"), agent="bob")
+        joined = self.joined(second, "acme")
+        self.assertIn(self.path + ".damaged", joined.err)
+        with open(self.path + ".damaged") as f:
+            self.assertEqual(f.read(), self.torn)
+        self.assertEqual(list(self.joined_file("acme")), [second])
+        self.assertNotIn(".damaged", self.joined(self.first, "acme").err)
 
 
 class DeleteTest(Case):

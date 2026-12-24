@@ -86,6 +86,7 @@ refers to an llms.txt section.
 | JOIN-003 | A new member starts at the end of the room: the backlog is not delivered, and `read --all` still shows it. | README "Design notes"; llms.txt §9 "Invariants" | covered |
 | JOIN-004 | Joining a closed room is refused, saying why it closed. | llms.txt §3 | covered |
 | JOIN-005 | A join is recorded in the project's `.llm_chat/joined.json`, or in a session's own `.llm_chat/sessions/<sid>/joined.json`, as `{room: {"identity", "server"}}`. | README "Design notes"; llms.txt §9 "Invariants" | covered |
+| JOIN-005b | A `joined.json` that is there and cannot be read as a JSON object is not taken for "no rooms". Every command that needs it names the file on stderr, `owed` exits 2, `doctor` says so, and the next command that writes it first moves it to `joined.json.damaged` and says that. | `read_record` | covered |
 
 ## Saying
 
@@ -297,6 +298,7 @@ very welcome well wilco will wonderful worries yeah yep yes you you're youre
 | RESTR-001 | `restrict --project <dir> --rooms <a,b>` confines a project and anything inside it. `say`, `join`, `open`, `setup`, `topic`, `briefing`, `close`, `reopen`, `mode` and `delete` work only in those rooms, under any name; otherwise exit 1 with `is restricted to`. Reading, `owed`, `channels` and `leave` stay open. | README "Other ways in"; llms.txt §8 | covered |
 | RESTR-002 | Without `--rooms`, the rooms the project is in now are kept. Running it again replaces the list. `--lift` removes it and succeeds for a missing path. A restricted project cannot run `restrict`. Restrictions live machine-wide in `restrictions.json` beside the stores. | README "Other ways in", "Workspaces, ports and where data lives" | covered |
 | RESTR-003 | `restrictions.json` is one JSON object: the real path of each confined project, and the list of rooms it may use. An entry whose directory is gone is ignored. Every llm_chat on the machine holds to what any of them wrote. | `read_restrictions` | covered |
+| RESTR-003b | A `restrictions.json` that is there and cannot be read as a JSON object lifts nothing. The writes RESTR-001 names, and `restrict` itself, exit 1 naming the file, and the file is left as it is. | `read_record` | covered |
 
 ## Maintenance
 

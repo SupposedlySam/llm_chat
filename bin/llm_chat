@@ -2541,27 +2541,53 @@ def read_joined() -> dict:
     deliberately left every room has an empty file, and falling back then
     would silently re-inherit rooms it just left.
     """
+    path = joined_source()
+    joined, why = read_record(path)
+    if why and path not in _damage_told:
+        _damage_told.add(path)
+        print(f"WARNING: {why}\n  It lists the rooms you are in, so nothing "
+              f"in them can wake you.\n  `llm_chat channels` shows them; "
+              f"`llm_chat join <room>` puts each one back.", file=sys.stderr)
+    # MARKED, because nobody chose these names (#46). The project file is
+    # what every session in this checkout wrote before session scoping,
+    # so a room listed there may be under a name another live session
+    # still holds. The mark survives the first write's copy, and `join`
+    # replaces the entry without it: only an entry this session has not
+    # re-joined itself stays inherited.
+    if path != joined_path():
+        for entry in joined.values():
+            if isinstance(entry, dict):
+                entry.setdefault("inherited", True)
+    return joined
+
+
+_damage_told = set()     # one warning per file, however often it is read
+
+
+def joined_source():
+    """The file `read_joined` answers from: the session's, else the project's."""
     own = joined_path()
-    for path in (own, os.path.join(project_state_dir(), "joined.json")):
-        if not os.path.isfile(path):
-            continue
-        try:
-            with open(path) as f:
-                joined = json.load(f)
-        except (OSError, ValueError):
-            return {}
-        # MARKED, because nobody chose these names (#46). The project file is
-        # what every session in this checkout wrote before session scoping,
-        # so a room listed there may be under a name another live session
-        # still holds. The mark survives the first write's copy, and `join`
-        # replaces the entry without it: only an entry this session has not
-        # re-joined itself stays inherited.
-        if path != own and isinstance(joined, dict):
-            for entry in joined.values():
-                if isinstance(entry, dict):
-                    entry.setdefault("inherited", True)
-        return joined
-    return {}
+    return own if os.path.isfile(own) else os.path.join(
+        project_state_dir(), "joined.json")
+
+
+def read_record(path):
+    """(the JSON object in `path`, None), or ({}, why it cannot be read).
+
+    ABSENT IS NOT DAMAGED. A missing file is an honest "nothing yet". One that
+    is there and unreadable held something, and a caller that takes it for
+    empty writes its own entry over all of it.
+    """
+    try:
+        with open(path) as f:
+            record = json.load(f)
+    except FileNotFoundError:
+        return {}, None
+    except (OSError, ValueError) as problem:
+        return {}, f"{path} cannot be read: {problem}"
+    if not isinstance(record, dict):
+        return {}, f"{path} cannot be read: it is not a JSON object"
+    return record, None
 
 
 def own_tmp(path):
@@ -2668,6 +2694,10 @@ def flocked(path, timeout):
 
 def write_joined(path, joined):
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    if read_record(path)[1]:
+        # What it held is still in there for somebody to read (JOIN-005b).
+        os.replace(path, path + ".damaged")
+        print(f"  kept the damaged file as {path}.damaged", file=sys.stderr)
     tmp = own_tmp(path)
     with open(tmp, "w") as f:
         json.dump(joined, f, indent=2)
@@ -5072,6 +5102,10 @@ def do_owed(server, identity, as_json=False):
     # to be one server, because a room carries its own and a project can hold
     # rooms on more than one.
     debts, unreachable, stores, refused = [], [], {}, {}
+    damage = read_record(joined_source())[1]
+    if damage:
+        # Which rooms are in it is exactly what cannot be known.
+        unreachable.append(("joined.json", damage, False))
     for name, entry in sorted(joined.items()):
         who = entry.get("identity") or identity
         if not who:
@@ -8492,7 +8526,8 @@ def do_doctor(server):
     # channel and a session legitimately holds different names in different
     # rooms. One name printed here would be a confident answer to a narrower
     # question, which is the defect being fixed.
-    posting = read_joined()          # already returns {} on a corrupt file
+    posting = read_joined()          # {} on a damaged file, which is said here
+    damage = read_record(joined_source())[1]
     names = sorted({(e or {}).get("identity") for e in posting.values()
                     if (e or {}).get("identity")})
     if len(names) == 1:
@@ -8501,6 +8536,8 @@ def do_doctor(server):
     elif names:
         print("  posting as          %s  — MORE THAN ONE, per room"
               % ", ".join("'%s'" % n for n in names))
+    elif damage:
+        print(f"  posting as          UNKNOWN — {damage}")
     else:
         print("  posting as          nothing — this project has joined no "
               "rooms")
@@ -9773,14 +9810,16 @@ def read_restrictions():
 
     A stale entry is IGNORED, not an error: `gc` removes a worktree and may
     lift afterwards or never, and nothing should break in between.
+
+    A damaged file is REFUSED: reading it as empty would lift every limit on
+    the machine, and only a person can say what it was meant to hold.
     """
-    try:
-        with open(restrictions_path()) as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
+    data, why = read_record(restrictions_path())
+    if why:
+        raise SystemExit(
+            f"refused: {why}\n  It says which projects are restricted to "
+            f"which rooms, so no room write is\n  allowed until it can be "
+            f"read. Have a person correct it or move it aside.")
     return {root: list(rooms) for root, rooms in data.items()
             if isinstance(rooms, list) and os.path.isdir(root)}
 
