@@ -185,7 +185,7 @@ class DeliveryGapTest(HostCase):
         self.assertTrue(saved, (bob.record("wake.exit"),
                                 bob.record("wake.missed")))
         self.assertIsNone(bob.record("wake.posted"))
-        self.assertEqual(bob.ok("pending", room).json.get("pending"), 0)
+        self.claimed(bob, room)      # on Linux, a moment after the save
         self.assertTrue(bob.running(pid), "the listener did not stay up")
         if sys.platform == "darwin":
             missed = json.loads(bob.record("wake.missed") or "{}")
