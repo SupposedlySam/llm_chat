@@ -1056,6 +1056,21 @@ class LeakDetectorTest(unittest.TestCase):
             real.run = keep
         self.assertIn("subprocess.run", err.getvalue())
 
+    def test_it_watches_urlopen(self):
+        """A stub left on urlopen answers every later test's HTTP call."""
+        import urllib.request as real
+        before = run.shared_callables()
+        keep = real.urlopen
+        real.urlopen = lambda *a, **k: None
+        try:
+            err = io.StringIO()
+            with redirect_stderr(err):
+                leaked = run.report_global_leaks(before)
+        finally:
+            real.urlopen = keep
+        self.assertTrue(leaked)
+        self.assertIn("urllib.request.urlopen", err.getvalue())
+
 
 class ExecutableBitTest(unittest.TestCase):
     """Every entrypoint in bin/ has to be runnable.

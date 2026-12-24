@@ -2,6 +2,7 @@
 """Check the Python client against the Dart schema it talks to.
 
     python3 test/contract.py
+    python3 test/run.py --contract   # the same check, from the gate's own run
 
 WHY THIS EXISTS, AND WHY THE PYTHON SUITE CANNOT REPLACE IT. Every test in this
 repo runs the client against an in-memory fake, and that fake accepts whatever
@@ -24,7 +25,6 @@ client names still exist in the schema — and nothing else.
 import os
 import re
 import sys
-import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -56,15 +56,16 @@ def schema_columns():
 
 
 def observed_columns():
-    """Run the suite; return every column the client actually sent."""
-    support.OBSERVED_COLUMNS.clear()
-    loader = unittest.TestLoader()
-    suite = loader.discover(start_dir=HERE, pattern="test_*.py",
-                            top_level_dir=HERE)
-    result = unittest.TextTestRunner(verbosity=0).run(suite)
-    if not result.wasSuccessful():
+    """Run the suite; return every column the client actually sent.
+
+    Through run.py's own runner, so on its worker processes too: the columns
+    are recorded in whichever process ran the test, and each worker sends
+    its share back. A worker that did not report is a failure here as well,
+    because a column only it saw would be silently missing."""
+    outcome = run.execute(coverage=False, verbosity=0)
+    if not outcome.result.wasSuccessful() or not outcome.complete:
         raise SystemExit("the suite failed; fix that before trusting this")
-    return {t: set(c) for t, c in support.OBSERVED_COLUMNS.items()}
+    return outcome.observed
 
 
 def main():
@@ -73,9 +74,11 @@ def main():
     # machine store during a verify — empty, and a live server was then
     # pointed at it. One function, so the two entry points cannot drift.
     run.hermetic()
-    declared = schema_columns()
-    used = observed_columns()
+    return compare(schema_columns(), observed_columns())
 
+
+def compare(declared, used):
+    """Print the comparison; 0 if every column sent is declared, else 1."""
     if not declared:
         print("no Dart schemas found — nothing to compare", file=sys.stderr)
         return 1

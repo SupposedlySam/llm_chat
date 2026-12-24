@@ -645,9 +645,14 @@ class SlackHttpTest(OutFixture):
         def refuse(request, timeout=None):
             raise urllib.error.HTTPError(request.full_url, 429, "Too Many",
                                          {"Retry-After": "12"}, None)
+        # The real one, taken BEFORE the patch. This cleanup used to look it
+        # up when it was registered, after the patch, so it "restored" the
+        # stub: every later test in the process that reached urlopen got a
+        # 429. The one-process run hid it, because test_bridge, the file that
+        # notices, sorts first; a worker process ran test_bridge after it.
+        real = self.mod.urllib.request.urlopen
         self.mod.urllib.request.urlopen = refuse
-        self.addCleanup(setattr, self.mod.urllib.request, "urlopen",
-                        __import__("urllib.request").request.urlopen)
+        self.addCleanup(setattr, self.mod.urllib.request, "urlopen", real)
         posted = self.mod.Slack("x", "C1").post("hi")
         self.assertEqual((posted["ok"], posted["error"], posted["retry_after"]),
                          (False, "ratelimited", "12"))
