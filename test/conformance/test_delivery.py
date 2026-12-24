@@ -83,12 +83,10 @@ class ExactlyOnceTest(HostCase):
         # must find it.
         room = self.opened()
         bob = self.host("bob", room)
-        before = bob.alive_mark()
         runs = bob.start("Stop")
         self.say(room, "in the gap", "--to", "bob")
         for run in runs:
             run.finish()
-        bob.settled(before)
         text = self.wake_of(bob)
         self.assertIn("in the gap", text)
         self.assertNotIn("in the gap", bob.turn())
