@@ -91,12 +91,17 @@ class RegisterTest(Case):
 
     @proves("SETUP-003")
     def test_no_claude_on_path_the_installer_prints_the_command(self):
-        # `setup` itself does not print it: SETUP-003b, test_questionable.py.
         no_claude(self)
         done = self.run_program([self.checkout_file("install.sh"), self.project()])
         self.assertEqual(done.code, 0, done)
         self.assertRegex(done.both, r"claude mcp add --scope local \S+")
         self.assertEqual(self.tool_calls("claude"), [])
+
+    @proves("SETUP-003b")
+    def test_no_claude_on_path_setup_prints_the_command_too(self):
+        no_claude(self)
+        said = self.ok("setup", self.room())
+        self.assertRegex(said.both, r"claude mcp add --scope local \S+")
 
 
 def no_claude(case):

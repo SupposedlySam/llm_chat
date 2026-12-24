@@ -10,7 +10,6 @@ cases assert the promise.
 """
 import json
 import os
-import shutil
 import signal
 import stat
 import sys
@@ -452,25 +451,3 @@ class HubBridgeGapTest(HubCase):
         self.reopened(hub, self.bridged(hub))
         self.start_hub(self.a)
         self.carried(hub)
-
-
-# ── setup and upkeep: docs and behavior disagree, not settled ────────────────
-#
-# Each case asserts what the docs promise and is an expected failure: the
-# behavior differs today (docs/behaviors.md, Findings, "Setup and upkeep").
-# Settling one, in the docs or the product, turns its case into an
-# unexpected success, which fails the suite until the row is updated.
-
-class SetupGapTest(Case):
-    @unittest.expectedFailure
-    @proves("SETUP-003b")
-    def test_setup_without_claude_prints_the_command_to_register(self):
-        # README "Your first conversation": "If `claude` is on the PATH, it
-        # also registers the MCP server for that repo; otherwise it prints
-        # the command to do it by hand." install.sh prints it (SETUP-003);
-        # setup keeps only the installer's first line.
-        self.assertIsNone(shutil.which("claude", path="/usr/bin:/bin"),
-                          "a real `claude` in /usr/bin or /bin: cannot run here")
-        os.remove(os.path.join(self.sandbox, "stubs", "claude"))
-        said = self.ok("setup", self.room())
-        self.assertRegex(said.both, r"claude mcp add --scope local \S+")

@@ -50,7 +50,7 @@ class SetupTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.project = self.tmp.name
         os.environ["CLAUDE_PROJECT_DIR"] = self.project
-        cli.install_hook = Recorder("added llm_chat hooks")
+        cli.install_hook = Recorder(("added llm_chat hooks", ""))
         cli.start_server = Recorder()
 
     def tearDown(self):
@@ -100,6 +100,13 @@ class SetupTest(unittest.TestCase):
             self.assertIn(verb + " room", text)
         self.assertIn("NEW session", text,
                       "must not promise the current session picks the hook up")
+
+    def test_it_prints_what_the_installer_asks_of_the_user(self):
+        """Setup kept only the installer's first line, so the command to
+        register the MCP server by hand was lost, and so was every warning."""
+        cli.server_up = Recorder(True)
+        cli.install_hook = Recorder(("added", "register by hand:\n  acme command"))
+        self.assertIn("register by hand:\n  acme command", self.setup())
 
     def test_running_it_inside_the_checkout_is_refused(self):
         """Identity is per calling project. Two agents set up here would share
@@ -314,7 +321,8 @@ class InstallHookTest(unittest.TestCase):
                     stderr = ""
                 return Result
         cli.subprocess = Fake
-        self.assertEqual(cli.install_hook("/tmp/x"), "added llm_chat hooks")
+        self.assertEqual(cli.install_hook("/tmp/x"),
+                         ("added llm_chat hooks", ""))
 
     def test_silent_success_still_reports_something(self):
         class Fake:
@@ -326,7 +334,20 @@ class InstallHookTest(unittest.TestCase):
                     stderr = ""
                 return Result
         cli.subprocess = Fake
-        self.assertEqual(cli.install_hook("/tmp/x"), "registered")
+        self.assertEqual(cli.install_hook("/tmp/x"), ("registered", ""))
+
+    def test_what_the_installer_asks_of_the_user_is_kept(self):
+        class Fake:
+            @staticmethod
+            def run(argv, **kw):
+                class Result:
+                    returncode = 0
+                    stdout = "added llm_chat hooks\n"
+                    stderr = "WARNING: no skill\n  copy it by hand\n"
+                return Result
+        cli.subprocess = Fake
+        self.assertEqual(cli.install_hook("/tmp/x")[1],
+                         "WARNING: no skill\n  copy it by hand")
 
 
 class ReloadTest(unittest.TestCase):

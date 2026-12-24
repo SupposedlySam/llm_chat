@@ -441,9 +441,9 @@ class GitignoreTest(ShellTestCase):
         """The protection being declined is real, so the operator has to be
         choosing an unignored state rather than stumbling into one."""
         done = self.run_script(INSTALL, self.repo, "--no-gitignore")
-        self.assertIn("NOT IGNORED", done.stdout)
-        self.assertIn(".llm_chat/", done.stdout)
-        self.assertIn(".git/info/exclude", done.stdout,
+        self.assertIn("NOT IGNORED", done.stderr)
+        self.assertIn(".llm_chat/", done.stderr)
+        self.assertIn(".git/info/exclude", done.stderr,
                       "must name the place that prevents a commit without "
                       "telling the whole repo about one developer's tools")
 
@@ -452,7 +452,7 @@ class GitignoreTest(ShellTestCase):
         kind that gets ignored when there is."""
         self.exclude(".llm_chat/", ".claude/settings.local.json")
         done = self.run_script(INSTALL, self.repo, "--no-gitignore")
-        self.assertNotIn("NOT IGNORED", done.stdout)
+        self.assertNotIn("NOT IGNORED", done.stderr)
 
     def test_COULD_NOT_TELL_IS_NOT_NOT_IGNORED(self):
         """#34 from #learnings: a check that fails safe collides its safe
@@ -463,14 +463,14 @@ class GitignoreTest(ShellTestCase):
         plain = os.path.join(self.tmp.name, "not-a-repo")
         os.makedirs(plain)
         done = self.run_script(INSTALL, plain)
-        self.assertIn("could not ask git", done.stdout)
-        self.assertIn("safe direction", done.stdout)
+        self.assertIn("could not ask git", done.stderr)
+        self.assertIn("safe direction", done.stderr)
 
     def test_a_real_repo_says_nothing_of_the_sort(self):
         """Paired. The note must not fire where git answered fine, or it is
         noise on every install and stops being read."""
         done = self.run_script(INSTALL, self.repo)
-        self.assertNotIn("could not ask git", done.stdout)
+        self.assertNotIn("could not ask git", done.stderr)
 
     def test_an_unknown_option_is_refused_rather_than_taken_as_the_target(self):
         """Otherwise a typo'd flag installs into a directory named after it."""

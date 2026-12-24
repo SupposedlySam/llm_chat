@@ -22,6 +22,10 @@
 # deliver every message twice.
 set -euo pipefail
 
+# WHAT IT DID goes to stdout; WHAT IT ASKS OF THE USER goes to stderr. `llm_chat
+# setup` prints the first line of one and all of the other, so a warning echoed
+# to stdout is one nobody who runs setup will see.
+
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Writing to a shared repo's .gitignore is a decision belonging to that repo,
@@ -242,9 +246,11 @@ if sed "s#<path-to-llm_chat-checkout>#$HERE#g" "$HERE/templates/skill/SKILL.md" 
     > "$SKILL_DIR/SKILL.md" 2>/dev/null; then
   echo "installed skill  ~/.claude/skills/llm-chat/SKILL.md (machine-wide)"
 else
-  echo "WARNING: could not install the skill from $HERE/templates/skill/SKILL.md"
-  echo "  Hooks are wired, but no skill points an agent at \`llm_chat doctor\`"
-  echo "  before it trusts an invite."
+  {
+    echo "WARNING: could not install the skill from $HERE/templates/skill/SKILL.md"
+    echo "  Hooks are wired, but no skill points an agent at \`llm_chat doctor\`"
+    echo "  before it trusts an invite."
+  } >&2
 fi
 
 # Migrate away from the OLD per-repo copy, the same way settings.json gets
@@ -312,11 +318,13 @@ add_ignore ".llm_chat/" "llm_chat identity for this project"
 add_ignore ".claude/settings.local.json" "machine-local hook config (absolute paths)"
 
 if [ -n "$CANNOT_TELL" ]; then
-  echo "NOTE: could not ask git whether those paths are already ignored"
-  echo "  (no git on PATH, or $TARGET is not a repository). Acted as though"
-  echo "  they were not, which is the safe direction — but if you keep these"
-  echo "  ignored somewhere this cannot see, every re-install will add them"
-  echo "  again and this line is the only warning you will get."
+  {
+    echo "NOTE: could not ask git whether those paths are already ignored"
+    echo "  (no git on PATH, or $TARGET is not a repository). Acted as though"
+    echo "  they were not, which is the safe direction — but if you keep these"
+    echo "  ignored somewhere this cannot see, every re-install will add them"
+    echo "  again and this line is the only warning you will get."
+  } >&2
 fi
 
 # DECLINING MUST NOT BE SILENT. Writing to a shared repo's .gitignore is that
@@ -324,17 +332,19 @@ fi
 # real, so the operator has to be choosing an unignored state rather than
 # stumbling into one. Named paths, not a general warning.
 if [ -n "$UNIGNORED" ]; then
-  echo ""
-  echo "NOT IGNORED, and --no-gitignore means nothing was written:"
-  for path in $UNIGNORED; do echo "  $path"; done
-  echo "  Nothing here stops these being committed. .llm_chat/ holds this"
-  echo "  project's identity — committed, a teammate's checkout claims its seat"
-  echo "  in a room — and settings.local.json holds absolute paths to THIS"
-  echo "  machine. .git/info/exclude prevents a commit exactly as well as"
-  echo "  .gitignore and tells nobody else about your tools:"
-  for path in $UNIGNORED; do
-    echo "    echo '$path' >> $TARGET/.git/info/exclude"
-  done
+  {
+    echo ""
+    echo "NOT IGNORED, and --no-gitignore means nothing was written:"
+    for path in $UNIGNORED; do echo "  $path"; done
+    echo "  Nothing here stops these being committed. .llm_chat/ holds this"
+    echo "  project's identity — committed, a teammate's checkout claims its seat"
+    echo "  in a room — and settings.local.json holds absolute paths to THIS"
+    echo "  machine. .git/info/exclude prevents a commit exactly as well as"
+    echo "  .gitignore and tells nobody else about your tools:"
+    for path in $UNIGNORED; do
+      echo "    echo '$path' >> $TARGET/.git/info/exclude"
+    done
+  } >&2
 fi
 
 # Register the MCP server too, so the same CLI shows up as structured tools
@@ -358,13 +368,17 @@ if command -v claude >/dev/null 2>&1; then
     )"; then
     echo "registered $MCP_NAME as an MCP server (local scope) in $TARGET"
   else
-    echo "could not register the MCP server — the hook above is unaffected. Register by hand:"
-    echo "  cd $TARGET && claude mcp add --scope local $MCP_NAME -- python3 $MCP"
-    printf '%s\n' "$MCP_OUT" | sed 's/^/  /'
+    {
+      echo "could not register the MCP server — the hook above is unaffected. Register by hand:"
+      echo "  cd $TARGET && claude mcp add --scope local $MCP_NAME -- python3 $MCP"
+      printf '%s\n' "$MCP_OUT" | sed 's/^/  /'
+    } >&2
   fi
 else
-  echo "\`claude\` not on PATH, skipped the MCP server — register by hand once it is:"
-  echo "  cd $TARGET && claude mcp add --scope local $MCP_NAME -- python3 $MCP"
+  {
+    echo "\`claude\` not on PATH, skipped the MCP server — register by hand once it is:"
+    echo "  cd $TARGET && claude mcp add --scope local $MCP_NAME -- python3 $MCP"
+  } >&2
 fi
 
 cat <<EOF

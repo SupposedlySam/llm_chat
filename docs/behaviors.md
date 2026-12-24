@@ -44,7 +44,7 @@ refers to an llms.txt section.
 | SETUP-001b | `setup` starts the server if none runs. Split from SETUP-001: the suite replaces the server with a fake on a free port and never starts one, so this binding promise is not judged from outside. SETUP-006b judges a setup that cannot start one. | README "Your first conversation" | not yet covered |
 | SETUP-002 | Wiring adds the hooks to `.claude/settings.local.json` and adds `.llm_chat/` and that file to the repo's `.gitignore`. `install.sh <repo> --no-gitignore` skips the `.gitignore`. | README "Your first conversation" | covered |
 | SETUP-003 | When `claude` is on PATH, setup registers the MCP server for the repo with `claude mcp add --scope local`. When it is not, `install.sh` prints the command to run. | README "Your first conversation" | covered |
-| SETUP-003b | When `claude` is not on PATH, `setup` itself prints the `claude mcp add` command to run. Split from SETUP-003: setup prints only the installer's first line, so the command is lost. See [Findings](#setup-and-upkeep). | README "Your first conversation" | questionable |
+| SETUP-003b | When `claude` is not on PATH, `setup` itself prints the `claude mcp add` command to run, with anything else its installer asks of the user. | README "Your first conversation" | covered |
 | SETUP-004 | Setup inside the llm_chat checkout is refused unless `--in-checkout` is passed. | llms.txt §1, §8 "Workspaces and data"; `setup --help` | covered |
 | SETUP-005 | `setup`, `join` and `doctor` print `THIS SESSION CANNOT BE WOKEN HERE` when the session was started outside the repo. | README "Your first conversation"; llms.txt §1 | covered |
 | SETUP-006 | Setup needs a Dart SDK of exactly 3.13.2. It looks in `$DART_SDK`, then `~/.dvm/darts/3.13.2`, then every Flutter SDK under `~/fvm/versions/`, and refuses any other version. It checks that the workers were really built, because `zonai compile` can print errors and still exit 0. This server's toolchain: judged by the in-process tests (`test/test_dart_sdk.py`, `test/test_setup.py`). | README "Requirements", "Install", "When something is wrong" | implementation |
@@ -470,14 +470,3 @@ BRIEF-001b was questionable because the docs disagreed: README said "Anyone in t
 replace it", llms.txt said "anyone can write one", and `briefing` checked no membership, so a
 name that was never in the room could replace the rules every joiner is shown. It now refuses a
 non-member, as `topic`, `close` and `delete` do, and all four share one check.
-
-### Setup and upkeep
-
-- **SETUP-003b.** README "Your first conversation" says setup registers the MCP server when
-  `claude` is on the `PATH`, "otherwise it prints the command to do it by hand". `install.sh`
-  prints it, but `setup` keeps only the installer's first line, so a user who ran `setup` never
-  sees the command. To reproduce: start a server on a free port, make a temporary project, and
-  run `llm_chat --server http://localhost:<port> setup acme-room --as acme` from it with a `PATH`
-  that holds no `claude` (and a temporary `HOME`). The output names no `claude mcp add --scope
-  local` command. `SetupGapTest` in `test/conformance/test_questionable.py` asserts the promise as
-  an expected failure.

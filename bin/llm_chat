@@ -7560,7 +7560,8 @@ QUIET_SECONDS = int(os.environ.get("LLM_CHAT_QUIET_SECONDS") or 3600)
 
 
 def last_activity(server, project=None):
-    """(when, what) for the most recent sign of life, or None for CANNOT TELL.
+    """(when, what) for the most recent sign of life; (None, why) for CANNOT
+    TELL, where `why` finishes the sentence "quiet for: CANNOT TELL — ".
 
     NOT A TIMER, AND THAT IS THE DESIGN. A debounce that resets on each message
     is usually written as a countdown some process holds, which means the
@@ -7587,17 +7588,18 @@ def last_activity(server, project=None):
     THIS checkout and no others. That is a real gap and is reported as one
     rather than smoothed over — see `quiet_for`.
 
-    None means CANNOT TELL, and callers must treat it as "not quiet". A server
+    A `when` of None means CANNOT TELL, and callers must treat it as "not
+    quiet", whichever reason came with it. A server
     that cannot be reached would otherwise read as an hour of perfect silence,
     which is the exact inversion this whole session has been fixing: absence
     reported as a clean bill of health.
     """
-    newest = None
+    newest = (None, "nothing has happened here yet")
     try:
         latest, _ = listed(server, "messages", limit=1, order_by=[
             {"column": "created_at", "direction": "desc"}])
     except SystemExit:
-        return None                 # could not look; NOT "nothing happened"
+        return None, "the server did not answer"    # NOT "nothing happened"
     for m in latest:
         at = (m.get("created_at") or 0) / 1000.0
         if at:
@@ -7608,7 +7610,7 @@ def last_activity(server, project=None):
         at = os.path.getmtime(mark)
     except OSError:
         at = None                   # this project has no agent wired in
-    if at and (newest is None or at > newest[0]):
+    if at and (newest[0] is None or at > newest[0]):
         newest = (at, "an agent running a tool")
     return newest
 
@@ -7641,15 +7643,14 @@ def activity_blind_spots(project=None):
 
 
 def quiet_for(server, project=None):
-    """(seconds, what_was_last) since anything happened, or None.
+    """(seconds, what_was_last) since anything happened, or (None, why).
 
     None is CANNOT TELL and is never quiet enough for anything. A caller that
     treats it as a long silence has inverted the check.
     """
-    found = last_activity(server, project)
-    if found is None:
-        return None
-    when, what = found
+    when, what = last_activity(server, project)
+    if when is None:
+        return None, what
     return max(0, int(now_ms() / 1000.0 - when)), what
 
 
@@ -7765,14 +7766,13 @@ def run_maintenance(server, project=None, force=False):
     queued = [t for t in read_maintenance(project) if not t.get("done")]
     if not queued:
         return []
-    quiet = quiet_for(server, project)
+    seconds, why = quiet_for(server, project)
     if not force:
-        if quiet is None:
+        if seconds is None:
             # CANNOT TELL is not permission. A server that cannot be reached
             # would otherwise look like an hour of perfect silence.
-            return ["maintenance: cannot tell how quiet it is — not running "
-                    "anything"]
-        seconds, what = quiet
+            return ["maintenance: cannot tell how quiet it is (%s) — not "
+                    "running anything" % why]
         if seconds < QUIET_SECONDS:
             return []               # silent: this is the ordinary case
     # THE SAME PRECONDITION AS describe_quiet, at the OTHER site computing
@@ -7829,12 +7829,10 @@ def _run_queued(server, project, queued):
 
 def describe_quiet(server, project=None):
     """One line about how long it has been quiet, for a person reading."""
-    quiet = quiet_for(server, project)
-    if quiet is None:
-        return ("quiet for: CANNOT TELL — the server did not answer. That is "
-                "not silence,\n  and nothing deferred will run on the "
-                "strength of it.")
-    seconds, what = quiet
+    seconds, what = quiet_for(server, project)
+    if seconds is None:
+        return ("quiet for: CANNOT TELL — %s. That is not silence,\n  and "
+                "nothing deferred will run on the strength of it." % what)
     ready = "yes" if seconds >= QUIET_SECONDS else (
         "not yet, %dm to go" % ((QUIET_SECONDS - seconds + 59) // 60))
     lines = ["quiet for: %dm (last thing that happened: %s)" % (seconds // 60,
@@ -10309,15 +10307,19 @@ def stale_server_advice():
             f"    {ROOT}/bin/llm_chat restart-server")
 
 
-def install_hook(project) -> str:
-    """Register the delivery hook in the calling repo, not in this one."""
+def install_hook(project):
+    """Register the delivery hook in the calling repo, not in this one.
+
+    (what it did, what it asks of the user). The installer keeps the two on
+    stdout and stderr, so nothing here has to know its messages.
+    """
     done = subprocess.run([os.path.join(ROOT, "install.sh"), project],
                           cwd=ROOT, capture_output=True, text=True, timeout=120)
     if done.returncode != 0:
         raise SystemExit("could not register the delivery hook:\n"
                          + (done.stderr or done.stdout).strip()[:800])
     first = [ln for ln in done.stdout.splitlines() if ln.strip()]
-    return first[0] if first else "registered"
+    return first[0] if first else "registered", done.stderr.strip()
 
 
 def do_setup(server, channel, identity, topic, max_messages, in_checkout=False):
@@ -10351,7 +10353,10 @@ def do_setup(server, channel, identity, topic, max_messages, in_checkout=False):
         start_server(server)
         print("server: up")
 
-    print(f"hook:   {install_hook(project)} in {project}")
+    did, asked = install_hook(project)
+    print(f"hook:   {did} in {project}")
+    if asked:
+        print("\n" + asked + "\n")
 
     do_join(server, channel, identity, topic, max_messages, announce=False)
     remember(channel, identity, server)

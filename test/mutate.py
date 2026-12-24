@@ -3119,7 +3119,7 @@ MUTATIONS = [
     ("a server that cannot be reached is NOT an hour of silence",
      "bin/llm_chat",
      "    except SystemExit:\n"
-     "        return None                 # could not look; NOT \"nothing "
+     "        return None, \"the server did not answer\"    # NOT \"nothing "
      "happened\"",
      "    except SystemExit:\n        latest = []",
      "an unreachable server reads as perfect quiet, so deferred work runs in "
@@ -3208,11 +3208,11 @@ MUTATIONS = [
     # was never measured, only the crash. Granting the permission instead
     # states the same consequence and leaves the program able to run.
     ("CANNOT TELL is not permission to run", "bin/llm_chat",
-     "        if quiet is None:\n"
+     "        if seconds is None:\n"
      "            # CANNOT TELL is not permission. A server that cannot be "
      "reached",
-     "        if quiet is None:\n"
-     "            quiet = (QUIET_SECONDS, 'assumed')\n"
+     "        if seconds is None:\n"
+     "            seconds = QUIET_SECONDS\n"
      "        if False:\n"
      "            # CANNOT TELL is not permission. A server that cannot be "
      "reached",
@@ -3220,13 +3220,25 @@ MUTATIONS = [
      "long enough' and starts a database rewrite while agents are working"),
 
     ("an agent running a tool counts as activity", "bin/llm_chat",
-     "    if at and (newest is None or at > newest[0]):\n"
+     "    if at and (newest[0] is None or at > newest[0]):\n"
      '        newest = (at, "an agent running a tool")',
      "    if False:\n"
      '        newest = (at, "an agent running a tool")',
      "'no messages' is taken for 'nobody working', so a database rewrite "
      "starts under an agent an hour deep in a silent task — the exact "
      "interruption the queue exists to avoid"),
+
+    ("setup prints what its installer asks of the user", "bin/llm_chat",
+     "    if asked:\n        print(",
+     "    if False:\n        print(",
+     "without `claude` on the PATH a new user is never shown the command that "
+     "registers the MCP server, and every installer warning is lost"),
+
+    ("the installer asks on stderr, where setup looks", "install.sh",
+     '    echo "  cd $TARGET && claude mcp add --scope local $MCP_NAME -- python3 $MCP"\n  } >&2\n',
+     '    echo "  cd $TARGET && claude mcp add --scope local $MCP_NAME -- python3 $MCP"\n  }\n',
+     "a warning the installer prints among what it did is one setup drops, so "
+     "a new user is not shown how to register the MCP server"),
 
     ("the queue holds NAMES, never commands", "bin/llm_chat",
      "        if task not in MAINTENANCE:",
@@ -6382,7 +6394,9 @@ NOT_SWEPT = {
                               "silent when broken: the result is a shorter "
                               "list, not an error",
     "bin/llm_chat:do_reopen": "SHOULD BE SWEPT — the cap refusal is easy to lose",
-    "bin/llm_chat:install_hook": "SHOULD BE SWEPT — failure reporting only",
+    "bin/llm_chat:install_hook": "asserted directly: a failing installer is "
+        "reported, its first line is the summary, silence still reports "
+        "something, and what it asks of the user comes back whole",
     "bin/llm_chat:main": "dispatch only; every subcommand asserted directly",
     "bin/llm-chat-deliver:mark_fired": "SHOULD BE SWEPT — best-effort by design, "
                                        "but its silence on failure is load-bearing",

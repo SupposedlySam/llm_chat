@@ -112,14 +112,14 @@ class QuietTest(unittest.TestCase):
             raise SystemExit("no llm_chat server")
         cli.call = dead
         self.assertIsNone(
-            self.quiet(),
+            self.quiet()[0],
             "a failed message lookup fell through to the tool mark and "
             "reported a number, which is 'could not look' read as activity")
 
     def test_an_empty_server_with_no_agent_is_CANNOT_TELL_too(self):
         """Nothing has ever happened, so there is no last-activity to measure
         from. That is not an hour of quiet either."""
-        self.assertIsNone(self.quiet())
+        self.assertIsNone(self.quiet()[0])
 
     def test_a_message_with_no_timestamp_does_not_count_as_now(self):
         self.fake.message("room", 1, "someone", "hi", created_at=0)
@@ -257,6 +257,15 @@ class ReportingTest(unittest.TestCase):
         text = cli.describe_quiet("http://127.0.0.1:1", self.project)
         self.assertIn("CANNOT TELL", text)
         self.assertIn("not silence", text)
+        self.assertIn("did not answer", text)
+
+    def test_a_server_with_nothing_on_it_is_not_called_unreachable(self):
+        """It answered, with no messages. "Did not answer" sends somebody to
+        restart a server that is fine."""
+        text = cli.describe_quiet("http://127.0.0.1:1", self.project)
+        self.assertIn("CANNOT TELL", text)
+        self.assertNotIn("did not answer", text)
+        self.assertIn("nothing has happened", text)
 
     def test_THE_NUMBER_SAYS_WHAT_IT_COULD_NOT_SEE(self):
         """An absent PostToolUse mark means "no agent is wired into this

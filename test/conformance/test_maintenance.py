@@ -96,3 +96,10 @@ class MaintenanceTest(Case):
         listing = self.ok("maintenance", "list").out
         self.assertEqual(self.queued(listing), ["vacuum"])
         self.assertNotRegex(listing, r"tried \d+m ago")
+
+
+class EmptyServerTest(Case):
+    @proves("MAINT-001")
+    def test_a_server_with_no_messages_is_not_called_unreachable(self):
+        listing = self.ok("maintenance", "list")
+        self.assertNotIn("did not answer", listing.both)
