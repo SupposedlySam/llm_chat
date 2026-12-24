@@ -6,6 +6,7 @@ what reaches the fake inbox, what the hook printed, and the documented files.
 docs/delivery-model.md is the state model these cases walk.
 """
 import glob
+import json
 import os
 import shutil
 import socket
@@ -13,7 +14,7 @@ import tempfile
 import threading
 
 from .harness import proves
-from .host import DEADLINE, HostCase, wait_until
+from .host import DEADLINE, HostCase, _environment, wait_until
 
 
 class InboxWakeTest(HostCase):
@@ -195,6 +196,197 @@ class UndeliveredTest(HostCase):
         self.assertIn("UNDELIVERED WAKES", doctor.both)
         self.assertIn(os.path.join(bob.state_dir(), "wake.undelivered"),
                       doctor.both)
+
+
+class RetryWakeTest(HostCase):
+    """A wake no turn followed (wake-retry, 2026-12-23: a session deaf for 57
+    minutes). The listener stays up after it posts and judges the post; on a
+    miss it listens again and posts the text again after each gap in
+    LLM_CHAT_WAKE_RETRY_GAPS, then saves it to wake.undelivered and keeps
+    listening. The grace is cut to one or two seconds here, so a post is
+    judged at two or four seconds (grace + margin)."""
+
+    rows_judged = ("WAKE-001", "WAKE-004", "WAKE-004c", "WAKE-005")
+    LONG = 20.0
+
+    def retrying(self, room, gaps, grace="1", **kw):
+        env = {"LLM_CHAT_REWAKE_GRACE_SEC": grace,
+               "LLM_CHAT_WAKE_RETRY_GAPS": gaps}
+        env.update(kw.pop("env", {}))
+        return self.host("bob", room, env=env, **kw)
+
+    def missed(self, bob):
+        return json.loads(bob.record("wake.missed") or "{}")
+
+    @proves("WAKE-004c", "WAKE-005")
+    def test_a_wake_no_turn_followed_is_posted_again_then_saved(self):
+        room = self.opened()
+        bob = self.retrying(room, "0,3")
+        pid = bob.armed()
+        self.say(room, "are you there", "--to", "bob")
+        posts = bob.inbox.wait_posts(3, self.LONG)
+        self.assertEqual(len(posts), 3, (bob.inbox.texts(),
+                                         bob.record("wake.exit")))
+        first, second, third = bob.inbox.texts()
+        for text in (first, second, third):
+            self.assertIn("are you there", text)
+        self.assertNotIn("Sent again", first)
+        self.assertIn("(try 2 of 3)", second)
+        self.assertIn("(try 3 of 3)", third)
+        self.assertIn("may repeat an earlier wake", third)
+        # The gaps grow: the second try waits out its three seconds.
+        self.assertGreaterEqual(posts[2]["at"] - posts[1]["at"], 2.5)
+        # Every try came from the one listener, which is still up.
+        self.assertEqual({p["pid"] for p in posts if p["pid"]} - {pid}, set())
+        saved = wait_until(lambda: self.missed(bob).get("gave_up"), self.LONG)
+        self.assertTrue(saved, bob.record("wake.missed"))
+        record = self.missed(bob)
+        self.assertEqual(record.get("tries"), 3, record)
+        self.assertEqual(record.get("max_tries"), 3, record)
+        self.assertEqual(record.get("listening"), pid, record)
+        self.assertIn("are you there", bob.record("wake.undelivered") or "")
+        self.assertIsNone(bob.record("wake.posted"))
+        self.assertTrue(bob.running(pid), "the listener did not stay up")
+        self.assertEqual(bob.listener_pid(), pid)
+        self.assertEqual(bob.ok("pending", room).json.get("pending"), 0)
+        doctor = bob.cli("doctor").both
+        self.assertIn("posted 3 of 3 times", doctor)
+        self.assertIn("holding the message for approval", doctor)
+        self.assertIn("A listener is up (pid %d)" % pid, doctor)
+        self.assertNotIn("dropped", doctor.lower())
+        # The tries are bounded: no fourth post.
+        self.assertEqual(len(bob.inbox.wait_posts(4, 3.0)), 3)
+        # And it still listens: a new message is posted once.
+        self.say(room, "one more", "--to", "bob")
+        self.assertIn("one more", self.wake_of(bob, 4))
+
+    @proves("WAKE-004c")
+    def test_a_message_in_a_gap_is_posted_at_once_and_carries_the_retry(self):
+        room = self.opened()
+        bob = self.retrying(room, "30")
+        bob.armed()
+        self.say(room, "first one", "--to", "bob")
+        self.wake_of(bob)
+        judged = wait_until(lambda: self.missed(bob).get("next_at"),
+                            self.LONG)
+        self.assertTrue(judged, bob.record("wake.missed"))
+        self.say(room, "second one", "--to", "bob")
+        text = self.wake_of(bob, 2)
+        self.assertIn("second one", text)
+        self.assertIn("first one", text)
+        self.assertIn("This also carries", text)
+        self.assertIn("(try 2 of 2)", text)
+
+    @proves("WAKE-004c")
+    def test_a_turn_in_a_gap_ends_the_tries_and_claims_nothing_it_did_not_hand(self):
+        room = self.opened()
+        bob = self.retrying(room, "30")
+        pid = bob.armed()
+        self.say(room, "before the turn", "--to", "bob")
+        self.wake_of(bob)
+        self.assertTrue(wait_until(lambda: self.missed(bob).get("next_at"),
+                                   self.LONG), bob.record("wake.missed"))
+        bob.tool_call()                  # a person typed: a turn ran a tool
+        self.say(room, "during the turn", "--to", "bob")
+        self.assertTrue(bob.gone(pid), "the listener outlived the landing")
+        self.assertIn("the wake landed", bob.record("wake.exit") or "")
+        self.assertEqual(len(bob.inbox.posts), 1, bob.inbox.texts())
+        self.assertIn("during the turn", bob.tool_call())
+        self.assertIsNone(bob.record("wake.undelivered"))
+
+    @proves("WAKE-004c", "WAKE-005")
+    def test_a_stop_in_a_gap_replaces_the_listener_and_parks_the_text(self):
+        room = self.opened()
+        bob = self.retrying(room, "30")
+        pid = bob.armed()
+        self.say(room, "left waiting", "--to", "bob")
+        self.wake_of(bob)
+        self.assertTrue(wait_until(lambda: self.missed(bob).get("next_at"),
+                                   self.LONG), bob.record("wake.missed"))
+        again = bob.armed()
+        self.assertNotEqual(again, pid)
+        self.assertTrue(bob.gone(pid), "the old listener was not replaced")
+        exits = bob.record("wake.exit") or ""
+        self.assertTrue("superseded" in exits or "newer waker" in exits, exits)
+        self.assertIn("left waiting", bob.record("wake.undelivered") or "")
+        self.assertIsNone(bob.record("wake.posted"))
+        self.assertEqual(len(bob.inbox.wait_posts(2, 3.0)), 1)
+
+    @proves("WAKE-004")
+    def test_a_session_gone_in_a_gap_ends_the_listener_and_parks_the_text(self):
+        room = self.opened()
+        # The gap is short: the end of a gap is a pass of the loop, and every
+        # pass looks for the session first.
+        bob = self.retrying(room, "5")
+        pid = bob.armed()
+        self.say(room, "nobody home", "--to", "bob")
+        self.wake_of(bob)
+        self.assertTrue(wait_until(lambda: self.missed(bob).get("next_at"),
+                                   self.LONG), bob.record("wake.missed"))
+        bob.inbox.close()
+        self.assertTrue(bob.gone(pid, self.LONG), "the listener outlived "
+                        "its session")
+        self.assertIn("orphaned", bob.record("wake.exit") or "")
+        self.assertIn("nobody home", bob.record("wake.undelivered") or "")
+        self.assertTrue(self.missed(bob).get("gave_up"), self.missed(bob))
+
+    @proves("WAKE-001", "WAKE-004c")
+    def test_an_exit_2_wake_no_turn_followed_is_saved_by_its_watcher(self):
+        room = self.opened()
+        bob = self.retrying(room, "0,3", inbox=False)
+        runs = bob.start("Stop")
+        self.assertTrue(bob.settled(), bob.record("wake.exit"))
+        self.say(room, "via exit two", "--to", "bob")
+        run = runs[0].finish(DEADLINE)
+        self.assertEqual(run.code, 2, run)
+        saved = wait_until(lambda: bob.record("wake.undelivered"), self.LONG)
+        self.assertIn("via exit two", saved or "")
+        record = self.missed(bob)
+        self.assertTrue(record.get("gave_up"), record)
+        self.assertEqual(record.get("tries"), 1, record)
+        self.assertIsNone(record.get("listening"), record)
+        self.assertIsNone(bob.record("wake.posted"))
+
+    def poster_while_judging(self, env):
+        room = self.opened()
+        bob = self.retrying(room, "", grace="2", env=env)
+        pid = bob.armed()
+        self.say(room, "judge me", "--to", "bob")
+        self.wake_of(bob)
+        post = bob.inbox.posts[0]
+        self.assertEqual(post["pid"], pid, "another process made the post")
+        self.assertIsNone(self.missed(bob).get("requested_at"))
+        self.assertTrue(bob.running(pid), "the poster left before judging")
+        return _environment(pid)
+
+    @proves("WAKE-005")
+    def test_the_listener_that_posted_stays_alive_while_it_is_judged(self):
+        environment = self.poster_while_judging({"CLAUDE_PID": "4242"})
+        self.assertIn("CLAUDE_PID=4242 ", environment + " ")
+
+    @proves("WAKE-005")
+    def test_a_poster_never_invents_a_claude_pid(self):
+        environment = self.poster_while_judging({})
+        self.assertNotIn("CLAUDE_PID=", environment)
+
+    @proves("WAKE-001")
+    def test_a_message_while_judging_waits_and_is_posted_without_a_ring(self):
+        room = self.opened()
+        bob = self.retrying(room, "", grace="2")
+        pid = bob.armed()
+        self.say(room, "first", "--to", "bob")
+        self.wake_of(bob)
+        self.say(room, "second", "--to", "bob")
+        doctor = bob.cli("doctor").both
+        self.assertIn("waiting for a turn to follow it (healthy)", doctor)
+        self.assertIn("last heartbeat", doctor)
+        self.assertEqual(len(bob.inbox.posts), 1, "a ring was acted on "
+                         "while judging")
+        text = self.wake_of(bob, 2)
+        self.assertIn("second", text)
+        posts = bob.inbox.posts
+        self.assertGreaterEqual(posts[1]["at"] - posts[0]["at"], 3.5)
+        self.assertTrue(bob.running(pid))
 
 
 class TwoSessionsTest(HostCase):

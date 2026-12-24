@@ -72,7 +72,9 @@ import secrets
 import shutil
 import signal
 import socket
+import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -123,6 +125,26 @@ def wait_until(predicate, deadline=DEADLINE, what="a condition"):
 
 # ── the inbox ───────────────────────────────────────────────────────────────
 
+def peer_pid(conn):
+    """The pid of the process at the other end of a Unix socket, or None.
+
+    What a host asks of a post it holds for approval: the poster must still
+    be running when it looks. LOCAL_PEERPID on macOS, SO_PEERCRED on Linux.
+    """
+    try:
+        if sys.platform == "darwin":
+            # SOL_LOCAL is 0 and LOCAL_PEERPID 2 in <sys/un.h>.
+            raw = conn.getsockopt(0, 2, struct.calcsize("i"))
+            return struct.unpack("i", raw)[0] or None
+        if hasattr(socket, "SO_PEERCRED"):
+            raw = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                  struct.calcsize("3i"))
+            return struct.unpack("3i", raw)[0] or None
+    except OSError:
+        pass
+    return None
+
+
 class FakeInbox:
     """The session's inbox socket, at a path short enough for sun_path.
 
@@ -144,7 +166,7 @@ class FakeInbox:
         self.token, self.mode = token, mode
         self.dir = tempfile.mkdtemp(dir="/tmp", prefix="lci")
         self.path = os.path.join(self.dir, "inbox.sock")
-        self.posts = []        # {"auth": {...}, "user": {...}, "token_ok": bool}
+        self.posts = []        # {"auth", "user", "token_ok", "pid", "at"}
         self.dropped = []      # raw bytes a "peek" inbox closed on unread
         self.probes = 0        # connections that sent nothing
         self.unstalled = threading.Event()
@@ -166,6 +188,7 @@ class FakeInbox:
 
     def _serve(self, conn):
         conn.settimeout(5)
+        pid = peer_pid(conn)
         try:
             if self.mode in ("peek", "stall"):
                 self._peek(conn)
@@ -181,7 +204,7 @@ class FakeInbox:
                 if not chunk:
                     break
                 raw += chunk
-            self._record(raw)
+            self._record(raw, pid)
         finally:
             conn.close()
 
@@ -203,7 +226,7 @@ class FakeInbox:
                 self.probes += 1
             self.cond.notify_all()
 
-    def _record(self, raw):
+    def _record(self, raw, pid=None):
         with self.cond:
             if not raw.strip():
                 self.probes += 1
@@ -213,7 +236,8 @@ class FakeInbox:
                 auth = next((ln for ln in lines if ln.get("type") == "auth"), {})
                 user = next((ln for ln in lines if ln.get("type") == "user"), {})
                 self.posts.append({"auth": auth, "user": user,
-                                   "token_ok": auth.get("token") == self.token})
+                                   "token_ok": auth.get("token") == self.token,
+                                   "pid": pid, "at": time.monotonic()})
             self.cond.notify_all()
 
     def texts(self):

@@ -540,6 +540,28 @@ class MissedWakeNoticeTest(HookTestCase):
         _, out = self.run_hook()
         self.assertIn("not evidence", out)
 
+    def test_it_says_WHERE_TO_LOOK_and_never_dropped(self):
+        """No turn followed; the host may be holding it for approval (the
+        case measured on 2026-12-23). The listener cannot know it was
+        dropped, so it never says so."""
+        self.missed()
+        _, out = self.run_hook()
+        self.assertIn("No turn followed it", out)
+        self.assertIn("holding the message for", out)
+        self.assertNotIn("dropped", out.lower())
+
+    def test_it_says_the_TRIES_and_that_the_listener_is_up(self):
+        self.missed(tries=3, max_tries=3, gave_up=True, listening=os.getpid())
+        _, out = self.run_hook()
+        self.assertIn("posted 3 of 3 times; no more tries", out)
+        self.assertIn("A listener is up (pid %d)" % os.getpid(), out)
+
+    def test_tries_LEFT_and_a_GONE_listener_are_said_as_they_are(self):
+        self.missed(tries=1, max_tries=3, gave_up=False, listening=2 ** 22 + 7)
+        _, out = self.run_hook()
+        self.assertIn("posted 1 of 3 times so far", out)
+        self.assertNotIn("A listener is up", out)
+
     def test_it_is_said_ONCE(self):
         """A line on every tool call is read for a day and filtered out for
         good — and this is a warning it would be expensive to stop believing."""

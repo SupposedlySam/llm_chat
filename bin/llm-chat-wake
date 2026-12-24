@@ -198,6 +198,8 @@ WAKE_VIA_ENV = "LLM_CHAT_WAKE_VIA"
 INBOX_MODE = "--inbox"
 UNDELIVERED_PATH = os.path.join(WAKE_DIR, "wake.undelivered")
 INBOX_LOG_PATH = os.path.join(STATE, "wake-inbox.log")
+# The session's transcript, handed from the hook to the detached listener.
+TRANSCRIPT_ENV = "LLM_CHAT_TRANSCRIPT_PATH"
 
 
 def inbound_settings(project=None, home=None):
@@ -272,9 +274,16 @@ def post_to_inbox(path, token, text):
     """Deliver `text` into the session as one message. True if it was sent.
 
     The auth line goes first and always: optional on macOS and Linux, required
-    on Windows, and on macOS it is how the inbox tells that a process which
-    has ALREADY EXITED was the session's own child — which a detached listener
-    that posts and leaves always is.
+    on Windows, and on macOS it is how the inbox tells the session's own child
+    from a stranger.
+
+    THE PROCESS THAT POSTS STAYS ALIVE until its wake is judged. A host that
+    holds a post for approval looks the sender's pid up AFTER the post: it is
+    let in when that pid is still running and descends from the session, or
+    is reparented to init with the CLAUDE_PID it inherited. The listener used
+    to post and exit within a second, so the pid was gone before anyone could
+    look. Now it stays (`listen`, `Wakes`), and CLAUDE_PID is never set or
+    rewritten here: it is passed on exactly as inherited, or left absent.
     """
     lines = (json.dumps({"type": "auth", "token": token}) + "\n"
              + json.dumps({"type": "user",
@@ -302,19 +311,28 @@ def post_to_inbox(path, token, text):
         conn.close()
 
 
-def start_inbox_listener():
+def start_inbox_listener(transcript=None):
     """Hand listening to a detached process and return its pid, or None.
 
     Its output goes to a file, never to this hook's stdout or stderr: holding
     those is exactly what kept a headless session from starting (#39).
+
+    `transcript` is the hook payload's transcript_path, passed on so the
+    listener can tell that a turn took its wake before it posts the wake
+    again (`turn_took_it`). Everything else in the environment is inherited
+    as it is.
     """
+    env = dict(os.environ)
+    env.pop(TRANSCRIPT_ENV, None)
+    if transcript:
+        env[TRANSCRIPT_ENV] = str(transcript)
     try:
         os.makedirs(STATE, exist_ok=True)
         with open(INBOX_LOG_PATH, "ab") as log:
             child = subprocess.Popen(
                 [sys.executable, os.path.abspath(__file__), INBOX_MODE],
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                start_new_session=True)
+                start_new_session=True, env=env)
         return child.pid
     except Exception:
         return None
@@ -1198,58 +1216,344 @@ AUTO_RELOAD_PATH = os.path.join(STATE, "wake-by-reload")
 WATCH_MARGIN = max(0, min(20, REWAKE_GRACE))
 
 
+# HOW LONG A POSTED WAKE IS JUDGED: from the post, the grace window plus the
+# margin, the same 110 s the exit-2 path's watcher sleeps.
+JUDGE_AFTER = REWAKE_GRACE + WATCH_MARGIN
+
+# THE RETRIES OF A WAKE NO TURN FOLLOWED: how long after each miss the text is
+# posted again. Two by default, at the miss and ten minutes after that, so a
+# wake is posted at most three times. The main case is a HOLD: the host asked
+# the program running the session to approve the post and got no answer
+# (bypass sessions), and every repeat of a held post waits in that same queue,
+# so the bound is what keeps a held session from piling up copies.
+#
+# LLM_CHAT_WAKE_RETRY_GAPS overrides it, in seconds, comma separated; empty
+# means no retries. A value that does not parse is ignored.
+RETRY_GAPS_ENV = "LLM_CHAT_WAKE_RETRY_GAPS"
+RETRY_GAPS_DEFAULT = (0, 600)
+MAX_RETRIES = 5
+
+# A FAILED POST waits before the next one, longer each time. A post that
+# failed and whose text could not be saved claims nothing, so without this the
+# next pass finds the same messages and posts again at once, forever.
+POST_BACKOFF_SEC = (5, 15, 45, 135, 300)
+
+
+def retry_gaps(raw=None):
+    """The retry schedule, from LLM_CHAT_WAKE_RETRY_GAPS or the default."""
+    if raw is None:
+        raw = os.environ.get(RETRY_GAPS_ENV)
+    if raw is None:
+        return RETRY_GAPS_DEFAULT
+    raw = raw.strip()
+    if not raw:
+        return ()
+    try:
+        gaps = tuple(max(0, int(part)) for part in raw.split(","))
+    except ValueError:
+        return RETRY_GAPS_DEFAULT
+    return gaps[:MAX_RETRIES]
+
+
 def announce(blocks, box=None, settle=None):
-    """Claim the rewake, arm the watcher, then wake, then `settle`: claim
-    what was handed over. In that order.
+    """Hand `blocks` to the session, then `settle`: claim what was handed
+    over. In that order.
 
-    A FUNCTION SO THE ORDER CAN BE ASSERTED. These three lines used to sit
-    inline in main()'s loop, where the only way to exercise them was to run
-    the whole loop — so every test called the parts directly, and all of them
-    passed with the watcher's call site deleted. The mutation for it survived
-    a sweep, which is how this got noticed.
+    A FUNCTION SO THE ORDER CAN BE ASSERTED. These lines used to sit inline in
+    main()'s loop, where the only way to exercise them was to run the whole
+    loop, and a mutation deleting the watcher's call site survived a sweep.
 
-    The order is the content: `note_rewake` writes the note, the watcher reads
-    that note to know which request it is waiting on, and `wake` never
-    returns.
+    WITHOUT AN INBOX it writes the rewake note, keeps the text in wake.posted,
+    arms the watcher and exits 2: the watcher reads the note to know which
+    request it is waiting on, and on a miss moves the kept text to
+    wake.undelivered. Kept BEFORE the exit, because the claim follows it, and
+    a wake the host never acted on used to take the only copy with it.
+
+    WITH ONE it posts once (`post_wake`) and returns what happened. Judging
+    and retrying belong to the listener that called it (`Wakes`).
     """
     settle = settle or (lambda: None)
-    note_rewake()
+    text = wake_text(blocks)
     if box is None:
+        note_rewake()
+        keep_posted(text)
         watch_for_a_missed_wake()
         wake(blocks, settle)  # exits 2
         return 2              # never reached unless `wake` stops exiting
-    # THROUGH THE INBOX, and the inbox has no acknowledgement. So the text is
-    # written to wake.posted BEFORE the post and the watcher armed after it:
-    # the watcher reads the note to know which request it is waiting on, and
-    # if no turn follows it moves this text to wake.undelivered (WAKE-004c).
-    # The claim after the post is what makes that file the only copy.
-    text = wake_text(blocks)
-    keep_posted(text)
-    watch_for_a_missed_wake()
+    return post_wake(text, box, settle)[1]
+
+
+POSTED = "posted"     # the inbox took it
+SAVED = "saved"       # the post failed; the text is in wake.undelivered
+WAITING = "waiting"   # the post failed and nothing could save it: unclaimed
+
+
+def post_wake(text, box, settle, replaces=None):
+    """Post `text` to the inbox and claim what it carries: (at, outcome).
+
+    The text is written to wake.posted BEFORE the post. The inbox has no
+    acknowledgement, and the claim after the post makes that file the only
+    copy until the listener judges whether a turn followed (WAKE-004c).
+    `replaces` names the request whose text this one carries again, so
+    keeping it does not park the copy it replaces.
+
+    A POST THAT FAILED is a hand-over to a file instead: the text goes where
+    `doctor` points, and THEN the messages are claimed. NOT SAVED IS NOT
+    HANDED OVER: with no post and no file nobody holds the text, so nothing
+    is claimed and the next tool call delivers it.
+    """
+    at = note_rewake()
+    keep_posted(text, replaces=replaces)
     if post_to_inbox(box[0], box[1], text):
         settle()
-        # ACCEPTED, NOT LANDED. The host taking the post says nothing about a
-        # turn starting; this said "(healthy)" and was read as proof while the
-        # watcher had already recorded that no turn followed.
-        record_exit("posted the wake to the session's inbox — whether a turn "
-                    "followed is checked %ds later" % (REWAKE_GRACE
-                                                       + WATCH_MARGIN))
-        return 0
-    # A POST THAT FAILED is a hand-over to a file instead: the text goes where
-    # `doctor` points, and THEN the messages are claimed, so a later pass does
-    # not hand them over a second time. The watcher armed above still records
-    # the miss if no turn follows.
-    #
-    # NOT SAVED IS NOT HANDED OVER. With no post and no file nobody holds the
-    # text, so nothing is claimed and the next tool call delivers it.
+        return at, POSTED
+    # No post, so no request: a later Stop must not read this note as a wake
+    # it answered.
+    drop_rewake(at)
     if resolve_posted(landed=False) or park(text):
         settle()
-        record_exit("COULD NOT POST to the session's inbox; the messages "
-                    "are in %s" % UNDELIVERED_PATH)
-    else:
-        record_exit("COULD NOT POST to the session's inbox, or save the "
-                    "text; the messages are still waiting")
-    return 0
+        return at, SAVED
+    return at, WAITING
+
+
+def drop_rewake(at):
+    """Remove the rewake note if it is still the one for `at`."""
+    try:
+        with open(REWAKE_PATH) as f:
+            if abs(float((json.load(f) or {}).get("at") or 0) - at) > 0.5:
+                return
+        os.remove(REWAKE_PATH)
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+
+
+def ago(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 90:
+        return "%d s" % seconds
+    return "%d min" % round(seconds / 60.0)
+
+
+def retry_head(since, try_no, max_tries, with_new):
+    """The line above a wake posted again. It says plainly that it may repeat
+    one: a long turn that has run no tool yet looks exactly like a miss."""
+    if with_new:
+        return ("This also carries the messages of a wake posted %s ago that "
+                "no turn followed (try %d of %d). If you already saw them, "
+                "this may repeat an earlier wake: skip what you have read."
+                % (ago(since), try_no, max_tries))
+    return ("Sent again: no turn followed the wake posted %s ago (try %d of "
+            "%d). If you already saw these messages, this may repeat an "
+            "earlier wake: skip what you have read."
+            % (ago(since), try_no, max_tries))
+
+
+class Wakes:
+    """What one inbox listener does with the wakes it posts.
+
+    THE LISTENER STAYS ALIVE AFTER IT POSTS. It used to exit at once, and
+    then two things went wrong when no turn followed (2026-12-23, a session
+    deaf for 57 minutes): the wake was never posted again, and nothing
+    listened until a person typed, because only a turn end arms a listener.
+    A host holding the post for approval also looks the sender's pid up after
+    the post, and found it gone.
+
+    So after a post the listener JUDGES it (L6 in docs/delivery-model.md):
+    until the post plus JUDGE_AFTER it acts on no ring, because a turn may be
+    running and the delivery hook owns the messages then. It then asks
+    `judge`. A landing ends the listener, and the turn's Stop arms the next
+    one. A miss puts it back to listening (L4), with the text posted again
+    after each gap in `retry_gaps`. A ring during a gap posts at once, and
+    the pending text rides along as the next try. When the tries run out the
+    text goes to wake.undelivered, and listening goes on. One chain of tries
+    per listener: after giving up, later wakes are posted once each.
+    """
+
+    def __init__(self, box, gaps=None, clock=None):
+        self.box = box
+        self.gaps = retry_gaps() if gaps is None else tuple(gaps)
+        self.retries = len(self.gaps)   # left, for this listener's life
+        self.clock = clock or time.time
+        self.at = None          # the request whose text wake.posted holds
+        self.first_at = None    # when its chain's first post went out
+        self.blocks = []        # the messages that text carries
+        self.tries = 0          # posts in the chain so far
+        self.deadline = None    # judging until; None when not judging
+        self.next_at = None     # when the next try is due
+        self.not_before = 0.0   # a failed post holds posting until then
+        self.failures = 0
+
+    @property
+    def max_tries(self):
+        return 1 + len(self.gaps)
+
+    def judging(self):
+        return self.deadline is not None
+
+    def holding(self):
+        """True while a ring must wait: judging, or backing off a failure."""
+        now = self.clock()
+        return ((self.deadline is not None and now < self.deadline)
+                or now < self.not_before)
+
+    def due(self):
+        """Is a try due now, with nothing new to carry?"""
+        now = self.clock()
+        return (self.next_at is not None and self.deadline is None
+                and now >= self.next_at and now >= self.not_before)
+
+    def timeout(self, cap):
+        """How long the wait may block before this has something to do."""
+        now = self.clock()
+        ends = [now + cap]
+        if self.deadline is not None:
+            ends.append(self.deadline)
+        elif self.next_at is not None:
+            ends.append(max(self.next_at, self.not_before))
+        if self.not_before > now:
+            ends.append(self.not_before)
+        return max(0.0, min(ends) - now)
+
+    def check(self):
+        """Judge the wake being judged, when it is time. A reason to stop
+        listening, or None to go on."""
+        if self.deadline is None:
+            return None
+        if self.clock() < self.deadline and not tool_ran_since(self.at):
+            return None
+        self.deadline = None
+        verdict = judge(self.at)
+        if verdict != MISSED:
+            return STOP_REASONS[verdict]
+        self.missed()
+        return None
+
+    def missed(self):
+        """No turn followed the wake for self.at."""
+        took = turn_took_it(self.at)
+        if self.retries > 0 and not took:
+            gap = self.gaps[len(self.gaps) - self.retries]
+            self.next_at = self.clock() + gap
+            record_missed(self.at, tries=self.tries, max_tries=self.max_tries,
+                          gave_up=False, next_at=self.next_at, parked=False)
+            return
+        self.give_up(took)
+
+    def give_up(self, took=False):
+        """No more tries: the text goes to wake.undelivered, listening goes on."""
+        at, tries = self.at, self.tries
+        self.retries = 0
+        self.reset()
+        if at is None:
+            return
+        parked = resolve_posted(landed=False, at=at)
+        record_missed(at, tries=tries, max_tries=self.max_tries, gave_up=True,
+                      next_at=None, parked=parked, transcript=took,
+                      reload=True)
+
+    def reset(self):
+        self.at = self.first_at = self.deadline = self.next_at = None
+        self.blocks = []
+        self.tries = 0
+
+    def post(self, blocks, settle):
+        """Post new messages, the pending text, or both, and start judging.
+        A reason to stop listening, or None to go on."""
+        repeat = []
+        if self.at is not None and self.deadline is None:
+            # IN A GAP. Look for a turn once more before posting again: one
+            # that has run a tool since is the landing, and one the
+            # transcript shows taking the wake is reason enough not to repeat.
+            if tool_ran_since(self.at):
+                return STOP_REASONS[judge(self.at)]
+            took = turn_took_it(self.at)
+            if took or self.retries <= 0:
+                self.give_up(took)
+            elif read_posted(self.at) is None:
+                self.reset()       # settled by somebody else: nothing to repeat
+            else:
+                repeat = self.blocks
+        if not blocks and not repeat:
+            settle()
+            return None
+        if repeat:
+            head = retry_head(self.clock() - self.first_at, self.tries + 1,
+                              self.max_tries, bool(blocks))
+            text = head + "\n\n" + wake_text(list(blocks) + list(repeat))
+        else:
+            text = wake_text(blocks)
+        replaces = self.at if repeat else None
+        at, outcome = post_wake(text, self.box, settle, replaces=replaces)
+        if outcome == POSTED:
+            self.failures = 0
+            self.not_before = 0.0
+            if repeat:
+                self.tries += 1
+                self.retries -= 1
+            else:
+                self.tries = 1
+                self.first_at = at
+            self.blocks = list(blocks) + list(repeat)
+            self.at = at
+            self.deadline = at + JUDGE_AFTER
+            self.next_at = None
+            return None
+        # A FAILED POST, a try or not, is handled like any other: its text,
+        # the repeat included, is in wake.undelivered, or still waiting
+        # unclaimed. The chain ends either way, and listening goes on.
+        if repeat:
+            self.retries = 0
+        self.reset()
+        self.failures += 1
+        wait = POST_BACKOFF_SEC[min(self.failures, len(POST_BACKOFF_SEC)) - 1]
+        self.not_before = self.clock() + wait
+        log_inbox("could not post to the session's inbox (%s); the next post "
+                  "waits %d s" % ("the messages are in %s" % UNDELIVERED_PATH
+                                  if outcome == SAVED else
+                                  "nor save the text: still unclaimed", wait))
+        return None
+
+    def close(self, session_gone=False):
+        """Stopping for good: a text in a gap is parked, not left behind.
+        While judging it is left for the turn's Stop to settle, unless the
+        session is gone and no Stop will come."""
+        if self.at is not None and (self.deadline is None or session_gone):
+            self.give_up()
+
+
+def log_inbox(line):
+    """A line in wake-inbox.log, the detached listener's own output file."""
+    print("%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), line), flush=True)
+
+
+def read_posted(at):
+    """The text wake.posted holds for the request `at`, or None."""
+    try:
+        with open(POSTED_PATH) as f:
+            posted = json.load(f) or {}
+        if abs(float(posted.get("at") or 0) - at) > 0.5:
+            return None
+        return posted.get("text") or None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def turn_took_it(at):
+    """Did the session's transcript change after the post at `at`?
+
+    FOR NOT POSTING AGAIN, AND NOTHING ELSE. A turn that took the wake and
+    has run no tool yet looks exactly like a miss, and a transcript written
+    after the post is the cheapest sign of it. It is not a landing receipt:
+    the text is still parked when the chain ends. A missing or unreadable
+    path is no evidence.
+    """
+    path = os.environ.get(TRANSCRIPT_ENV)
+    if not path:
+        return False
+    try:
+        return os.path.getmtime(path) > at
+    except OSError:
+        return False
 
 
 def private_file(path, mode):
@@ -1271,15 +1575,20 @@ def park(text):
         return False
 
 
-def keep_posted(text):
+def keep_posted(text, replaces=None):
     """Write wake.posted for the rewake note just written. A wake.posted left
     by an EARLIER request is parked first: nothing ever proved it landed, and
-    replacing it would delete the only copy of its messages."""
+    replacing it would delete the only copy of its messages.
+
+    Unless this text carries it again: `replaces` names that request, and its
+    copy is dropped rather than parked, because the new one holds it."""
     try:
         with open(REWAKE_PATH) as f:
             at = float((json.load(f) or {}).get("at") or 0)
     except (OSError, ValueError, TypeError):
         at = time.time()
+    if replaces is not None:
+        resolve_posted(landed=True, at=replaces)
     resolve_posted(landed=False, unless_at=at)
     try:
         os.makedirs(os.path.dirname(POSTED_PATH), exist_ok=True)
@@ -1397,16 +1706,39 @@ def tool_ran_since(at):
         return False
 
 
+TAKEN = "taken"       # a turn end or a session start consumed the note
+NEWER = "newer"       # a newer request replaced it
+LANDED = "landed"     # a tool ran after it: a turn is running
+MISSED = "missed"     # none of those: no turn followed
+STOP_REASONS = {
+    TAKEN: "a turn end or a session start took the wake; the listener it "
+           "starts takes over (healthy)",
+    NEWER: "a newer wake request replaced this one (healthy)",
+    LANDED: "the wake landed: a tool ran after it; the turn's end arms the "
+            "next listener (healthy)",
+}
+
+
 def watch(at):
-    """Wait out the grace window, then record whether the wake landed."""
-    time.sleep(REWAKE_GRACE + WATCH_MARGIN)
+    """Wait out the grace window, then record whether the wake landed. The
+    exit-2 path's watcher: the inbox listener judges its own posts."""
+    time.sleep(JUDGE_AFTER)
+    if judge(at) != MISSED:
+        return 0
+    record_missed(at, parked=resolve_posted(landed=False, at=at), reload=True)
+    return 0
+
+
+def judge(at):
+    """Did a turn follow the wake requested at `at`? TAKEN, NEWER, LANDED or
+    MISSED. A landing is recorded here; a miss is the caller's to record."""
     try:
         with open(REWAKE_PATH) as f:
             pending = json.load(f) or {}
     except (OSError, ValueError):
-        return 0                     # consumed: a turn happened. Nothing owed.
+        return TAKEN                 # consumed: a turn happened. Nothing owed.
     if abs(float(pending.get("at") or 0) - at) > 0.5:
-        return 0                     # a NEWER request; this one was answered
+        return NEWER                 # a NEWER request; this one was answered
     # AN UNCONSUMED NOTE IS NOT YET A MISSED WAKE. `wake_landing` only runs
     # when a turn ENDS, so a turn that started on this rewake and is still
     # running at grace+margin leaves the note exactly where a wake that never
@@ -1432,14 +1764,29 @@ def watch(at):
             os.remove(REWAKE_PATH)
         except OSError:
             pass
-        return 0
-    # NO TURN FOLLOWED, so a wake posted to the inbox did not land, and its
-    # messages are already claimed. Its text goes to wake.undelivered, and the
-    # record says so, so the next tool call names the file (WAKE-004c).
+        return LANDED
+    return MISSED
+
+
+def record_missed(at, parked, tries=1, max_tries=1, gave_up=True,
+                  next_at=None, transcript=False, reload=False):
+    """Write wake.missed: NO TURN FOLLOWED the wake requested at `at`.
+
+    The next tool call speaks it and `doctor` reports it. `tries` is how many
+    times the text was posted, `gave_up` whether more are coming, and
+    `listening` the pid that is still listening (None from the exit-2
+    watcher, which listens to nothing). `parked` says the text went to
+    wake.undelivered (WAKE-004c).
+    """
+    inbox_listener = sys.argv[1:2] == [INBOX_MODE]
     record = {"at": int(time.time()), "requested_at": int(at),
-              "acted": False,
-              "parked": resolve_posted(landed=False, at=at)}
-    if os.path.isfile(AUTO_RELOAD_PATH):
+              "acted": False, "parked": bool(parked),
+              "tries": tries, "max_tries": max_tries, "gave_up": gave_up,
+              "next_at": int(next_at) if next_at is not None else None,
+              "listening": os.getpid() if inbox_listener else None}
+    if transcript:
+        record["transcript_changed"] = True
+    if reload and os.path.isfile(AUTO_RELOAD_PATH):
         # Opt-in, per project, and off unless somebody turned it on. The CLI
         # owns every refusal — not a VSCode host, more than one live session
         # in this project, SessionStart never observed firing — so this asks
@@ -1461,18 +1808,20 @@ def watch(at):
         os.replace(tmp, MISSED_PATH)
     except OSError:
         pass
-    return 0
 
 
 def note_rewake():
+    """Write wake.rewake for a request made now, and return its time."""
+    at = time.time()
     try:
         os.makedirs(os.path.dirname(REWAKE_PATH), exist_ok=True)
         tmp = own_tmp(REWAKE_PATH)
         with open(tmp, "w") as f:
-            json.dump({"at": time.time(), "pid": os.getpid()}, f)
+            json.dump({"at": at, "pid": os.getpid()}, f)
         os.replace(tmp, REWAKE_PATH)
     except OSError:
         pass
+    return at
 
 
 def wake_landing(event="unknown"):
@@ -1594,6 +1943,7 @@ def main() -> int:
     # diagnostic that cannot separate its own two callers cannot diagnose them.
     event = "unknown"
     source = None
+    transcript = None
     try:
         payload = json.loads(sys.stdin.read() or "{}") or {}
         event = payload.get("hook_event_name") or "unknown"
@@ -1603,6 +1953,7 @@ def main() -> int:
         #   hook_event_name:"SessionStart", source:n, ..., matchQuery:n
         # so it is `source`, and it is the same value the matcher filters on.
         source = payload.get("source")
+        transcript = payload.get("transcript_path")
     except Exception:
         pass
 
@@ -1696,7 +2047,7 @@ def main() -> int:
         return 0  # exit before touching the network
 
     if box is not None:
-        pid = start_inbox_listener()
+        pid = start_inbox_listener(transcript)
         if pid:
             record_exit("handed listening to the inbox listener (pid %d) "
                         "(healthy)" % pid)
@@ -1733,6 +2084,9 @@ def listen(rooms, box):
     # missed between "I looked" and "I started listening".
     bells = open_doorbells(rooms)
 
+    # With an inbox, this process posts, judges, retries and goes on
+    # listening (`Wakes`). Without one it exits 2 at its first wake.
+    wakes = Wakes(box) if box is not None else None
     synced = False
     checked_once = False
     while True:
@@ -1744,6 +2098,8 @@ def listen(rooms, box):
             record_exit("superseded by a newer waker (healthy)")
             return 0
         if inbox_orphaned(box) if box else orphaned():
+            if wakes is not None:
+                wakes.close(session_gone=True)   # its text goes where doctor looks
             record_exit("orphaned — the session that armed it is gone")
             return 0
 
@@ -1756,17 +2112,35 @@ def listen(rooms, box):
             synced = True
             sync_broadcasts()
 
+        # JUDGE A POSTED WAKE when its time is up, or as soon as a tool has
+        # run since it. A landing ends this listener: the turn's Stop arms
+        # the next one.
+        if wakes is not None:
+            reason = wakes.check()
+            if reason:
+                record_exit(reason)
+                return 0
+        # WHILE JUDGING, OR BACKING OFF A FAILED POST, a ring waits: a turn
+        # may be running, and the delivery hook owns the messages then. The
+        # pass at the end of the wait posts whatever is waiting, rung or not.
+        if wakes is not None and wakes.holding():
+            woken, due = [], False
+        else:
+            woken = None
+            due = wakes is not None and wakes.due()
+
         # Broadcast rooms are no longer skipped wholesale. Their DEFAULT is
         # still to wake nobody — that is what makes them safe to put every
         # agent in — but a message addressed to you specifically has to be
         # able to reach you even there, or the one note that genuinely needs
         # an answer is the one thing the room cannot deliver.
-        woken = []
-        for channel, entry in joined_rooms().items():
-            info = addressed(channel, entry)
-            if info is not None:
-                woken.append((channel, entry, info))
-        if woken:
+        if woken is None:
+            woken = []
+            for channel, entry in joined_rooms().items():
+                info = addressed(channel, entry)
+                if info is not None:
+                    woken.append((channel, entry, info))
+        if woken or due:
             # THE HAND-OVER LOCK, from the peek to the claim and never across
             # the wait below: the delivery hook tries it once per tool call and
             # skips while it is held, so holding it while idle would silence
@@ -1783,14 +2157,20 @@ def listen(rooms, box):
                                               waiting)
                         blocks.append(header + "\n" + "\n".join(
                             f"  {ln}" for ln in body.splitlines()))
-                if blocks:
-                    if box is None:
-                        record_exit("woke the session (healthy)")
-                    # Claims the rewake and arms the watcher, then exits 2 —
-                    # or, with an inbox, posts and returns — and claims what
-                    # it handed over only after that.
+                if wakes is None and blocks:
+                    record_exit("woke the session (healthy)")
+                    # Claims the rewake and arms the watcher, then exits 2,
+                    # and claims what it handed over only after that.
                     return announce(blocks, box, lambda: settle(handed))
-                settle(handed)       # only retries of an earlier hand-over
+                if wakes is not None and (blocks or due):
+                    # Posts, claims what it handed over after the post, and
+                    # starts judging. Comes back to listen.
+                    reason = wakes.post(blocks, lambda: settle(handed))
+                    if reason:
+                        record_exit(reason)
+                        return 0
+                else:
+                    settle(handed)   # only retries of an earlier hand-over
         # THE POLL IS GONE. This blocks on the doorbell at zero cost — no
         # request, no CPU — and returns the instant somebody rings. The
         # timeout is a heartbeat so supersession and orphaning get rechecked;
@@ -1822,8 +2202,14 @@ def listen(rooms, box):
         # this pass was polling is bound HERE, and the refresh it sent is then
         # heard with nothing left to bind, so waiting would hold a message
         # that is already waiting until the heartbeat.
+        #
+        # The wait is cut short when a posted wake is due to be judged, a
+        # try is due, or a failed post's wait ends.
+        def wait_sec():
+            return (wakes.timeout(HEARTBEAT_SEC) if wakes is not None
+                    else HEARTBEAT_SEC)
         if not reconcile_doorbells(joined_rooms(), bells):
-            while wait_for_ring(bells, HEARTBEAT_SEC) == REFRESH:
+            while wait_for_ring(bells, wait_sec()) == REFRESH:
                 if reconcile_doorbells(joined_rooms(), bells):
                     break
         # DEFERRED WORK GOES HERE AND NOWHERE ELSE. This is the only process
@@ -1839,6 +2225,8 @@ def listen(rooms, box):
         # The only real stop conditions: nothing can arrive any more, a newer
         # waker took over, or the session is gone.
         if not still_worth_listening(joined_rooms()):
+            if wakes is not None:
+                wakes.close()
             record_exit("every joined room is closed — nothing can arrive")
             return 0
 

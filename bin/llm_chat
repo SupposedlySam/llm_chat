@@ -7909,6 +7909,75 @@ def missed_since_the_last_wake(project, landed_at):
     return max(0, now_ms() // 1000 - int(at))
 
 
+def missed_wake_detail(project):
+    """The lines under "NEVER LANDED": the tries, where the text is, the
+    likely cause and whether anything is listening. [] with no record.
+
+    NEVER "DROPPED". The listener knows the inbox took the post and that no
+    turn followed; it does not know why. The case measured on 2026-12-23 was
+    a HOLD: the host asked the program running the session to approve the
+    post and nobody answered. So this says where to look, not what happened.
+    """
+    try:
+        with open(wake_file(project, "wake.missed")) as f:
+            record = json.load(f) or {}
+        if not isinstance(record, dict):
+            return []
+    except (OSError, ValueError, TypeError):
+        return []
+    lines = []
+    tries, most = record.get("tries"), record.get("max_tries")
+    if not isinstance(tries, int) or not isinstance(most, int):
+        lines.append("  It came from a listener that posts a wake once and "
+                     "does not try again.")
+    elif not record.get("gave_up"):
+        due = int(record.get("next_at") or 0) - now_ms() // 1000
+        lines.append("  It was posted %d of %d times so far; the next try is "
+                     "%s." % (tries, most, "due now" if due <= 0
+                              else "in %ds" % due))
+    else:
+        lines.append("  It was posted %d of %d times and no turn followed "
+                     "any of them; no more\n  tries are coming." % (tries, most))
+    if record.get("transcript_changed"):
+        lines.append("  The session's transcript changed after the post, so "
+                     "it was not posted again:\n  a turn may have taken it "
+                     "without running a tool.")
+    if record.get("parked"):
+        lines.append("  Its text is in %s."
+                     % wake_file(project, "wake.undelivered"))
+    lines.append("  The program running this session may be holding the "
+                 "message for approval:\n  look there.")
+    listening = record.get("listening")
+    if isinstance(listening, int) and pid_alive(listening):
+        lines.append("  A listener is up (pid %d), so a new message is still "
+                     "posted to this session." % listening)
+    elif isinstance(listening, int):
+        lines.append("  The listener that recorded it (pid %d) is gone."
+                     % listening)
+    return lines
+
+
+def judging_wake(project, pid):
+    """Seconds since the wake the live listener `pid` posted and is still
+    judging, or None. A listener in that state is healthy: it waits up to the
+    grace window for a turn before it looks again."""
+    try:
+        with open(wake_file(project, "wake.rewake")) as f:
+            note = json.load(f) or {}
+        if int(note.get("pid") or 0) != int(pid):
+            return None
+        at = int(float(note.get("at") or 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    try:
+        with open(wake_file(project, "wake.missed")) as f:
+            if int((json.load(f) or {}).get("requested_at") or 0) == at:
+                return None       # already judged: a miss, between tries
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return max(0, now_ms() // 1000 - at)
+
+
 def waiting_longer_than_the_last_wake(server, project, landed_at):
     """(seq, seconds_waiting) for a message that should have woken us since
     the last recorded landing, or None.
@@ -8262,7 +8331,8 @@ def report_undelivered(project):
     if not count:
         return
     print(f"\nUNDELIVERED WAKES: {count} — messages the listener read and "
-          f"could not post into\n  this session are saved in {path}.\n  "
+          f"could not hand to\n  this session (a post that failed, or one no "
+          f"turn followed) are saved in\n  {path}.\n  "
           "Read them there; delete the file once you have.")
 
 
@@ -8718,6 +8788,14 @@ def do_doctor(server):
                       "is going round\n  its loop and finding nothing — "
                       "which is different from not running."
                       % (beat, WAKER_HEARTBEAT_SEC))
+            judging = judging_wake(project, pid)
+            if judging is not None:
+                # THE LISTENER STAYS UP AFTER IT POSTS, and holds new messages
+                # until it has judged the post: a turn may be running, and the
+                # delivery hook owns the messages then.
+                print("  it posted a wake %ds ago and is waiting for a turn to "
+                      "follow it (healthy);\n  messages arriving meanwhile are "
+                      "posted when it has judged that one." % judging)
             # A LIVE WAKER WITH NO DOORBELL IS A FIVE-MINUTE WAKER. Every line
             # above said "listening" for weeks while most rooms here had no
             # bell at all — their socket path was over macOS's 103-byte limit
@@ -8786,13 +8864,16 @@ def do_doctor(server):
                     # the failure intact — which is the ordinary case, because
                     # the delivery hook fires on every tool call.
                     print("  BUT A WAKE WAS REQUESTED %dm AFTER THAT AND "
-                          "NEVER LANDED (%dm ago).\n  So the newer evidence "
-                          "says the wake path is NOT working, whatever the\n"
-                          "  line above says about earlier. Anything arriving "
-                          "now is arriving\n  because you ran a tool, and "
-                          "nothing will arrive while you are idle."
+                          "NEVER LANDED (%dm ago):\n  no turn followed it. So "
+                          "the newer evidence says the wake path is NOT\n  "
+                          "working, whatever the line above says about "
+                          "earlier. Until a turn follows\n  a wake, count on "
+                          "nothing reaching you while you are idle: what "
+                          "arrives\n  now arrives because you ran a tool."
                           % (max(0, (now_ms() // 1000 - missed
                                      - int(landed))) // 60, missed // 60))
+                    for line in missed_wake_detail(project):
+                        print(line)
                 stuck = waiting_longer_than_the_last_wake(server, project,
                                                           landed)
                 if stuck:
@@ -8805,6 +8886,12 @@ def do_doctor(server):
             else:
                 print("  BUT NO WAKE HAS EVER BEEN OBSERVED LANDING in this "
                       "checkout.")
+                missed = missed_since_the_last_wake(project, None)
+                if missed is not None:
+                    print("  A WAKE WAS REQUESTED AND NEVER LANDED (recorded "
+                          "%dm ago): no turn followed it." % (missed // 60))
+                    for line in missed_wake_detail(project):
+                        print(line)
                 if wake_host:
                     print(f"  host: {wake_host}")
                 print("  Either none has been needed yet, or this host does "
@@ -8837,6 +8924,8 @@ def do_doctor(server):
                           "followed it. A post the host accepted is\n  not a "
                           "turn. Anything arriving now arrives because you ran "
                           "a tool." % (missed // 60))
+                    for line in missed_wake_detail(project):
+                        print(line)
                 if reason.startswith("running"):
                     # It never recorded a REASON, so it did not choose to stop:
                     # something outside it ended the process. That is a

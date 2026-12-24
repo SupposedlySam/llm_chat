@@ -8,6 +8,7 @@ correcting the docs").
 The delivery section at the end holds gaps that were fixed in the product; its
 cases assert the promise, all but one that still pins a gap.
 """
+import json
 import signal
 import sys
 import unittest
@@ -162,11 +163,12 @@ class DeliveryGapTest(HostCase):
         # 2026-12-23). On macOS the client sees a clean EOF and counts the wake
         # as posted; the text it kept in wake.posted before posting is moved to
         # wake.undelivered when no turn follows within the grace window, cut
-        # here to one second.
+        # here to one second, with no retries. The listener stays up.
         room = self.opened()
         bob = self.host("bob", room, inbox_mode="peek",
-                        env={"LLM_CHAT_REWAKE_GRACE_SEC": "1"})
-        bob.armed()
+                        env={"LLM_CHAT_REWAKE_GRACE_SEC": "1",
+                             "LLM_CHAT_WAKE_RETRY_GAPS": ""})
+        pid = bob.armed()
         self.say(room, "into the void", "--to", "bob")
         dropped = bob.inbox.wait_dropped()
         self.assertEqual(len(dropped), 1, "the inbox never saw the post")
@@ -177,8 +179,11 @@ class DeliveryGapTest(HostCase):
                                 bob.record("wake.missed")))
         self.assertIsNone(bob.record("wake.posted"))
         self.assertEqual(bob.ok("pending", room).json.get("pending"), 0)
+        self.assertTrue(bob.running(pid), "the listener did not stay up")
         if sys.platform == "darwin":
-            self.assertIn("posted the wake", bob.record("wake.exit"))
+            missed = json.loads(bob.record("wake.missed") or "{}")
+            self.assertTrue(missed.get("gave_up"), missed)
+            self.assertEqual(missed.get("listening"), pid)
             self.assertIn("wake.undelivered", bob.tool_call())
 
     @proves("WAKE-004d")
@@ -190,21 +195,22 @@ class DeliveryGapTest(HostCase):
         # saved before any turn, so nothing is lost there.
         room = self.opened()
         bob = self.host("bob", room, inbox_mode="peek",
-                        env={"LLM_CHAT_REWAKE_GRACE_SEC": "4"})
-        bob.armed()
+                        env={"LLM_CHAT_REWAKE_GRACE_SEC": "4",
+                             "LLM_CHAT_WAKE_RETRY_GAPS": ""})
+        pid = bob.armed()
         self.say(room, "typed over", "--to", "bob")
         dropped = bob.inbox.wait_dropped()
         self.assertEqual(len(dropped), 1, "the inbox never saw the post")
-        finished = wait_until(lambda: "posted" in (bob.record("wake.exit") or "")
-                              or "COULD NOT POST" in (bob.record("wake.exit") or ""))
+        # The post has returned and the message is claimed: counted as posted
+        # (macOS) or saved (Linux), by the listener that is still up judging.
+        finished = wait_until(
+            lambda: bob.ok("pending", room).json.get("pending") == 0)
         self.assertTrue(finished, bob.record("wake.exit"))
-        watchers = bob.watchers()
-        self.assertTrue(watchers, "no watcher was armed for the wake")
+        self.assertTrue(bob.running(pid), "the listener did not stay up")
         bob.stop()                       # the other turn ends, inside the grace
-        self.assertTrue(all(bob.running(p) for p in watchers),
-                        "the turn did not end inside the grace window")
-        self.assertTrue(wait_until(lambda: not bob.watchers(), 12.0),
-                        "the watcher outlived its window")
+        self.assertIsNone(bob.record("wake.missed"),
+                          "the turn did not end inside the grace window")
+        self.assertTrue(bob.gone(pid), "the turn's listener did not replace it")
         self.assertIsNone(bob.record("wake.posted"))
         self.assertEqual(bob.ok("pending", room).json.get("pending"), 0)
         if sys.platform == "darwin":
@@ -237,26 +243,27 @@ class DeliveryGapTest(HostCase):
         self.assertNotIn("dup check", bob.tool_call())
 
     @proves("DELIV-001")
-    def test_the_tool_call_after_a_wake_delivers_while_its_watcher_runs(self):
-        # The missed-wake watcher outlives the listener by the grace window. It
-        # must not keep the hand-over lock: the next tool call takes it and
-        # delivers what came after the wake, and not the wake's own message.
+    def test_the_tool_call_after_a_wake_delivers_while_its_listener_judges(self):
+        # The listener stays up after it posts, judging whether a turn
+        # followed. It must not keep the hand-over lock, nor post what arrives
+        # meanwhile: the next tool call takes the lock and delivers what came
+        # after the wake, and not the wake's own message.
         room = self.opened()
         bob = self.host("bob", room)
-        bob.armed()
+        pid = bob.armed()
         self.say(room, "first", "--to", "bob")
         self.assertIn("first", self.wake_of(bob))
         self.assertTrue(wait_until(
-            lambda: "posted the wake" in (bob.record("wake.exit") or "")),
-            bob.record("wake.exit"))
-        watchers = bob.watchers()
-        self.assertTrue(watchers, "no watcher was armed for the wake")
+            lambda: bob.ok("pending", room).json.get("pending") == 0),
+            "the listener never claimed what it posted")
         self.say(room, "second", "--to", "bob")
+        self.assertTrue(bob.running(pid),
+                        "the listener ended before the tool call")
         context = bob.tool_call()
-        self.assertTrue(all(bob.running(p) for p in watchers),
-                        "the watcher ended before the tool call")
         self.assertIn("second", context)
         self.assertNotIn("first", context)
+        self.assertEqual(len(bob.inbox.posts), 1,
+                         "a message rung while judging was posted")
 
     @proves("DELIV-003e")
     def test_a_claim_the_hook_kills_after_its_cursor_landed_shows_it_once(self):

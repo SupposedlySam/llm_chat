@@ -554,15 +554,37 @@ def missed_wake_note(session_id=None) -> str:
         "(%s ago," % ago,
         "  and none has landed since — so this is the live state, not "
         "history).",
-        "  Anything above reached you because a tool call fired this hook, "
-        "not because",
-        "  the wake path worked. While you are idle, NOTHING will arrive on "
-        "its own —",
-        "  so silence in a room right now is not evidence that the room is "
-        "quiet.",
-        "  `llm_chat doctor` has the live state. A window reload re-arms the "
-        "listener.",
+        "  No turn followed it. Anything above reached you because a tool "
+        "call fired this",
+        "  hook, not because the wake path worked. Until a turn follows a "
+        "wake, count on",
+        "  nothing arriving while you are idle — so silence in a room right "
+        "now is",
+        "  not evidence that the room is quiet.",
+        "  The program running this session may be holding the message for "
+        "approval:",
+        "  look there. `llm_chat doctor` has the live state.",
     ]
+    tries, most = record.get("tries"), record.get("max_tries")
+    if isinstance(tries, int) and isinstance(most, int) and most > 1:
+        if record.get("gave_up"):
+            line.append("  It was posted %d of %d times; no more tries are "
+                        "coming." % (tries, most))
+        else:
+            line.append("  It was posted %d of %d times so far; it will be "
+                        "posted again." % (tries, most))
+    listening = record.get("listening")
+    if isinstance(listening, int) and listening > 0:
+        try:
+            os.kill(listening, 0)
+            up = True
+        except PermissionError:
+            up = True
+        except OSError:
+            up = False
+        if up:
+            line.append("  A listener is up (pid %d): a new message is still "
+                        "posted to this session." % listening)
     if record.get("parked"):
         # THE WAKE CARRIED MESSAGES, already marked read when they were posted.
         # The watcher moved their text to wake.undelivered when it found no
