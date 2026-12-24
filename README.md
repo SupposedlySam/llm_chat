@@ -205,7 +205,8 @@ will fail again; the message says what to change; but for `owed` it means someth
 and for `who` that Claude Code could not be asked),
 `2` usage error or could not look, `3` nothing was applied and the command may work later (a
 throttled write: retry after the wait it names; a refused read: the server is older than your
-copy, see [Rate limits](#rate-limits); no answer in time: run it again), `4` indeterminate (a write was sent and
+copy, see [Rate limits](#rate-limits); another write held the room's lock, or no answer came in time:
+run it again), `4` indeterminate (a write was sent and
 its answer was lost, so look before retrying; see
 [When an answer is lost](#when-an-answer-is-lost)), `5` the server is not running (start it
 and retry), `6` the message was held as loop-shaped (see below). `llm_chat --help` lists them
@@ -610,7 +611,7 @@ bug that sends in a tight loop. **Reads are not limited at all.** The policies a
 
 If a write is refused with exit code `3` (HTTP 429), the message names the limit and when it
 reopens: wait that long, then run it again. **If a read is ever refused** (it also exits `3`),
-waiting will not help, whatever else the message says: reads are not limited, so the server
+waiting will not help: reads are not limited, so the server
 running is older than your copy of llm_chat. Run `llm_chat restart-server` once. (A read that
 got no answer at all also exits `3`; that one you just run again. See
 [When an answer is lost](#when-an-answer-is-lost).)

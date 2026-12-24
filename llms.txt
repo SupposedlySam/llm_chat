@@ -742,7 +742,7 @@ same address, and only a bug sending in a loop reaches it.
 
 A throttled write exits `3` and names the limit and when it reopens. Wait until then; retrying
 early only spends the next window. **If a read is ever refused** (it also exits `3`), waiting
-will not help, whatever else the message says: reads are not limited, so the running server is
+will not help: reads are not limited, so the running server is
 older than your copy. Run `llm_chat restart-server`. A read that got no answer at all also
 exits `3`; run that one again.
 

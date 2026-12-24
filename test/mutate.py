@@ -2042,8 +2042,9 @@ MUTATIONS = [
      "    except Indeterminate as stop:\n"
      "        return _exit_with(stop, EXIT_THROTTLED)",
      "a half-created room tells the caller to retry, and a second `open` "
-     "succeeds while silently discarding the topic and briefing — so obeying "
-     "the advice is how you lose them. The two states have opposite remedies "
+     "keeps what the room already has, passing over any corrected topic or "
+     "briefing — so obeying the advice loses them. The two states have "
+     "opposite remedies "
      "and this is the line that keeps them apart"),
 
     ("argparse's own exit codes are not ours to rewrite", "bin/llm_chat",
@@ -3761,10 +3762,24 @@ MUTATIONS = [
      "the message for free (#24)"),
 
     ("the throttle advice travels WITH the error", "bin/llm_chat",
-     '    if res.get("advice"):\n        problem += "\\n" + res["advice"]',
+     '    if res.get("advice") and not throttled_read(res):\n'
+     '        problem += "\\n" + res["advice"]',
      "    if False:\n        problem += \"\\n\" + res[\"advice\"]",
      "a bare `HTTP 429 Rate limit exceeded` leaves a caller unable to tell "
      "whether the write landed — which is #27 exactly, a case where it had"),
+
+    ("a refused READ gets one remedy, not the wait advice too", "bin/llm_chat",
+     '    if res.get("advice") and not throttled_read(res):',
+     '    if res.get("advice"):',
+     "a read refused with 429 means the server is older than this copy, so "
+     "the message told the reader to restart it AND to wait — two remedies, "
+     "one of them wrong (EXIT-003b)"),
+
+    ("a refused read is told apart from a refused write", "bin/llm_chat",
+     '    return bool(bucket) and bucket.rsplit("/", 1)[-1] in READ_OPERATIONS',
+     "    return False",
+     "every refusal reads as a write's, so a read refused by an older server "
+     "is told to wait, which never helps, instead of to restart it"),
 
     ("removing NOTHING is not a failure", "bin/llm_chat",
      '        if "not found" in (res["error"] + body).lower():\n'

@@ -301,7 +301,7 @@ None of them is ever a traceback, and no write is sent twice by the command itse
 | EXIT-001 | A refusal exits 1 with nothing on stdout; the message says what to change. | llms.txt §8 "Exit codes" | covered |
 | EXIT-002 | A usage error exits 2 with nothing on stdout. `owed`'s could-not-look also exits 2, with its JSON object on stdout. | llms.txt §8 "Exit codes" | covered |
 | EXIT-003 | A throttled command (HTTP 429), write or read, exits 3 after its retries and applied nothing. So does a read that got no answer (READ-010). A command that already landed what it was for never exits 3 (WRITE-002, WRITE-003). | README "Rate limits", "When an answer is lost"; llms.txt §8 "Exit codes" | covered |
-| EXIT-003b | Each exit-3 case has one remedy. A throttled write: wait the time it names, then retry. A read refused with HTTP 429: reads are unlimited in this version, so the server is older than this copy, and the message names `restart-server`. A read that got no answer: run it again (READ-010). | README "Rate limits"; llms.txt §8 "Exit codes", "Rate limits" | covered |
+| EXIT-003b | Each exit-3 case has one remedy. A throttled write: wait the time it names, then retry. A read refused with HTTP 429: reads are unlimited in this version, so the server is older than this copy, and the message names `restart-server` and gives no wait advice. A read that got no answer: run it again (READ-010). | README "Rate limits"; llms.txt §8 "Exit codes", "Rate limits" | covered |
 | EXIT-004 | `open` that created the room but failed to write the membership exits 4 (indeterminate) and says `WAS CREATED`. `join` recovers. A write whose answer was lost also exits 4 (WRITE-001). | `--help` exit 4; llms.txt §8 "Exit codes" | covered |
 | EXIT-004b | After exit 4 the room exists with the topic and briefing the first `open` passed. A second `open` joins it and keeps them: it fills only a topic or briefing the room lacks (OPEN-004), and prints `NOTE: ... NOT applied` for one it already has. `join` is the advice. | `--help` exit 4; llms.txt §8 "Exit codes" | covered |
 | EXIT-005 | With nothing listening at the server URL, every room command exits 5 with nothing on stdout and says `no llm_chat server at <url>`. | README "Everyday commands"; llms.txt §8 "Exit codes" | covered |
@@ -353,8 +353,8 @@ what llm_chat does, and the tests in `DocumentedWordingTest` assert it, so the r
   closes on its next message. A plain `reopen` exits 1 and names the `--max-messages` to pass.
 - **EXIT-003b.** The exit-code table said to wait and retry after any 429, and "Rate limits"
   said waiting will not help a refused read. Reads are unlimited in this version, so a refused
-  read means an older server, and the remedy is `restart-server`. The message for a refused
-  read still also prints the generic wait advice; that is the product's wording, left as it is.
+  read means an older server, and the remedy is `restart-server`. Its message now gives only
+  that remedy.
 
 ### Delivery gaps
 

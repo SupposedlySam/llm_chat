@@ -77,6 +77,9 @@ class DocumentedWordingTest(Case):
         self.assertEqual(result.code, 3, result)
         self.assertIn("restart-server", result.err)
         self.assertIn("older than this copy", result.err)
+        # Its one remedy only: waiting will not help a read.
+        self.assertNotIn("Throttled", result.err)
+        self.assertNotIn("wait", result.err)
 
     @proves("EXIT-003b")
     def test_a_throttled_write_asks_only_for_a_wait(self):
@@ -86,6 +89,8 @@ class DocumentedWordingTest(Case):
         self.server.throttle("messages", "create", times=3)
         result = self.cli("say", room, "hello")
         self.assertEqual(result.code, 3, result)
+        self.assertIn("Throttled", result.err)
+        self.assertIn("wait", result.err)
         self.assertNotIn("restart-server", result.err)
 
 # ── delivery gaps, closed ───────────────────────────────────────────────────
