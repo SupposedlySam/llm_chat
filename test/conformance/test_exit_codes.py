@@ -13,6 +13,13 @@ class DocumentedTest(Case):
                            (5, "UNREACHABLE"), (6, "NEEDS CONFIRMATION")):
             self.assertRegex(text, r"\n\s*%d\s+%s" % (code, word))
 
+    @proves("LEGACY-005")
+    def test_help_says_3_4_and_5_were_once_1(self):
+        # loosely: the three codes, then a sentence saying they used to be 1
+        text = " ".join(self.ok("--help", agent=None).out.split())
+        self.assertRegex(
+            text, r"3, 4 and 5\b[^.]*\b(used to be|were once|were|was)\b[^.]*\b1\b")
+
     @proves("EXIT-000")
     def test_version_works_without_a_server(self):
         result = self.cli("version", "--json", agent=None,

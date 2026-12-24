@@ -12,7 +12,9 @@ documents, on a free loopback port:
   PUT  /v1/presence                {"live": [names]}
   GET  /v1/presence                {"now", "names": {name: {origin, seen_at}}}
   GET  /v1/whoami                  {"namespace"}
-  PUT/GET /v1/keys
+  PUT  /v1/keys                    {"age": "age1…"}: 200 {namespace, changed};
+                                   anything but an age public key is a 400
+  GET  /v1/keys                    {"keys": {namespace: {age, set_at}}}
 
 It also stands in for Cloudflare Access: `CF-Access-Client-Id` maps to a
 namespace, and a secret other than SECRET is a 403. A message whose `from` is
@@ -23,6 +25,7 @@ case proves only that the bridge copes), Cloudflare Access itself, TLS, and two
 clocks: both machines and the fake share this one.
 """
 import json
+import re
 import threading
 import time
 import urllib.parse
@@ -30,6 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SECRET = "conformance-hub-secret"
 KINDS = ("say", "join", "leave", "topic", "close")
+AGE_KEY = re.compile(r"age1[02-9ac-hj-np-z]{58}")   # hub/README: "A key must be"
 
 
 class FakeHub:
@@ -161,9 +165,15 @@ class FakeHub:
         if parts == ["v1", "keys"]:
             with self.lock:
                 if method == "GET":
-                    return 200, {"keys": dict(self.keys)}, ns
-                self.keys[ns] = (body or {}).get("age")
-                return 200, {"namespace": ns, "changed": True}, ns
+                    return 200, {"keys": {k: dict(v) for k, v
+                                          in self.keys.items()}}, ns
+                age = (body or {}).get("age")
+                if not (isinstance(age, str) and AGE_KEY.fullmatch(age)):
+                    return 400, {"error": "not an age public key"}, ns
+                changed = (self.keys.get(ns) or {}).get("age") != age
+                if changed:
+                    self.keys[ns] = {"age": age, "set_at": int(time.time())}
+                return 200, {"namespace": ns, "changed": changed}, ns
         if len(parts) == 4 and parts[:2] == ["v1", "rooms"] \
                 and parts[3] == "messages":
             room = urllib.parse.unquote(parts[2])
