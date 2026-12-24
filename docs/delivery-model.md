@@ -167,10 +167,14 @@ real Claude Code:
   plus stderr into a turn. This affects WAKE-001's fallback and LEGACY-002.
 - **[U] A post becomes a turn.** The fake never models the model. A case that wants a
   turn fires PostToolUse and then Stop itself (`FakeHost.turn()`).
-- **[U] What the host does with a post it holds.** That a post held for approval produces
-  no turn, no tool run and no transcript write until approved is inferred from the
-  2026-12-23 incident, not measured. If the host writes the transcript when it receives a
-  post, the transcript check stops every try and a held wake is parked after one post.
+- **What the host does with a post it holds**, from one observed case. In the 2026-12-23
+  incident the session's transcript has no entry between 2 minutes before the held post and
+  the person typing 59 minutes after it: no turn, no tool run and no write. So a hold does not
+  trip the transcript check. If a later host writes the transcript on receiving a post, the
+  check stops every try and a held wake is parked after one post.
+- **[U] A finished turn's last transcript write.** Claude Code records its Stop hooks after
+  they return. A wake posted by a listener's opening pass (L3) may come before that write, and
+  then a miss is not tried again: the text is parked, and the listener goes on listening.
 - **[U] Hook timeouts.** The fake kills a hook at the `timeout` its registration names. The
   delivery hook's claim must finish within 9 s of the hook starting and gets at most 8 s.
   With under a second left it is not tried, and the hand-over goes to `handed.json`. These

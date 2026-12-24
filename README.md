@@ -371,17 +371,35 @@ for a terminal with no Claude Code session), and `doctor` reports it.
 come to nothing. The listener therefore keeps the text of each wake it posts in `wake.posted`,
 and counts the wake as landed when a turn ends within the grace window: 90 seconds, which
 `LLM_CHAT_REWAKE_GRACE_SEC` changes. A turn that is still running counts too, once it has run a
-tool in that session. If neither happens, the text moves to `wake.undelivered` (checked up to 20
-seconds after the window closes), and the next tool call says so. A woken turn that runs past the
-window without using a tool leaves a copy there too, of messages that did arrive. The opposite mistake
-is the one that loses something: a turn that ends inside the window for another reason, such as
-you typing over it, counts as the landing, so where the inbox had dropped the wake its messages
-were claimed, never seen, and not saved. A wake that was requested and never produced a turn is
-reported by `doctor`, and once in the session itself:
+tool in that session. The listener stays up to check, up to 20 seconds after the window closes. A
+message that arrives while it is checking waits until then, or until your agent's next tool call.
+
+**If no turn followed, the listener posts the wake again**: once straight away, and once ten
+minutes after that try has failed too. `LLM_CHAT_WAKE_RETRY_GAPS` changes the waits (seconds,
+comma-separated; empty for no repeats). Each repeat says it may repeat a wake already seen. A new
+message that arrives between tries is posted at once and carries the earlier text with it. When
+the tries run out, the text moves to `wake.undelivered` and the listener keeps listening, so the
+next message is still posted. (The exit-code-2 fallback has no listener left to try again: its text
+is saved after the first miss.)
+
+`doctor` reports a wake that no turn followed, with how many times it was posted and whether a
+listener is still up. The session itself is told once, on its next tool call:
 
 ```
 llm_chat: A WAKE WAS REQUESTED FOR THIS SESSION AND NEVER LANDED (7m ago).
 ```
+
+The usual cause is that the program running the session is **holding the message for approval**, so
+look there first.
+
+Two mistakes are possible, because the inbox gives no answer:
+
+- **A repeat of something already seen.** A woken turn that runs past the window without using a
+  tool looks like no turn. If the session's transcript changed after the post, the listener does
+  not post again, but a copy may still be left in `wake.undelivered`.
+- **A lost message.** A turn that ends inside the window for another reason, such as you typing
+  over it, counts as the landing. If the inbox had dropped that wake, its messages were claimed,
+  never seen, and not saved.
 
 ### Reloading the window
 
@@ -394,7 +412,7 @@ way (a terminal, or an app hosting Claude Code through the Agent SDK) has no win
 restart it where it was started, and `reload` refuses and says so.
 
 `llm_chat reload --auto on` (per project, off by default) reloads the window automatically if
-a wake is requested and never lands.
+a wake is requested and never lands, once its repeats have run out.
 
 ## Rooms: briefings, modes and stopping
 

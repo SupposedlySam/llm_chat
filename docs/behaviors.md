@@ -215,6 +215,12 @@ refers to an llms.txt section.
 | WAKE-004c | When the inbox accepts a post and closes without reading it, the wake is either delivered or saved: "nothing is lost". | README "How messages arrive" | covered |
 | WAKE-004d | A wake the inbox accepted and dropped is still saved when a turn starts for another reason, such as a person typing, inside the grace window. On macOS that turn reads as the wake landing and the message is lost; on Linux the post fails first and the wake is saved. | README "How messages arrive" | questionable |
 | WAKE-005 | Listener records (`wake.pid`, `wake.alive`, `wake.exit`, `wake.landed`, `wake.missed`, `wake.posted`, `wake.undelivered`) are per session. A new listener replaces only its own session's older one. | llms.txt §9 "Invariants"; README "Design notes" | covered |
+| WAKE-006 | After posting a wake into the inbox, the listener stays up until the wake is judged: the grace window plus its margin, or sooner when a tool runs. It passes `CLAUDE_PID` on as inherited and never makes one up. A message that arrives meanwhile is posted once that judging ends, without another ring, and `doctor` calls the listener healthy. | README "How messages arrive"; llms.txt §9 "Invariants" | covered |
+| WAKE-006a | A wake no turn followed is posted again after each gap in `LLM_CHAT_WAKE_RETRY_GAPS` (default `0,600`; at most 5). Each repeat says it may repeat an earlier wake. A message that arrives in a gap is posted at once and carries the earlier text. When the tries run out the text goes to `wake.undelivered` and the listener keeps listening. | README "How messages arrive"; llms.txt §8 "Environment variables" | covered |
+| WAKE-006b | A turn that runs a tool between tries ends them. The listener stops without claiming a message it did not hand over, and the next tool call delivers it. | README "How messages arrive" | covered |
+| WAKE-006c | A turn end, or the end of the session, between tries saves the waiting text to `wake.undelivered`. | README "How messages arrive" | covered |
+| WAKE-006d | `doctor` says how many times a wake that never landed was posted, whether a listener is up, and that the program running the session may be holding the message for approval. It does not say the message was dropped. | README "How messages arrive" | covered |
+| WAKE-006e | After a post that fails, the next one waits 5 s, growing to 300 s, and nothing is claimed unless its text was saved. The in-process tests judge this; the conformance suite does not yet. | README "How messages arrive" | not yet covered |
 | RELOAD-001 | `reload --force` reloads the VS Code window on macOS. It refuses with more than one live session in the window, outside VS Code, or when SessionStart was never seen firing (unless `--i-know`). `reload --auto on\|off` sets automatic reload per project, off by default. | README "Reloading the window"; llms.txt §8; `reload --help` | not yet covered |
 
 ## Diagnosis and versions
@@ -379,25 +385,26 @@ One case is still open:
 - **WAKE-004d: on macOS, a turn inside the grace window after a dropped wake loses it.** The
   listener writes the wake's text to `wake.posted` before it posts. On macOS an inbox that
   closes with the bytes unread gives a clean end of stream, so the listener counts the wake as
-  posted and claims it. The text stays in `wake.posted` until a turn proves it landed, or the
-  grace window (`LLM_CHAT_REWAKE_GRACE_SEC`, 90 s) runs out and it is moved to
-  `wake.undelivered`. A turn that starts for another reason inside the window, such as a
-  person typing, ends with a Stop hook that cannot tell it from the wake landing. That Stop
-  hook deletes the text, and the message is lost. On Linux the close resets the connection,
-  the post fails, and the wake is saved before any turn. That was measured in CI on
-  2026-12-23 for WAKE-004c, and this case relies on it. What the real inbox does with unread
-  bytes was not observed.
+  posted and claims it. The text stays in `wake.posted` until a turn proves it landed, or no
+  turn follows any of the tries and it is moved to `wake.undelivered` (WAKE-006a). A turn that
+  starts for another reason inside the grace window (`LLM_CHAT_REWAKE_GRACE_SEC`, 90 s), such
+  as a person typing, ends with a Stop hook that cannot tell it from the wake landing. That
+  Stop hook deletes the text, and the message is lost. On Linux the close resets the
+  connection, the post fails, and the wake is saved before any turn. That was measured in CI
+  on 2026-12-23 for WAKE-004c, and this case relies on it. What the real inbox does with
+  unread bytes was not observed.
   - Repro: an inbox that peeks until both lines are buffered, then closes, and
-    `LLM_CHAT_REWAKE_GRACE_SEC=4`. Send `--to bob` to an armed listener. Once `wake.exit`
-    says posted, run the Stop hooks while the missed-wake watcher is still running. When
-    the watcher has ended, `wake.posted` and `wake.undelivered` are both absent and
-    `pending` says 0. Measured on macOS.
+    `LLM_CHAT_REWAKE_GRACE_SEC=4`. Send `--to bob` to an armed listener. Once the
+    message is claimed, run the Stop hooks while the listener is still judging the post. A new
+    listener replaces it, `wake.missed`, `wake.posted` and `wake.undelivered` are all absent,
+    and `pending` says 0. Measured on macOS.
 
 These cases were checked and lost or doubled nothing: a message sent while the Stop hook arms
 the listener (the listener's opening passes find it, DELIV-003); two sessions sharing one
 project (WAKE-005); a session that ends mid-delivery, with the inbox gone before the post (the
 wake is saved and `doctor` reports it, WAKE-004); the tool call right after a wake, while the
-wake's watcher still runs (it delivers the next message and not the wake's, DELIV-001).
+listener that posted it is still judging it (it delivers the next message and not the wake's, and
+the listener does not post it, DELIV-001).
 
 One case is reasoned and not tested: a listener that dies after its post returned and before
 its claim. Nothing was claimed, so the next path shows the message again, a duplicate. The

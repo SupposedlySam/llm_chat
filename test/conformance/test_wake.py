@@ -206,7 +206,8 @@ class RetryWakeTest(HostCase):
     listening. The grace is cut to one or two seconds here, so a post is
     judged at two or four seconds (grace + margin)."""
 
-    rows_judged = ("WAKE-001", "WAKE-004", "WAKE-004c", "WAKE-005")
+    rows_judged = ("WAKE-001", "WAKE-004c", "WAKE-006", "WAKE-006a",
+                   "WAKE-006b", "WAKE-006c", "WAKE-006d")
     LONG = 20.0
 
     def retrying(self, room, gaps, grace="1", **kw):
@@ -218,7 +219,7 @@ class RetryWakeTest(HostCase):
     def missed(self, bob):
         return json.loads(bob.record("wake.missed") or "{}")
 
-    @proves("WAKE-004c", "WAKE-005")
+    @proves("WAKE-006a", "WAKE-006d")
     def test_a_wake_no_turn_followed_is_posted_again_then_saved(self):
         room = self.opened()
         bob = self.retrying(room, "0,3")
@@ -260,7 +261,7 @@ class RetryWakeTest(HostCase):
         self.say(room, "one more", "--to", "bob")
         self.assertIn("one more", self.wake_of(bob, 4))
 
-    @proves("WAKE-004c")
+    @proves("WAKE-006a")
     def test_a_message_in_a_gap_is_posted_at_once_and_carries_the_retry(self):
         room = self.opened()
         bob = self.retrying(room, "30")
@@ -277,7 +278,7 @@ class RetryWakeTest(HostCase):
         self.assertIn("This also carries", text)
         self.assertIn("(try 2 of 2)", text)
 
-    @proves("WAKE-004c")
+    @proves("WAKE-006b")
     def test_a_turn_in_a_gap_ends_the_tries_and_claims_nothing_it_did_not_hand(self):
         room = self.opened()
         bob = self.retrying(room, "30")
@@ -294,7 +295,7 @@ class RetryWakeTest(HostCase):
         self.assertIn("during the turn", bob.tool_call())
         self.assertIsNone(bob.record("wake.undelivered"))
 
-    @proves("WAKE-004c", "WAKE-005")
+    @proves("WAKE-006c")
     def test_a_stop_in_a_gap_replaces_the_listener_and_parks_the_text(self):
         room = self.opened()
         bob = self.retrying(room, "30")
@@ -312,7 +313,7 @@ class RetryWakeTest(HostCase):
         self.assertIsNone(bob.record("wake.posted"))
         self.assertEqual(len(bob.inbox.wait_posts(2, 3.0)), 1)
 
-    @proves("WAKE-004")
+    @proves("WAKE-006c")
     def test_a_session_gone_in_a_gap_ends_the_listener_and_parks_the_text(self):
         room = self.opened()
         # The gap is short: the end of a gap is a pass of the loop, and every
@@ -359,17 +360,17 @@ class RetryWakeTest(HostCase):
         self.assertTrue(bob.running(pid), "the poster left before judging")
         return _environment(pid)
 
-    @proves("WAKE-005")
+    @proves("WAKE-006")
     def test_the_listener_that_posted_stays_alive_while_it_is_judged(self):
         environment = self.poster_while_judging({"CLAUDE_PID": "4242"})
         self.assertIn("CLAUDE_PID=4242 ", environment + " ")
 
-    @proves("WAKE-005")
+    @proves("WAKE-006")
     def test_a_poster_never_invents_a_claude_pid(self):
         environment = self.poster_while_judging({})
         self.assertNotIn("CLAUDE_PID=", environment)
 
-    @proves("WAKE-001")
+    @proves("WAKE-006")
     def test_a_message_while_judging_waits_and_is_posted_without_a_ring(self):
         room = self.opened()
         bob = self.retrying(room, "", grace="2")
