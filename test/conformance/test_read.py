@@ -107,3 +107,52 @@ class ReadTest(Case):
         self.assertEqual([m["text"] for m in claimed], ["one", "two"])
         rest = self.ok("read", room, "--json", agent="bob").json
         self.assertEqual([m["text"] for m in rest], ["three"])
+
+
+class LongListTest(Case):
+    """The server answers a list with at most 500 rows (listing.py)."""
+    needs_faults = True        # rows are put straight into the fake's tables
+
+    def crowd(self, room, count):
+        """`count` more members, in a room the server lists first."""
+        table = self.server.tables["memberships"]
+        table[:0] = [dict(table[0], id="crowd-%04d" % n, channel=room,
+                          identity="agent%04d" % n) for n in range(count)]
+
+    @proves("READ-013")
+    def test_a_transcript_past_500_messages_is_read_to_its_end(self):
+        room = self.opened()
+        self.joined(room, "bob")
+        self.ok("say", room, "message 1")
+        table = self.server.tables["messages"]
+        table += [dict(table[0], id="extra-%04d" % n, seq=n,
+                       text="message %d" % n) for n in range(2, 561)]
+        self.server.tables["channels"][0]["message_count"] = 560
+        read = self.ok("read", room, "--json", agent="bob").json
+        self.assertEqual([m["seq"] for m in read], list(range(1, 561)))
+        self.assertEqual(self.ok("read", room, "--json", agent="bob").json, [])
+
+    @proves("READ-013")
+    def test_a_room_keeps_its_members_however_many_the_server_holds(self):
+        room = self.opened()
+        busy = self.room("busy")
+        self.ok("open", busy)
+        self.crowd(busy, 620)
+        listed = {c["name"]: c["members"]
+                  for c in self.ok("channels", "--json").json}
+        self.assertEqual(listed[room], ["acme"])
+        self.assertEqual(len(listed[busy]), 621)
+
+    @proves("READ-013")
+    def test_owed_sees_a_question_behind_500_other_rows(self):
+        room = self.opened()
+        self.joined(room, "bob")
+        self.ok("say", room, "which one?", "--to", "bob")
+        table = self.server.tables["messages"]
+        table[:0] = [dict(table[0], id="old-%04d" % n, channel="elsewhere",
+                          seq=n) for n in range(1, 601)]
+        self.crowd("elsewhere", 600)
+        owed = self.cli("owed", "--json", agent="bob")
+        self.assertEqual(owed.code, 1, owed)
+        self.assertEqual([(d["room"], d["text_preview"])
+                          for d in owed.json["owed"]], [(room, "which one?")])

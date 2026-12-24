@@ -882,9 +882,22 @@ MUTATIONS = [
      '            return False\n        return False\n\n    def ensure_reader',
      "#learnings-style rooms leave the machine, carrying every agent's posts"),
     ("joining starts the bridge at the room's end", "bin/llm-chat-bridge",
-     '        st["up"] = found.get("message_count") or 0',
+     '        st["up"] = end if st["born"] == born else 0',
      '        st["up"] = 0',
      "the whole backlog from before anyone agreed to share it is shipped"),
+    ("the end is the one from before the join", "bin/llm-chat-bridge",
+     '        st["up"] = end if st["born"] == born else 0',
+     '        st["up"] = found.get("message_count") or 0',
+     "what is said the moment the bridge's member appears never leaves"),
+    ("the end of a room since deleted is not the new room's",
+     "bin/llm-chat-bridge",
+     '        st["up"] = end if st["born"] == born else 0',
+     '        st["up"] = end',
+     "a room opened again as the bridge joins loses its first messages"),
+    ("the end outlives a listing that failed", "bin/llm-chat-bridge",
+     '            self.ends[room] = born, end\n',
+     '',
+     "one unanswered listing loses what was said to the joining bridge"),
     # ── a room deleted and opened again under the same name (HUB-001d)
     ("a room opened again is noticed by its birth", "bin/llm-chat-bridge",
      '            else found.get("created_at") != st["born"]',
@@ -906,8 +919,8 @@ MUTATIONS = [
      '        if False:\n            # Deleted',
      "a room its owner deleted is back within a cycle"),
     ("a room that cannot be looked at waits", "bin/llm-chat-bridge",
-     '        if not found:\n            return None\n        st["up"]',
-     '        found = found or {}\n        st["up"]',
+     '            self.ends[room] = born, end\n            return None\n',
+     '            found = {}\n',
      "one failed listing on the first run ships the whole backlog"),
     ("the remote members come along to a reopened room",
      "bin/llm-chat-bridge",
@@ -2391,8 +2404,8 @@ MUTATIONS = [
      "discovery listing"),
 
     ("delete refuses without --yes", "bin/llm_chat",
-     "    if not yes:\n        print(f\"NOT DELETED.",
-     "    if False:\n        print(f\"NOT DELETED.",
+     "    if not yes:\n        broadcast = (",
+     "    if False:\n        broadcast = (",
      "the only irreversible verb here runs on a bare command, destroying a "
      "transcript that is usually the only record a decision was made"),
 
@@ -3074,11 +3087,64 @@ MUTATIONS = [
      "    except SystemExit:\n"
      "        return None                 # could not look; NOT \"nothing "
      "happened\"",
-     "    except SystemExit:\n        pass",
+     "    except SystemExit:\n        latest = []",
      "an unreachable server reads as perfect quiet, so deferred work runs in "
      "the middle of a busy afternoon — absence reported as a clean bill of "
      "health, which is the inversion this repo has spent a day removing "
      "everywhere else"),
+
+    ("a list cut at 500 rows is read to its end", "bin/llm_chat",
+     "    if not cut_short(found, total):\n",
+     "    if True:\n",
+     "every list stops at 500 rows and looks whole: rooms with nobody in "
+     "them, questions `owed` never sees"),
+
+    ("a server that says no total is read to a short page", "bin/llm_chat",
+     "    return len(found) >= PAGE if total is None else total > len(found)",
+     "    return total is not None and total > len(found)",
+     "zonai leaves the total out when counting would scan the table, and "
+     "then the list stops at 500 rows"),
+
+    ("a list is counted again once its pages are read", "bin/llm_chat",
+     "        if total is None or total == len(found):",
+     "        if True:",
+     "a message stored while the pages were read sorts behind them, is not "
+     "seen, and `read` moves its cursor over it"),
+
+    ("pages out of order are refused", "bin/llm_chat",
+     "        if ids != sorted(set(ids)) or (last and ids and ids[0] <= last):",
+     "        if False:",
+     "a server that ignores the order hands back some rows twice and others "
+     "never, under a count that agrees"),
+
+    ("each page starts after the last id seen", "bin/llm_chat",
+     'last and gt("id", last)) if c]',
+     "None) if c]",
+     "the first page is asked for again and nothing past it is ever read"),
+
+    ("owed asks only about the rooms it was asked about", "bin/llm_chat",
+     "            for row in rows(server, table, or_(*(\n"
+     "                eq(column, n) for n in names[start:start + 50])))]",
+     "            for row in rows(server, table)]",
+     "every turn-end check reads every message on the server"),
+
+    ("more than fifty rooms are asked about in batches", "bin/llm_chat",
+     "    return [row for start in range(0, len(names), 50)",
+     "    return [row for start in range(0, min(len(names), 50), 50)",
+     "an agent in more than fifty rooms is never told what it owes in the "
+     "rest"),
+
+    ("what is owed shows what was asked", "bin/llm_chat",
+     '(first.get("text") or "")',
+     '(first.get("body") or "")',
+     "the turn-end check names a question and prints an empty line under it: "
+     "messages have no `body`"),
+
+    ("the newest message is asked for newest first", "bin/llm_chat",
+     '            {"column": "created_at", "direction": "desc"}])',
+     '            {"column": "created_at", "direction": "asc"}])',
+     "the oldest message on the server decides how long it has been quiet, so "
+     "maintenance runs in the middle of a conversation"),
 
     ("a vacuum that freed nothing is not a success", "bin/llm_chat",
      "    if after > expected * 2 and after > 8_000_000:",
@@ -5349,10 +5415,13 @@ NOT_SWEPT = {
     "bin/llm_chat:eq": "query shape asserted directly",
     "bin/llm_chat:gt": "query shape asserted directly",
     "bin/llm_chat:and_": "query shape asserted directly",
+    "bin/llm_chat:or_": "query shape: `owed` over several rooms reads "
+        "nothing without it, and the Store test names the rooms it gets",
+    "bin/llm_chat:listed": "one request and its two answers; the paging "
+        "mutations in rows, paged and cut_short read through it",
     "bin/llm_chat:valid": "name rules asserted directly over good and bad cases",
     "bin/llm_chat:port_of": "asserted directly for explicit, default and https ports",
     "bin/llm_chat:call": "every branch asserted directly, including both error shapes",
-    "bin/llm_chat:rows": "error-to-exit asserted directly",
     "bin/llm_chat:create": "error-to-exit asserted directly",
     "bin/llm_chat:update": "error-to-exit asserted directly",
     "bin/llm_chat:read_joined": "missing and corrupt records asserted directly",
@@ -5722,8 +5791,8 @@ NOT_SWEPT = {
     # constructors, and said Store's fetches were SWEPT as a request count.
     # The count is ASSERTED (test_rooms: five rooms cost at most four
     # requests); no mutation sweeps it. Corrected when the key was split.
-    "bin/llm_chat:Store.__init__": "the three fetches — the whole point of "
-        "it — are asserted as a REQUEST COUNT: five rooms must cost at most "
+    "bin/llm_chat:Store.__init__": "the three fetches, of the rooms "
+        "asked about (swept in rows_naming), are asserted as a REQUEST COUNT: five rooms must cost at most "
         "four calls, counted rather than timed, because a timing test passes "
         "on a fast machine while the count creeps back. Not swept",
     "bin/llm_chat:Age.__init__": "two seams, run and which; the Age tests "

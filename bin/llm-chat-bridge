@@ -356,6 +356,7 @@ class Bridge:
         self.pushed_at = None
         self.push_failed = {}
         self.gone = set()       # rooms said to be deleted, so it is said once
+        self.ends = {}          # room -> (born, end) as it was before we joined
 
     def cli(self, args, text=None):
         """One CLI call, in the project of the identity it acts `--as`."""
@@ -394,7 +395,7 @@ class Bridge:
         are its own, or None when the room cannot be carried now."""
         st = room_state(self.state, room)
         if st["up"] is None:
-            return self.first_join(room, st)
+            return self.first_join(room, st, found)
         if not found:
             # Deleted, and not opened again. Joining would make it again.
             if room not in self.gone:
@@ -423,18 +424,27 @@ class Bridge:
                   file=sys.stderr)
         return code == 0
 
-    def first_join(self, room, st):
-        """Join the room, creating it if needed, and start the up-mark at its
-        current end — like any join, the bridge does not ship a backlog
-        nobody asked to share. An end that cannot be told is asked for again
-        at the next cycle, never taken for 0."""
+    def first_join(self, room, st, found):
+        """Join the room, creating it if needed, and start the up-mark where
+        the room ended BEFORE the join — like any join, the bridge does not
+        ship a backlog nobody asked to share.
+
+        Read after the join, the end would take in what was said to the
+        bridge's member the moment it appeared, and that would never leave.
+        The end is kept until the room could be listed again, and dropped
+        when the join failed: nobody there has seen the member yet."""
+        born, end = self.ends.pop(room, None) or (
+            found.get("created_at"), found.get("message_count") or 0)
         if not self.join(room, self.reader):
             return None
         found = self.look(room)
         if not found:
+            self.ends[room] = born, end
             return None
-        st["up"] = found.get("message_count") or 0
         st["born"] = found.get("created_at")
+        # Another birth is another room, or one this join made: all of it was
+        # said since.
+        st["up"] = end if st["born"] == born else 0
         st["base"] = st["born"] or 0
         self.save()
         return found

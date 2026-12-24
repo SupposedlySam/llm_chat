@@ -133,3 +133,17 @@ class JoinTest(Case):
         self.joined(room, "bob")
         record = self.joined_file("bob")
         self.assertEqual(record[room]["identity"], "bob")
+
+
+class DeleteTest(Case):
+    @proves("DEL-001b")
+    def test_delete_without_yes_is_refused_and_changes_nothing(self):
+        room = self.opened()
+        self.ok("say", room, "keep me", "--to-none")
+        refused = self.cli("delete", room)
+        self.assertEqual(refused.code, 1, refused)
+        self.assertEqual(refused.out, "", refused)
+        self.assertIn("1 message", refused.err)
+        self.assertEqual(self.room_info(room)["message_count"], 1)
+        said = self.ok("read", room, "--all", "--peek", "--json").json
+        self.assertEqual([m["text"] for m in said], ["keep me"])

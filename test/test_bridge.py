@@ -352,6 +352,80 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual([m["text"] for m in self.said_on_hub()],
                          ["said once it is bridged"])
 
+    def hears_as_it_joins(self, machine, agent, text, unlisted=()):
+        """`agent` speaks the moment the bridge's member is in the room. The
+        listings numbered in `unlisted` get no answer."""
+        real, asked = machine.bridge._cli, []
+
+        def cli(args, *rest):
+            if args[:1] == ["channels"]:
+                asked.append(args)
+                if len(asked) in unlisted:
+                    return 3, "", "no answer"
+            answer = real(args, *rest)
+            if args[:2] == ["join", ROOM] and text not in [
+                    m["text"] for m in machine.messages()]:
+                machine.fake.membership(ROOM, agent)
+                machine.say(agent, text)
+            return answer
+        machine.bridge._cli = cli
+
+    def test_what_is_said_AS_THE_BRIDGE_JOINS_is_carried(self):
+        """Whoever sees the bridge's member may speak to the other machine at
+        once. The end was read after the join, and such a message was under
+        it and never left."""
+        self.jonah.say("acme", "private note from before the bridge")
+        self.hears_as_it_joins(self.jonah, "acme", "are you there?")
+        self.cycle(self.jonah)
+        self.assertEqual([m["text"] for m in self.said_on_hub()],
+                         ["are you there?"])
+
+    def test_a_listing_that_fails_AFTER_the_join_does_not_move_the_end(self):
+        self.jonah.say("acme", "private note from before the bridge")
+        self.hears_as_it_joins(self.jonah, "acme", "are you there?",
+                               unlisted=(2,))
+        self.cycle(self.jonah)
+        self.assertEqual(self.said_on_hub(), [])
+        self.cycle(self.jonah)
+        self.assertEqual([m["text"] for m in self.said_on_hub()],
+                         ["are you there?"])
+
+    def test_a_room_the_bridge_MAKES_is_carried_from_its_first_message(self):
+        for table in ("channels", "memberships", "messages"):
+            self.jonah.fake.tables[table] = []
+        self.hears_as_it_joins(self.jonah, "acme", "are you there?")
+        self.cycle(self.jonah)
+        self.assertEqual([m["text"] for m in self.said_on_hub()],
+                         ["are you there?"])
+
+    def test_a_room_OPENED_AGAIN_as_the_bridge_joins_starts_at_its_first(self):
+        self.jonah.say("acme", "private note from before the bridge")
+        self.hears_as_it_joins(self.jonah, "acme", "to the old room",
+                               unlisted=(2,))
+        self.cycle(self.jonah)
+        self.reopen(self.jonah, "acme", born=5000)
+        self.jonah.say("acme", "to the new room")
+        self.cycle(self.jonah)
+        self.assertIn("to the new room",
+                      [m["text"] for m in self.said_on_hub()])
+
+    def test_a_join_that_FAILED_shares_nothing_said_before_the_next(self):
+        """Until the bridge's member is in the room, nobody there knows that
+        what they say will leave the machine."""
+        real, tried = self.jonah.bridge._cli, []
+
+        def cli(args, *rest):
+            if args[:1] == ["join"]:
+                tried.append(args)
+                if len(tried) == 1:
+                    return 3, "", "no answer"
+            return real(args, *rest)
+        self.jonah.bridge._cli = cli
+        self.cycle(self.jonah)
+        self.jonah.say("acme", "still private")
+        self.cycle(self.jonah)
+        self.assertEqual(self.said_on_hub(), [])
+
     # ── departures, topic, close ─────────────────────────────────────────────
     def test_a_TOPIC_change_is_replayed_as_a_topic_change(self):
         self.cycle()

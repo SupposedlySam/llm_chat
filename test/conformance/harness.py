@@ -12,7 +12,8 @@ deliberately broken wrapper, and the same cases judge that instead.
 
 THE SERVER. `FakeZonai` is a real HTTP server on a free port speaking the
 zonai wire: `GET /db/list?body=`, `POST /db`, `PATCH /db`, `DELETE /db`, with
-`eq`/`gt`/`and` where-clauses and the `{"data": ...}` envelope. It is strict
+`eq`/`gt`/`lt`/`and`/`or` where-clauses, the `{"data": ...}` envelope, and at
+most 500 rows in one list (listing.py). It is strict
 about columns: a column the Dart schema (lib/src/schemas/*.dart, the server's
 published schema) does not declare is a 500, as an unknown column is against
 the real server. It takes faults (throttle, fail, delay, reset, cut) so exit
@@ -46,6 +47,8 @@ import time
 import unittest
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from . import listing
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -185,7 +188,7 @@ def schema():
 def _where_columns(where):
     if not where:
         return set()
-    if where.get("type") == "and":
+    if where.get("type") in ("and", "or"):
         out = set()
         for clause in where.get("conditions", []):
             out |= _where_columns(clause)
@@ -357,6 +360,7 @@ class FakeZonai:
                 raise Dropped()
         columns = schema()[table]
         named = _where_columns(request.get("where"))
+        named |= {term.get("column") for term in request.get("order_by") or []}
         if op == "create":
             named |= set(request.get("object") or {})
         if op == "update":
@@ -369,6 +373,8 @@ class FakeZonai:
         try:
             with self._lock:
                 answer = self._apply(table, op, request)
+        except listing.Unsupported as problem:
+            raise Fault(400, {"error": str(problem)}) from None
         finally:
             if hold:
                 hold.judged.set()
@@ -382,8 +388,7 @@ class FakeZonai:
         rows = self.tables[table]
         where = request.get("where")
         if op == "list":
-            return {"data": {"items": [dict(r) for r in rows
-                                       if _matches(r, where)]}}
+            return {"data": listing.answer(rows, request)}
         if op == "create":
             self._next_id += 1
             now = int(time.time() * 1000) + SERVER_CLOCK_AHEAD_MS
@@ -403,7 +408,7 @@ class FakeZonai:
                 fields.update(update.get("object") or {})
             hit = 0
             for row in rows:
-                if _matches(row, where):
+                if listing.matches(row, where):
                     row.update(fields)
                     hit += 1
             if not hit:
@@ -412,7 +417,7 @@ class FakeZonai:
                 raise Fault(404, {"error": "Record not found (table: %s)"
                                   % table})
             return {"data": {"updated": hit}}
-        keep = [r for r in rows if not _matches(r, where)]
+        keep = [r for r in rows if not listing.matches(r, where)]
         gone = len(rows) - len(keep)
         rows[:] = keep
         return {"data": {"deleted": gone}}
@@ -469,23 +474,6 @@ class Hold:
 
     def wait(self, deadline=10.0):
         return self.reached.wait(deadline)
-
-
-def _matches(row, where):
-    if not where:
-        return True
-    kind = where.get("type")
-    if kind == "eq":
-        return row.get(where["column"]) == where["value"]
-    if kind == "gt":
-        value = row.get(where["column"])
-        return value is not None and value > where["value"]
-    if kind == "lt":
-        value = row.get(where["column"])
-        return value is not None and value < where["value"]
-    if kind == "and":
-        return all(_matches(row, c) for c in where["conditions"])
-    raise Fault(400, {"error": "unsupported clause %r" % kind})
 
 
 class _V6Server(ThreadingHTTPServer):

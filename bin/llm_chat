@@ -1451,6 +1451,10 @@ def and_(*conditions):
     return {"type": "and", "conditions": list(conditions)}
 
 
+def or_(*conditions):
+    return {"type": "or", "conditions": list(conditions)}
+
+
 # A 429 is the server saying "later", not "no". Retried here rather than
 # handed to the caller, because the caller that most needs it is `leave` —
 # and issue #15 is that the exit from a rate-limited state was itself rate
@@ -2316,12 +2320,98 @@ class incidental:
         return True
 
 
-def rows(server, table, where=None):
-    res = call(server, "GET", "/db/list", query={"table": table, "where": where} if where
-               else {"table": table})
+# The most rows zonai puts in one list answer, whatever `limit` asks for.
+PAGE = 500
+# How many times a list that changed while it was read is read again.
+WHOLE_TRIES = 3
+
+
+def listed(server, table, where=None, **shape):
+    """ONE list request: (its rows, how many rows match).
+
+    The count is None when the server does not say it: zonai leaves `total`
+    out when counting would mean scanning the table. `shape` is `limit` and
+    `order_by`.
+    """
+    query = dict(shape, table=table)
+    if where:
+        query["where"] = where
+    res = call(server, "GET", "/db/list", query=query)
     if "error" in res:
         refuse(res)
-    return res.get("data", {}).get("items", [])
+    data = res.get("data", {})
+    return data.get("items", []), data.get("total")
+
+
+def cut_short(found, total):
+    """Whether a list answer left rows out."""
+    return len(found) >= PAGE if total is None else total > len(found)
+
+
+def rows(server, table, where=None):
+    """EVERY row that matches, however many answers that takes.
+
+    A LIST ANSWER IS CUT AT 500 ROWS AND LOOKS WHOLE. This returned the
+    first answer for all of them, so on a machine with 1,444 memberships
+    `channels` showed rooms with nobody in them and `owed` missed whole rooms
+    (2026-12-24).
+
+    One request while the rows fit, which is nearly always. Past that they
+    are paged by id, and counted again at the end: ids are random, so a row
+    stored meanwhile can sort behind the page already read, and a message
+    missed that way is one `read` moves its cursor over. A count that differs
+    is read again, and a list that never holds still is refused: "later",
+    never a short list.
+    """
+    found, total = listed(server, table, where)
+    if not cut_short(found, total):
+        return found
+    for _ in range(WHOLE_TRIES):
+        found = paged(server, table, where)
+        _, total = listed(server, table, where, limit=1)
+        if total is None or total == len(found):
+            return sorted(found, key=lambda r: r.get("created_at") or 0)
+    raise Throttled(
+        f"{table} kept changing while it was being read, so the list would "
+        f"have been\n  incomplete. Nothing was changed. Try the same command "
+        f"again in a moment.")
+
+
+def paged(server, table, where):
+    """The rows that match, page after page in id order.
+
+    BY THE LAST ID SEEN, not by offset: a row removed meanwhile shifts every
+    offset after it, and the row that slid across the page edge is skipped.
+    """
+    found, last = [], None
+    while True:
+        rest = [c for c in (where, last and gt("id", last)) if c]
+        page, total = listed(server, table, and_(*rest) if rest else None,
+                             limit=PAGE,
+                             order_by=[{"column": "id", "direction": "asc"}])
+        ids = [r["id"] for r in page]
+        if ids != sorted(set(ids)) or (last and ids and ids[0] <= last):
+            raise SystemExit(
+                f"the server at {server} holds more than {PAGE} rows of "
+                f"{table} and does not\n  give them in order, so they cannot "
+                f"all be read. It may be older than this copy:\n  run "
+                f"`llm_chat restart-server`.")
+        found += page
+        if not page or not cut_short(page, total):
+            return found
+        last = ids[-1]
+
+
+def rows_naming(server, table, column, names):
+    """The rows whose `column` is one of `names`.
+
+    `or` over `eq`, not `in`: `in` was broken on every zonai before 0.7.1. In
+    batches, so the filter stays a URL of ordinary length.
+    """
+    names = sorted(names)
+    return [row for start in range(0, len(names), 50)
+            for row in rows(server, table, or_(*(
+                eq(column, n) for n in names[start:start + 50])))]
 
 
 def create(server, table, obj, says=None, then=None, look=None):
@@ -4801,7 +4891,7 @@ def do_pending(server, name, identity):
 
 
 class Store:
-    """Every row this server holds, fetched once.
+    """Every row this server holds about some rooms, fetched once.
 
     ISSUE #14: `owed` cost THREE requests per room — the channel, the
     membership, the messages — so an orchestrator holding eight rooms spent
@@ -4811,26 +4901,21 @@ class Store:
     rooms, which is the wrong direction: it treats the count of conversations
     you are in as the thing to reduce.
 
-    Three requests, whatever the room count. The tables are small and already
-    fetched whole elsewhere, and one pass over them in memory answers every
-    room at once.
+    Three requests, whatever the room count, until the rooms hold more than
+    one answer's worth of rows (`rows`).
 
-    WHERE THIS STOPS SCALING, said out loud rather than discovered later: it
-    pulls every message on the server, so the cost is the size of the
-    transcript rather than the number of rooms. That is the right trade at a
-    few thousand messages and the wrong one at a million. A `channel IN (...)`
-    filter would bound it, and is deliberately not used — `In` was broken on
-    every zonai released before 0.7.1, so it would work here and fail on
-    somebody else's older server, which is a worse failure than being slow.
+    ONLY THE ROOMS ASKED ABOUT. It fetched every message on the server, which
+    was all of them only while they fitted in one answer.
     """
 
-    def __init__(self, server):
-        self.channels = {c["name"]: c for c in rows(server, "channels")}
+    def __init__(self, server, names):
+        self.channels = {c["name"]: c for c in
+                         rows_naming(server, "channels", "name", names)}
         self.members = {}
-        for m in rows(server, "memberships"):
+        for m in rows_naming(server, "memberships", "channel", names):
             self.members.setdefault(m["channel"], {})[m["identity"]] = m
         self.messages = {}
-        for m in rows(server, "messages"):
+        for m in rows_naming(server, "messages", "channel", names):
             self.messages.setdefault(m["channel"], []).append(m)
 
     def channel(self, name):
@@ -4930,7 +5015,7 @@ def owed_in(server, name, entry, identity, store=None):
         "seq": first["seq"],
         "waiting_since": first.get("created_at"),
         "unanswered": len(asks),
-        "text_preview": (first.get("body") or "").replace("\n", " ")[:120],
+        "text_preview": (first.get("text") or "").replace("\n", " ")[:120],
     }
 
 
@@ -4973,7 +5058,9 @@ def do_owed(server, identity, as_json=False):
         where = entry.get("server") or server
         if where not in stores:
             try:
-                stores[where] = Store(where)
+                stores[where] = Store(where, [
+                    n for n, e in joined.items()
+                    if (e.get("server") or server) == where])
             except SystemExit as problem:
                 # THE REASON IS KEPT, not replaced with "could not reach".
                 # "HTTP 429 Rate limit exceeded" and "no llm_chat server" call
@@ -6531,23 +6618,24 @@ def do_delete(server, name, identity, yes=False):
     count = len(rows(server, "messages", eq("channel", name)))
 
     if not yes:
-        print(f"NOT DELETED. `llm_chat delete {name} --yes` would destroy:")
-        print(f"  {count} message(s) — the transcript, permanently")
-        print(f"  {len(members)} membership(s)")
-        print(f"  the channel record itself")
-        if chan.get("broadcast"):
-            print("\n  THIS IS A BROADCAST ROOM. Every identified project on "
-                  "this machine is a\n  member, and none of them chose to be — "
-                  "they were auto-joined. Deleting it\n  removes a room other "
-                  "agents are relying on being able to post to.")
-        if waiting:
-            print(f"\n  STILL TALKING: {', '.join(waiting)} — they have not "
-                  f"left.\n  Consider `llm_chat say {name}` first; a room that "
-                  f"vanishes mid-conversation\n  is indistinguishable from the "
-                  f"server being down.")
-        print("\n  Nothing here can be undone. `leave` ends your part without "
-              "destroying the\n  record; `close` ends the room and keeps it.")
-        return
+        broadcast = (
+            "\n\n  THIS IS A BROADCAST ROOM. Every identified project on this "
+            "machine is a\n  member, and none of them chose to be — they were "
+            "auto-joined. Deleting it\n  removes a room other agents are "
+            "relying on being able to post to." if chan.get("broadcast")
+            else "")
+        talking = (
+            f"\n\n  STILL TALKING: {', '.join(waiting)} — they have not "
+            f"left.\n  Consider `llm_chat say {name}` first; a room that "
+            f"vanishes mid-conversation\n  is indistinguishable from the "
+            f"server being down." if waiting else "")
+        raise SystemExit(
+            f"NOT DELETED. `llm_chat delete {name} --yes` would destroy:\n"
+            f"  {count} message(s) — the transcript, permanently\n"
+            f"  {len(members)} membership(s)\n"
+            f"  the channel record itself{broadcast}{talking}\n\n"
+            f"  Nothing here can be undone. `leave` ends your part without "
+            f"destroying the\n  record; `close` ends the room and keeps it.")
 
     # Messages first, memberships second, the channel last. If this is
     # interrupted the room still exists and can be deleted again — the reverse
@@ -7488,12 +7576,14 @@ def last_activity(server, project=None):
     """
     newest = None
     try:
-        for m in rows(server, "messages"):
-            at = (m.get("created_at") or 0) / 1000.0
-            if at and (newest is None or at > newest[0]):
-                newest = (at, "a message")
+        latest, _ = listed(server, "messages", limit=1, order_by=[
+            {"column": "created_at", "direction": "desc"}])
     except SystemExit:
         return None                 # could not look; NOT "nothing happened"
+    for m in latest:
+        at = (m.get("created_at") or 0) / 1000.0
+        if at:
+            newest = (at, "a message")
     mark = os.path.join(project or project_dir(), ".llm_chat", "probe",
                         "post-tool-use")
     try:

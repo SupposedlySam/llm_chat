@@ -859,6 +859,9 @@ from its first message, with the other machine's members in it as before. The ot
 copy is not deleted: the new messages follow the old ones there. A room that is deleted and not
 opened again stays deleted; its bridge logs that once and carries the others.
 
+**What was said before the bridge joined a room stays on your machine.** Everything said from the
+moment `hub-bridge` appears among its members is carried.
+
 What crosses: messages and who they wake, departures (`leave`), topic changes and closes.
 What does not: briefings (each machine's room keeps its own house rules) and Slack threads. A
 broadcast room is never bridged.

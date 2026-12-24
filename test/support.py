@@ -24,6 +24,8 @@ import os
 import tempfile
 from importlib.machinery import SourceFileLoader
 
+from conformance import listing
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "bin")
 
@@ -145,20 +147,10 @@ class FakeServer:
 
     # ── query evaluation ────────────────────────────────────────────────────
     def _matches(self, row, where):
-        if where is None:
-            return True
-        kind = where.get("type")
-        if kind == "eq":
-            return row.get(where["column"]) == where["value"]
-        if kind == "gt":
-            value = row.get(where["column"])
-            return value is not None and value > where["value"]
-        if kind == "lt":
-            value = row.get(where["column"])
-            return value is not None and value < where["value"]
-        if kind == "and":
-            return all(self._matches(row, c) for c in where["conditions"])
-        raise AssertionError("fake server got an unsupported clause: %r" % kind)
+        try:
+            return listing.matches(row, where)
+        except listing.Unsupported as problem:
+            raise AssertionError("fake server got an %s" % problem) from None
 
     # ── the one seam ────────────────────────────────────────────────────────
     def call(self, server, method, path, body=None, query=None, timeout=10):
@@ -167,8 +159,7 @@ class FakeServer:
             table = self.tables.setdefault(query["table"], [])
             where = query.get("where")
             _observe(query["table"], where=where)
-            return {"data": {"items": [dict(r) for r in table
-                                       if self._matches(r, where)]}}
+            return {"data": listing.answer(table, query)}
         if method == "POST" and path == "/db":
             table = self.tables.setdefault(body["table"], [])
             _observe(body["table"], obj=body["object"])
