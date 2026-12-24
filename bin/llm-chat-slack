@@ -163,21 +163,22 @@ _READ_STATE = {"broken": False}
 #   held         why nothing is leaving, once it is a hold (beat() writes it)
 #   later_polls  consecutive polls that ended on a LATER
 #   metadata     whether relays carry the room/seq stamp
-#   position     the last message this process settled (SLACK-006); it wins
-#                over the file while the process lives, so a file that cannot
-#                be written costs nothing until a restart
-#   unsaved      the position file could not be written, and that was said
 #   caught_up    a position from an earlier process has been claimed once
 #   taken_seen   the highest seq already reported as taken by another reader
 #   shared       what another reader took: beat() writes it for doctor/say
 #   born         the room's created_at, looked up once per process
 _OUT = {"uncommitted": None, "unsure": None, "looked": False, "mine": [],
         "not_before": 0, "held": None, "later_polls": 0, "wedged_polls": 0,
-        "metadata": True, "position": None, "unsaved": False,
-        "caught_up": False, "taken_seen": 0, "shared": None, "born": None}
+        "metadata": True, "caught_up": False, "taken_seen": 0,
+        "shared": None, "born": None}
 
-# The stamp each relay carries: Slack message metadata, matched on room and
-# seq when the bridge has to find out whether a post landed.
+# {path: value} for each state file the last write of which failed. It wins
+# over the file while this process lives, so a checkout that cannot be written
+# costs nothing until a restart (SLACK-007b).
+_KEPT = {}
+
+# The stamp each relay carries: Slack message metadata, matched on room, seq
+# and the time the message was said (`same_stamp`) when the bridge has to find out whether a post landed.
 META_TYPE = "llm_chat_relay"
 # A message posted this long after it was said is marked "(said 3 h ago)".
 LATE_SEC = 600
@@ -299,14 +300,6 @@ class Slack:
         return self._call("conversations.replies", params=params)
 
 
-def read_cursor():
-    try:
-        with open(CURSOR) as f:
-            return (json.load(f) or {}).get("oldest")
-    except (OSError, ValueError):
-        return None
-
-
 def own_tmp(path):
     """A scratch path no other process will write, for write-then-replace.
 
@@ -316,11 +309,59 @@ def own_tmp(path):
     lamp-owner, who lost three wishes to it under fan-out with every publish
     printing "granted".
 
-    This bridge is a long-lived loop writing four state files while commands
+    This bridge is a long-lived loop writing its state files while commands
     run beside it, so the same-session concurrency they scoped it to is
     exactly this process's normal condition.
     """
     return "%s.tmp.%d" % (path, os.getpid())
+
+
+def write_whole(path, value):
+    """VALUE as JSON at PATH, replaced in one step. Raises what the
+    filesystem raises."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = own_tmp(path)
+    with open(tmp, "w") as f:
+        json.dump(value, f)
+    os.replace(tmp, path)
+
+
+def load_state(path):
+    """What was last saved at PATH, or None: no file, or not JSON."""
+    if path in _KEPT:
+        return json.loads(_KEPT[path])
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def save_state(path, value):
+    """Save VALUE at PATH, or keep it in memory and say so once.
+
+    THE ONE WAY THIS BRIDGE KEEPS STATE. A write that raised used to end the
+    bridge after its first post, in a checkout the README says it runs in
+    (SLACK-007b). What it relays matters more than what it remembers: a state
+    file saves a repeat after a restart, and nothing before one."""
+    try:
+        write_whole(path, value)
+        _KEPT.pop(path, None)
+    except (OSError, ValueError) as problem:
+        if path not in _KEPT:
+            print("could not save %s (%s) — kept in memory, and forgotten "
+                  "when this bridge stops"
+                  % (os.path.basename(path), problem), file=sys.stderr)
+        _KEPT[path] = json.dumps(value)
+
+
+def bounded(entries):
+    """The newest MAX_THREADS of a dict that would otherwise only grow."""
+    return dict(list(entries.items())[-MAX_THREADS:])
+
+
+def read_cursor():
+    return (load_state(CURSOR) or {}).get("oldest")
 
 
 def beat(room):
@@ -348,26 +389,18 @@ def beat(room):
     `doctor` decides how long that stays worth saying, not this.
     """
     try:
-        os.makedirs(os.path.dirname(ALIVE), exist_ok=True)
-        tmp = own_tmp(ALIVE)
         record = {"room": room, "at": int(now() * 1000), "pid": os.getpid()}
         if _OUT["held"]:
             record["held"] = _OUT["held"]
         if _OUT["shared"]:
             record["shared"] = _OUT["shared"]
-        with open(tmp, "w") as f:
-            json.dump(record, f)
-        os.replace(tmp, ALIVE)
+        write_whole(ALIVE, record)
     except Exception:
         pass
 
 
 def write_cursor(ts):
-    os.makedirs(os.path.dirname(CURSOR), exist_ok=True)
-    tmp = own_tmp(CURSOR)
-    with open(tmp, "w") as f:
-        json.dump({"oldest": ts}, f)
-    os.replace(tmp, CURSOR)
+    save_state(CURSOR, {"oldest": ts})
 
 
 def now():
@@ -427,22 +460,11 @@ def read_asked():
     from parents to senders, and searching it backwards would pick the oldest
     thread rather than the one just asked.
     """
-    try:
-        with open(ASKED) as f:
-            return json.load(f) or {}
-    except (OSError, ValueError):
-        return {}
+    return load_state(ASKED) or {}
 
 
 def write_asked(asked):
-    if len(asked) > MAX_THREADS:
-        for old in list(asked)[:len(asked) - MAX_THREADS]:
-            del asked[old]
-    os.makedirs(os.path.dirname(ASKED), exist_ok=True)
-    tmp = own_tmp(ASKED)
-    with open(tmp, "w") as f:
-        json.dump(asked, f)
-    os.replace(tmp, ASKED)
+    save_state(ASKED, bounded(asked))
 
 
 def note_question(message, addressing):
@@ -505,30 +527,15 @@ def read_reply_state():
     have relayed. Separate from the thread map because that one answers "whose
     thread is this" and is bounded by relays out; this one answers "what have I
     already carried in" and is bounded by threads with replies."""
-    try:
-        with open(REPLIES) as f:
-            return json.load(f) or {}
-    except (OSError, ValueError):
-        return {}
+    return load_state(REPLIES) or {}
 
 
 def write_reply_state(state):
-    if len(state) > MAX_THREADS:
-        for old in list(state)[:len(state) - MAX_THREADS]:
-            del state[old]
-    os.makedirs(os.path.dirname(REPLIES), exist_ok=True)
-    tmp = own_tmp(REPLIES)
-    with open(tmp, "w") as f:
-        json.dump(state, f)
-    os.replace(tmp, REPLIES)
+    save_state(REPLIES, bounded(state))
 
 
 def read_threads():
-    try:
-        with open(THREADS) as f:
-            return json.load(f) or {}
-    except (OSError, ValueError):
-        return {}
+    return load_state(THREADS) or {}
 
 
 def remember_thread(ts, sender):
@@ -547,14 +554,7 @@ def remember_thread(ts, sender):
         return
     threads = read_threads()
     threads[ts] = sender
-    if len(threads) > MAX_THREADS:
-        for old in list(threads)[:len(threads) - MAX_THREADS]:
-            del threads[old]
-    os.makedirs(os.path.dirname(THREADS), exist_ok=True)
-    tmp = own_tmp(THREADS)
-    with open(tmp, "w") as f:
-        json.dump(threads, f)
-    os.replace(tmp, THREADS)
+    save_state(THREADS, bounded(threads))
 
 
 def waiting_for_human(room, identity):
@@ -674,11 +674,7 @@ def position_key(config):
 def read_position(config):
     """The saved position, or None: no file, an unreadable one, or one kept
     for another server, room or identity all count as no position."""
-    try:
-        with open(CLAIMED) as f:
-            found = json.load(f)
-    except (OSError, ValueError):
-        return None
+    found = load_state(CLAIMED)
     if not isinstance(found, dict):
         return None
     if any(found.get(k) != v for k, v in position_key(config).items()):
@@ -697,32 +693,18 @@ def born_of(room, fresh=False):
 
 
 def save_position(config, record):
-    """Move the position past RECORD. In memory first, so a file that cannot
-    be written costs nothing while this process lives; that failure is said
-    once. Written whole and replaced, so a reader never sees half of it."""
-    position = dict(position_key(config), born=born_of(config["room"]),
-                    seq=record.get("seq"), at=record.get("created_at"))
-    _OUT["position"] = position
+    """Move the position past RECORD."""
     _OUT["caught_up"] = True    # settle() claims it next
-    try:
-        os.makedirs(os.path.dirname(CLAIMED), exist_ok=True)
-        tmp = own_tmp(CLAIMED)
-        with open(tmp, "w") as f:
-            json.dump(position, f)
-        os.replace(tmp, CLAIMED)
-        _OUT["unsaved"] = False
-    except Exception as problem:
-        if not _OUT["unsaved"]:
-            _OUT["unsaved"] = True
-            print("could not save the bridge's read position (%s) — kept in "
-                  "memory; after a restart it reads from the server's cursor "
-                  "again" % problem, file=sys.stderr)
+    save_state(CLAIMED, dict(position_key(config),
+                             born=born_of(config["room"]),
+                             seq=record.get("seq"),
+                             at=record.get("created_at")))
 
 
 def forget_position():
     """The position means nothing here any more, and neither does the mark of
     what was already reported: both count in the old room's numbers."""
-    _OUT["position"] = None
+    _KEPT.pop(CLAIMED, None)
     _OUT["taken_seen"] = 0
     try:
         os.remove(CLAIMED)
@@ -742,9 +724,7 @@ def to_post(config):
     it, and read from the cursor). A birth that cannot be told is treated as
     a new room: reading from the cursor loses nothing the old way did not."""
     room, identity = config["room"], config["identity"]
-    position = _OUT["position"]
-    if position is None:
-        position = read_position(config)
+    position = read_position(config)
     if position is None:
         return peek_records(room, identity), []
     seq = position["seq"]
@@ -759,7 +739,6 @@ def to_post(config):
             return peek_records(room, identity), []
     later = [r for r in records if isinstance(r.get("seq"), int)
              and r["seq"] > seq]
-    _OUT["position"] = position
     # A position an earlier process saved may be past the server's cursor:
     # the post went, the claim did not (condition 1 of the review). Claimed
     # until it succeeds, so the cursor agrees; a claim below the cursor
@@ -1069,8 +1048,9 @@ def relay_key(config, message):
 
 
 def say(room, identity, text, addressing=None, thread=None, key=None):
-    """Post as the human. Via --file, so shell metacharacters in a Slack
-    message cannot be eaten before the CLI sees them.
+    """Post as the human. On stdin (`--file -`), so shell metacharacters in a
+    Slack message cannot be eaten before the CLI sees them, and nothing has
+    to be written in a checkout that may not be writable (SLACK-007b).
 
     Returns relay_outcome's answer: True, False (retry later) or SKIPPED.
     `key` is passed as `--once`, so a retry never stores the message twice.
@@ -1081,12 +1061,8 @@ def say(room, identity, text, addressing=None, thread=None, key=None):
     its own map of who-was-asked-where and guessed, which went wrong the moment
     two questions were outstanding.
     """
-    path = os.path.join(STATE, "slack-inbound.txt")
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w") as f:
-            f.write(text)
-        command = [sys.executable, CLI, "say", room, "--file", path,
+        command = [sys.executable, CLI, "say", room, "--file", "-",
                    "--as", identity] + list(addressing or [])
         if thread:
             command += ["--thread", thread]
@@ -1100,7 +1076,8 @@ def say(room, identity, text, addressing=None, thread=None, key=None):
         # silent; `--once` makes the retry of either safe.
         env = claim.budgeted(15)
         env["LLM_CHAT_SENDER"] = "human"
-        done = subprocess.run(command, capture_output=True, text=True,
+        done = subprocess.run(command, input=text, capture_output=True,
+                              text=True,
                               timeout=15, env=env)
     except Exception as problem:
         print("could not relay into #%s: %s" % (room, problem),
@@ -1288,8 +1265,27 @@ def render(sender, line, created_at=None, note=None):
 
 
 def stamp(config, record):
-    return {"event_type": META_TYPE,
-            "event_payload": {"room": config["room"], "seq": record.get("seq")}}
+    payload = {"room": config["room"], "seq": record.get("seq")}
+    if record.get("created_at"):
+        payload["created_at"] = record["created_at"]
+    return {"event_type": META_TYPE, "event_payload": payload}
+
+
+def same_stamp(config, record, post):
+    """Is this stamped Slack post this message?
+
+    ROOM AND SEQ ARE NOT ENOUGH. A room deleted and opened again under the
+    same name counts from #1 again, and its first message was taken for the
+    old room's and never posted (SLACK-005b). When it was said tells them
+    apart. A post from before the stamp carried that is settled by its words:
+    a wrong yes loses the message, a wrong no shows it twice."""
+    want = stamp(config, record)["event_payload"]
+    found = (post.get("metadata") or {}).get("event_payload") or {}
+    if any(found.get(k) != want[k] for k in ("room", "seq")):
+        return False
+    if "created_at" in found:
+        return found["created_at"] == want.get("created_at")
+    return same_words(record, post)
 
 
 def remember_mine(ts):
@@ -1325,15 +1321,21 @@ def said_the_same(body, sender, line):
     return re.fullmatch(head + re.escape(line), body) is not None
 
 
+def same_words(record, post):
+    return said_the_same(unescape(post.get("text") or "").strip(),
+                         record.get("from"),
+                         (record.get("text") or "").strip())
+
+
 def already_posted(config, slack, record, parent):
     """Is this message in Slack already? Its ts, or False. Raises LookFailed
     when it could not look: posting blind could post it twice.
 
     THE STAMP DECIDES WHEN THERE IS ONE. Each relay carries the room and seq
-    it came from as message metadata. If any bot post in the window shows our
-    stamp, the channel demonstrably returns metadata, and only a stamp with
-    this room and seq is this message: another post with the same words is a
-    different message.
+    it came from, and when it was said, as message metadata. If any bot post
+    in the window shows our stamp, the channel demonstrably returns metadata,
+    and only this message's stamp is this message (`same_stamp`): another
+    post with the same words is a different message.
 
     TEXT IS THE FALLBACK, for a run whose stamp was refused or a channel that
     shows no metadata. A bot post matches if it is this sender's line, and
@@ -1365,19 +1367,14 @@ def already_posted(config, slack, record, parent):
     stamped = [m for m in bots
                if (m.get("metadata") or {}).get("event_type") == META_TYPE]
     if _OUT["metadata"] and stamped:
-        want = {"room": config["room"], "seq": record.get("seq")}
         for message in stamped:
-            payload = (message.get("metadata") or {}).get("event_payload") or {}
-            if {"room": payload.get("room"), "seq": payload.get("seq")} == want:
+            if same_stamp(config, record, message):
                 return message.get("ts") or True
         return False
-    sender = record.get("from")
-    line = (record.get("text") or "").strip()
     for message in bots:
         if message.get("ts") in _OUT["mine"]:
             continue
-        body = unescape(message.get("text") or "").strip()
-        if said_the_same(body, sender, line):
+        if same_words(record, message):
             return message.get("ts") or True
     return False
 

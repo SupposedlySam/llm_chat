@@ -882,9 +882,42 @@ MUTATIONS = [
      '            return False\n        return False\n\n    def ensure_reader',
      "#learnings-style rooms leave the machine, carrying every agent's posts"),
     ("joining starts the bridge at the room's end", "bin/llm-chat-bridge",
-     '        st["up"] = count',
+     '        st["up"] = found.get("message_count") or 0',
      '        st["up"] = 0',
      "the whole backlog from before anyone agreed to share it is shipped"),
+    # ── a room deleted and opened again under the same name (HUB-001d)
+    ("a room opened again is noticed by its birth", "bin/llm-chat-bridge",
+     '            else found.get("created_at") != st["born"]',
+     '            else False',
+     "a reopened room's messages stay under the old mark and never leave"),
+    ("marks that name no room are the old room's when the reader is out",
+     "bin/llm-chat-bridge",
+     '        again = absent if st["born"] is None',
+     '        again = False if st["born"] is None',
+     "a room reopened before this version stays silent until it outgrows the "
+     "old one"),
+    ("a number on the hub is unique to the room's birth",
+     "bin/llm-chat-bridge",
+     '"origin_seq": st["base"] + message["seq"]})',
+     '"origin_seq": message["seq"]})',
+     "the hub takes a reopened room's #1 for the old #1 and drops it"),
+    ("a deleted room is not made again by its bridge", "bin/llm-chat-bridge",
+     '        if not found:\n            # Deleted',
+     '        if False:\n            # Deleted',
+     "a room its owner deleted is back within a cycle"),
+    ("a room that cannot be looked at waits", "bin/llm-chat-bridge",
+     '        if not found:\n            return None\n        st["up"]',
+     '        found = found or {}\n        st["up"]',
+     "one failed listing on the first run ships the whole backlog"),
+    ("the remote members come along to a reopened room",
+     "bin/llm-chat-bridge",
+     'for name in [self.reader] + here]):',
+     'for name in [self.reader]]):',
+     "the other machine's agents are gone from the room until each speaks"),
+    ("who left stays out of a reopened room", "bin/llm-chat-bridge",
+     '            st["left"].append(who)',
+     '            pass',
+     "an agent that left is put back into a room it never joined"),
     ("the bridge remembers its proxies", "bin/llm-chat-bridge",
      '        st["proxies"].append(name)',
      '        pass',
@@ -2702,18 +2735,36 @@ MUTATIONS = [
      "the bridge never has a position, reads only past the shared cursor, "
      "and what another reader took is lost as before"),
 
-    ("the position in memory wins over the file", "bin/llm-chat-slack",
-     '    position = _OUT["position"]\n    if position is None:\n'
-     '        position = read_position(config)',
-     '    position = read_position(config)',
+    ("state kept in memory wins over the file", "bin/llm-chat-slack",
+     '    if path in _KEPT:',
+     '    if False:',
      "a position file that cannot be written drops the bridge back to the "
      "shared cursor at once, not at the next restart"),
 
-    ("a position file that cannot be written is said once",
+    ("a state file that cannot be written is said once",
      "bin/llm-chat-slack",
-     '        if not _OUT["unsaved"]:',
+     '        if path not in _KEPT:',
      '        if True:',
      "the bridge log repeats the same failure for every message it posts"),
+    ("a state file that saves again is read from the file again",
+     "bin/llm-chat-slack",
+     '        _KEPT.pop(path, None)\n    except',
+     '        pass\n    except',
+     "one failed save freezes that state for the life of the process"),
+    ("a growing state file keeps its newest entries", "bin/llm-chat-slack",
+     '[-MAX_THREADS:])',
+     '[:MAX_THREADS])',
+     "after 200 threads the bridge follows only the oldest ones, and every "
+     "new question's answer goes unheard"),
+    ("a stamp says when its message was said", "bin/llm-chat-slack",
+     '        return found["created_at"] == want.get("created_at")',
+     '        return True',
+     "the first messages of a room deleted and opened again are taken for "
+     "the old room's and never reach the person"),
+    ("a stamp without a time is settled by its words", "bin/llm-chat-slack",
+     '    return same_words(record, post)\n\n\ndef remember_mine',
+     '    return True\n\n\ndef remember_mine',
+     "the same, against posts made before the stamp carried the time"),
 
     ("a position for another server, room or identity is not used",
      "bin/llm-chat-slack",
@@ -2753,8 +2804,8 @@ MUTATIONS = [
      "and counted again each time"),
 
     ("a recreated room starts with nothing reported", "bin/llm-chat-slack",
-     '    _OUT["position"] = None\n    _OUT["taken_seen"] = 0',
-     '    _OUT["position"] = None',
+     '    _KEPT.pop(CLAIMED, None)\n    _OUT["taken_seen"] = 0',
+     '    _KEPT.pop(CLAIMED, None)',
      "a second reader in a room deleted and opened again goes unreported "
      "until the new room outgrows the old one"),
 
@@ -5138,6 +5189,11 @@ NOT_SWEPT = {
         "the namespace",
     "bin/llm-chat-bridge:Bridge.cli": "routes each call to its identity's project; "
         "every relay test fails without it (the impersonation refusal)",
+    "bin/llm-chat-bridge:Bridge.look": "one listing read as record, {} or "
+        "None; swept through the deleted-room and cannot-be-looked-at "
+        "mutations of its two callers",
+    "bin/llm-chat-bridge:Bridge.join": "one CLI call; a refused join is "
+        "asserted for a proxy and for a reopened room",
     "bin/llm-chat-bridge:Bridge.cycle": "the loop body; every bridge test drives it",
     "bin/llm-chat-bridge:check": "asserted directly over HTTP: reachable, "
         "namespace mismatch, and no config",
@@ -5464,8 +5520,8 @@ NOT_SWEPT = {
     "bin/llm-chat-slack:write_cursor": "atomicity asserted directly",
     "bin/llm-chat-slack:waiting_for_human": "asserted directly, including that "
         "it never passes --all, which would relay the human's own answers back",
-    "bin/llm-chat-slack:say": "asserted directly, including that it sends via "
-        "--file so a Slack message containing backticks survives",
+    "bin/llm-chat-slack:say": "asserted directly, including that it sends on "
+        "stdin so a Slack message containing backticks survives",
     "bin/llm-chat-slack:check": "every Slack error branch asserted directly, "
         "and that --check posts nothing",
     "bin/llm-chat-slack:main": "both entry paths and the loop asserted directly",
@@ -5476,8 +5532,15 @@ NOT_SWEPT = {
         "through the late label, whose threshold is swept",
     "bin/llm-chat-slack:render": "the sender, the late mark and the thread "
         "note asserted directly in the posted text",
-    "bin/llm-chat-slack:stamp": "room and seq asserted directly in the "
+    "bin/llm-chat-slack:stamp": "room, seq and time asserted directly in the "
         "metadata sent, and every stamp match depends on them",
+    "bin/llm-chat-slack:same_words": "said_the_same over one record and one "
+        "post; swept through the two stamp mutations and asserted with and "
+        "without a stamp",
+    "bin/llm-chat-slack:write_whole": "atomicity and the created directory "
+        "asserted through every state file, and a failure through save_state",
+    "bin/llm-chat-slack:save_position": "one save_state of asserted fields; "
+        "PositionTest reads the file back",
     "bin/llm-chat-slack:remember_mine": "a list append with a bound; the "
         "exclusion it feeds is swept in already_posted",
     "bin/llm-chat-slack:pump_in": "SHOULD BE SWEPT — cursor advance past bot "
@@ -5702,7 +5765,7 @@ NOT_SWEPT = {
         "plus a payload with no tool_response and one whose tool_response is "
         "not a dict — this runs after every Bash call, so odd input must "
         "return \"\" rather than raise",
-    "bin/llm-chat-slack:own_tmp": "a copy of the CLI's; this file's four state writes "
+    "bin/llm-chat-slack:own_tmp": "a copy of the CLI's; this file's state writes "
         "are the ones most exposed, since the bridge is a long-lived loop "
         "writing while commands run beside it",
     "bin/llm_chat:do_owed": "its three exit codes are the contract other "

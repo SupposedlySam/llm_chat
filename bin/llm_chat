@@ -9229,6 +9229,9 @@ def do_channels(server, show_closed=False, as_json=False, mine=False,
             "briefing_by": c.get("briefing_by"),
             "message_count": c.get("message_count", 0),
             "max_messages": c.get("max_messages", DEFAULT_MAX_MESSAGES),
+            # A reopened room is a new one under an old name; the hub bridge
+            # keeps its marks per birth (HUB-001d), as --counts does for Slack.
+            "created_at": c.get("created_at"),
             "members": sorted(m["identity"] for m in members
                               if m["channel"] == c["name"]),
             "done": sorted(m["identity"] for m in members

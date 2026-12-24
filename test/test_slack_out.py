@@ -423,6 +423,39 @@ class LookTest(OutFixture):
                          {"event_type": self.mod.META_TYPE,
                           "event_payload": {"room": "human", "seq": 7}})
 
+    def test_the_STAMP_says_when_the_message_was_said(self):
+        self.room(record(7, created_at=self.NOW * 1000))
+        self.slack()
+        self.poll()
+        self.assertEqual(
+            self.fake_slack.posts[0][2]["event_payload"],
+            {"room": "human", "seq": 7, "created_at": self.NOW * 1000})
+
+    def stamped_post(self, text, **payload):
+        """A post already in Slack, stamped #1 of this room."""
+        return {"ts": "%f" % self.NOW, "text": text, "bot_id": "B1",
+                "metadata": {"event_type": self.mod.META_TYPE,
+                             "event_payload": dict({"room": "human", "seq": 1},
+                                                   **payload)}}
+
+    def test_the_same_number_in_a_room_OPENED_AGAIN_is_another_message(self):
+        """SLACK-005b. Even with the same words, said at another time."""
+        self.room(record(1, text="ok", created_at=self.NOW * 1000))
+        self.slack(stored=[self.stamped_post(
+            "*bob*: ok", created_at=self.NOW * 1000 - 5000)])
+        self.poll()
+        self.assertEqual(self.posted_texts(), ["*bob*: ok"])
+
+    def test_a_stamp_that_does_not_say_WHEN_is_settled_by_its_words(self):
+        """Posts made before the stamp carried the time."""
+        for words, posted in (("*bob*: old words", 1), ("*bob*: message 1", 0)):
+            with self.subTest(words=words):
+                self.setUp()
+                self.room(record(1, created_at=self.NOW * 1000))
+                self.slack(stored=[self.stamped_post(words)])
+                self.poll()
+                self.assertEqual(len(self.fake_slack.posts), posted)
+
     def test_a_post_that_LANDED_with_its_answer_lost_is_not_sent_twice(self):
         self.room(record(1))
         self.slack(LANDED_BUT_LOST)
@@ -812,6 +845,22 @@ class SecondReaderTest(OutFixture):
         self.assertEqual(room.cursor, 1, "the claim never caught up")
 
     # ── a position that cannot be saved or read ─────────────────────────────
+
+    def test_a_state_file_that_SAVES_AGAIN_is_the_answer_again(self):
+        """What was kept in memory is only for as long as it cannot be saved:
+        a person deletes this file to skip a backlog."""
+        blocked = os.path.join(self.tmp.name, "blocked")
+        with open(blocked, "w"):
+            pass
+        path = os.path.join(blocked, "state.json")
+        with redirect_stderr(io.StringIO()):
+            self.mod.save_state(path, {"n": 1})
+        self.assertEqual(self.mod.load_state(path), {"n": 1})
+        os.unlink(blocked)
+        self.mod.save_state(path, {"n": 2})
+        self.assertEqual(self.mod.load_state(path), {"n": 2})
+        os.unlink(path)
+        self.assertIsNone(self.mod.load_state(path))
 
     def test_a_position_that_CANNOT_BE_SAVED_is_kept_in_memory(self):
         """Condition 2. Said once, and nothing posted twice."""

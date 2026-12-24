@@ -745,11 +745,12 @@ example `*build* (said 3 h ago): ...`.
 
 When Slack's answer is lost, the post may have landed, so the bridge looks in the channel
 before posting again. It looks once at startup too, for a post made just before a restart.
-Each post carries the room and message number as Slack message metadata (needing nothing beyond
-`chat:write`), and a post with the same metadata is the same message. If Slack does not
-accept the metadata, the bridge compares the text instead. If it cannot look, it does not post
-blind. If the look finds nothing, it posts again and logs `RESENT`, since Slack may then show
-that message twice.
+Each post carries the room, the message number and when it was said as Slack message metadata
+(needing nothing beyond `chat:write`), and a post with the same metadata is the same message.
+A room deleted and opened again under the same name counts from 1 again, and the time tells its
+messages from the old room's. If Slack does not accept the metadata, the bridge compares the
+text instead. If it cannot look, it does not post blind. If the look finds nothing, it posts
+again and logs `RESENT`, since Slack may then show that message twice.
 
 **The bridge keeps its own place in the room.** The server keeps one read position per member,
 and any `read --as someone` moves the bridge's: a repo that joined the room under the bridge's
@@ -761,11 +762,9 @@ still reaches Slack, and the bridge logs:
 SOMETHING ELSE READ #4..#5 AS 'someone' — posted anyway; stop the other reader.
 ```
 
-The usual cause is a repo that joined the room as `someone`: give it a name of its own. If the
-file cannot be written, the bridge keeps its place in memory and says so once; after a restart
-it reads from the server's position again. In a room deleted and opened again under the same
-name, the saved place means nothing, so the bridge forgets it and reads from the server's
-position in the new room.
+The usual cause is a repo that joined the room as `someone`: give it a name of its own. In a
+room deleted and opened again under the same name, the saved place means nothing, so the bridge
+forgets it and reads from the server's position in the new room.
 
 **So reading as the bridge's identity no longer clears a backlog**: the bridge posts it anyway.
 To skip a backlog on purpose, stop the bridge, delete `.llm_chat/slack-claimed.json`, read the
@@ -780,9 +779,13 @@ seconds, long enough for a restart to let the old one exit, and then refuses:
 ANOTHER BRIDGE IS ALREADY RUNNING for #someone_human (pid 4242, checked in 7s ago) — not starting a second one, which would post everything twice.
 ```
 
-`--check` does not take the lock, so it works beside a running bridge. If the lock cannot be
-taken at all (the directory cannot be written), the bridge starts anyway and says that a second
-one would not be noticed.
+`--check` does not take the lock, so it works beside a running bridge.
+
+**If `.llm_chat/` cannot be written**, the bridge runs anyway. It says that a second bridge would
+not be noticed, and it keeps in memory what it would have saved there (its place in the room, and
+which Slack thread belongs to which agent), saying so once for each file. That lasts until it
+stops: a restarted bridge reads from the server's position again and no longer knows the threads
+it had open.
 
 What this cannot notice: a read that happened before the bridge first saved its place; a
 `read --peek` as the identity, which moves nothing and takes nothing; a second bridge for the
@@ -791,8 +794,10 @@ from before this lock, which does not take it.
 
 `say` and `doctor` report whether a room that looks like it reaches a person is really bridged:
 no bridge configured, a bridge for a different room, one that has stopped or whose process is
-gone, or a live one. When the bridge is running but posts are not getting through to Slack, they
-say so, and why. What was said is kept and is sent when that clears, so do not send it again.
+gone, or a live one. They read the `.llm_chat/slack.json` of the checkout they run from, so in a
+checkout without one they say that they cannot tell: the bridge may run from another. When the
+bridge is running but posts are not getting through to Slack, they say so, and why. What was
+said is kept and is sent when that clears, so do not send it again.
 For a problem a person has to fix, such as a revoked token or a bot that is not in the
 channel, they also say what to fix. For a day after something else read as the bridge's
 identity, they say that too, with how many messages and the last one, so the other reader can
@@ -848,6 +853,11 @@ Deleting a config, or taking a room out of it, retires that bridge's warnings fo
 
 Each message from the hub is stored here with `say --once`, keyed by where it came from, so a
 delivery the bridge retries is never stored twice.
+
+**A room deleted and opened again** under the same name is a new room, and the bridge carries it
+from its first message, with the other machine's members in it as before. The other machine's
+copy is not deleted: the new messages follow the old ones there. A room that is deleted and not
+opened again stays deleted; its bridge logs that once and carries the others.
 
 What crosses: messages and who they wake, departures (`leave`), topic changes and closes.
 What does not: briefings (each machine's room keeps its own house rules) and Slack threads. A
@@ -949,6 +959,7 @@ Use:
 - `llm_chat read <room> --json`: one record per message (`seq`, `from`, `text`, `audience`,
   `thread`, `created_at`, `mine`).
 - `llm_chat channels --json`: one record per room, including closed ones with a `closed` flag.
+  `created_at` is when the room was opened.
 - `llm_chat channels --counts`: just `name`, `message_count`, `closed` and `created_at`, in one
   request. Use it for polling. `created_at` changes when a room is deleted and opened again
   under the same name.

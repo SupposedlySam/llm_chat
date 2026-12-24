@@ -34,6 +34,15 @@ message that did not relay stops the pump there; the next poll retries it.
 The hub is idempotent on (origin, local seq), so a retry after a lost response
 is not a second message. This is the Slack bridge's rule, learnt there.
 
+A ROOM IS ITS BIRTH, NOT ITS NAME. A room deleted and opened again under the
+same name counts from #1 again, so the marks belong to the room's
+`created_at`. A new one is joined afresh and carried from its first message
+(it was configured before it was opened, so nothing in it is a backlog), and
+the remote members come along. A message's number on the hub is its local seq
+plus the room's birth: unique across every room of that name, so neither the
+hub nor the other machines (which key what they store on it) take a new
+message for an old one. Rooms bridged before this keep plain numbers.
+
 WHAT IS MIRRORED. Messages, with their audience; departures (`leave`), topic
 changes and closes, replayed with the same verbs so each side's room behaves
 natively. NOT mirrored: briefings (each machine's room keeps its own house
@@ -155,6 +164,9 @@ def write_state(state, path=STATE_FILE):
 def room_state(state, room):
     st = state.setdefault(room, {"up": None, "down": 0, "proxies": []})
     st.setdefault("announced", [])
+    st.setdefault("left", [])       # proxies whose agent left the room
+    st.setdefault("born", None)     # the `created_at` these marks belong to
+    st.setdefault("base", 0)        # added to a local seq on the hub
     return st
 
 
@@ -343,6 +355,7 @@ class Bridge:
         # carries nothing after it.
         self.pushed_at = None
         self.push_failed = {}
+        self.gone = set()       # rooms said to be deleted, so it is said once
 
     def cli(self, args, text=None):
         """One CLI call, in the project of the identity it acts `--as`."""
@@ -353,59 +366,107 @@ class Bridge:
     def save(self):
         write_state(self.state, self.state_path)
 
-    def refuse_broadcast(self, room):
-        """True when the room must not be bridged: it is a broadcast room."""
-        code, out, _ = self.cli(["channels", "--json"])
-        if code != 0:
-            return False
+    def look(self, room):
+        """The room's record: {} when there is no such room, None when the
+        rooms could not be listed."""
+        code, out, err = self.cli(["channels", "--json", "--all"])
         try:
-            rooms = {c.get("name"): c for c in json.loads(out)}
+            listing = json.loads(out) if code == 0 else None
         except ValueError:
-            return False
-        if rooms.get(room, {}).get("broadcast"):
+            listing = None
+        if listing is None:
+            print("cannot look at #%s: %s" % (room, (err or out).strip()),
+                  file=sys.stderr)
+            return None
+        return next((c for c in listing if c.get("name") == room), {})
+
+    def refuse_broadcast(self, room, found):
+        """True when the room must not be bridged: it is a broadcast room."""
+        if found.get("broadcast"):
             print("REFUSING to bridge #%s: it is a broadcast room, and those "
                   "reach every agent\n  on the machine. Bridge a room opened "
                   "for the purpose." % room, file=sys.stderr)
             return True
         return False
 
-    def ensure_reader(self, room):
-        """Join the room as this bridge's reader, creating it if needed, and
-        start the up-mark at the room's current end — like any join, the
-        bridge does not ship a backlog nobody asked to share."""
+    def ensure_reader(self, room, found):
+        """The record of a room this bridge's reader is in and whose marks
+        are its own, or None when the room cannot be carried now."""
         st = room_state(self.state, room)
-        if st["up"] is not None:
-            return True
-        code, out, err = self.cli(["join", room, "--as", self.reader])
+        if st["up"] is None:
+            return self.first_join(room, st)
+        if not found:
+            # Deleted, and not opened again. Joining would make it again.
+            if room not in self.gone:
+                self.gone.add(room)
+                print("#%s was deleted on this machine — not carried until "
+                      "it is opened again" % room, file=sys.stderr)
+            return None
+        self.gone.discard(room)
+        absent = self.reader not in (found.get("members") or [])
+        # Marks from before `born` was kept do not say which room they are
+        # of; a room its reader never joined is not that one.
+        again = absent if st["born"] is None \
+            else found.get("created_at") != st["born"]
+        if again:
+            return found if self.start_again(room, st, found) else None
+        if absent and not self.join(room, self.reader):
+            return None
+        st["born"] = found.get("created_at")
+        return found
+
+    def join(self, room, name):
+        code, out, err = self.cli(["join", room, "--as", name])
         if code != 0:
-            print("cannot join #%s as %s: %s" % (room, self.reader,
+            print("cannot join #%s as %s: %s" % (room, name,
                                                  (err or out).strip()),
                   file=sys.stderr)
-            return False
-        code, out, _ = self.cli(["channels", "--json", "--all"])
-        count = 0
-        if code == 0:
-            for c in json.loads(out or "[]"):
-                if c.get("name") == room:
-                    count = c.get("message_count") or 0
-        st["up"] = count
+        return code == 0
+
+    def first_join(self, room, st):
+        """Join the room, creating it if needed, and start the up-mark at its
+        current end — like any join, the bridge does not ship a backlog
+        nobody asked to share. An end that cannot be told is asked for again
+        at the next cycle, never taken for 0."""
+        if not self.join(room, self.reader):
+            return None
+        found = self.look(room)
+        if not found:
+            return None
+        st["up"] = found.get("message_count") or 0
+        st["born"] = found.get("created_at")
+        st["base"] = st["born"] or 0
         self.save()
+        return found
+
+    def start_again(self, room, st, found):
+        """New marks for a room opened again under the same name. All of it
+        or none: the marks change only once everybody is in, so a join that
+        failed is tried again before anything is carried.
+
+        The remote members are joined here because nothing else would: their
+        announcements are behind the down mark and never come again."""
+        here = [n for n in st["proxies"] if n not in st["left"]]
+        if not all([self.join(room, name) for name in [self.reader] + here]):
+            return False
+        st["born"] = found.get("created_at")
+        st.update(up=0, base=st["born"] or 0, proxies=here, left=[])
+        self.save()
+        print("#%s was opened again on this machine — carried from its first "
+              "message" % room, file=sys.stderr)
         return True
 
     def ensure_proxy(self, room, name):
         st = room_state(self.state, room)
         if name in st["proxies"]:
             return True
-        code, out, err = self.cli(["join", room, "--as", name])
-        if code != 0:
-            print("cannot add proxy %s to #%s: %s"
-                  % (name, room, (err or out).strip()), file=sys.stderr)
+        if not self.join(room, name):
             return False
         st["proxies"].append(name)
         self.save()
         return True
 
-    def announce_members(self, room):
+    def announce_members(self, room, members):
         """Tell the hub who is in this room, once per member.
 
         Without this a remote agent cannot be addressed until it has SPOKEN:
@@ -413,17 +474,9 @@ class Bridge:
         until then `say --to bob.owner` is refused as "not in the room".
         The announcement creates the proxy on the far side and posts nothing
         there. Its origin_seq counts DOWN from -1, so it can never collide
-        with a message's local seq, which counts up from 1.
+        with a message's number, which counts up from 1.
         """
         st = room_state(self.state, room)
-        code, out, _ = self.cli(["channels", "--json"])
-        if code != 0:
-            return 0
-        try:
-            members = next((c.get("members") or [] for c in json.loads(out)
-                            if c.get("name") == room), [])
-        except ValueError:
-            return 0
         sent = 0
         for name in members:
             if name in st["proxies"] or name == self.reader \
@@ -469,7 +522,7 @@ class Bridge:
                     "audience": audience_up(message.get("audience"), self.ns,
                                             st["proxies"]),
                     "kind": kind, "extra": extra,
-                    "origin_seq": message["seq"]})
+                    "origin_seq": st["base"] + message["seq"]})
             if status not in (200, 201):
                 print("hub refused #%s seq %d (HTTP %d): %s — will retry"
                       % (room, message["seq"], status,
@@ -506,10 +559,18 @@ class Bridge:
                 continue
             if not self.deliver(room, message):
                 break
+            self.note_departure(st, message)
             st["down"] = message["seq"]
             posted += 1
         self.save()
         return posted
+
+    def note_departure(self, st, message):
+        """Who has left, so a room opened again is not given them back."""
+        who = message["from"]
+        st["left"] = [n for n in st["left"] if n != who]
+        if message.get("kind") == "leave":
+            st["left"].append(who)
 
     def deliver(self, room, message):
         proxy = message["from"]
@@ -621,9 +682,13 @@ class Bridge:
     def cycle(self):
         moved = 0
         for room in self.config["rooms"]:
-            if self.refuse_broadcast(room) or not self.ensure_reader(room):
+            found = self.look(room)
+            if found is None or self.refuse_broadcast(room, found):
                 continue
-            self.announce_members(room)
+            found = self.ensure_reader(room, found)
+            if not found:
+                continue
+            self.announce_members(room, found.get("members") or [])
             moved += self.pump_up(room) + self.pump_down(room)
         return moved
 

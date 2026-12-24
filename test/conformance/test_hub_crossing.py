@@ -8,6 +8,8 @@ message outside the sender's namespace is the hub's own promise, judged by the
 hub's suite (HUB-001b); REMOTE ending two minutes after a bridge stops needs a
 clock (HUB-001c).
 """
+import time
+
 from .bridges import HUB_ROOM as ROOM, HubCase
 from .harness import proves
 
@@ -136,8 +138,11 @@ class RestartTest(HubCase):
         self.a.server.stop()
         hub.post(ROOM, "bob", "bob.owner", "while down", 1)
         asked = hub.gets(ROOM)
-        self.wait(lambda: hub.gets(ROOM) >= asked + 2,
-                  "the bridge to read the hub twice while its server is down")
+        # Room for a bridge that reads the hub meanwhile to mishandle what it
+        # got; one that waits for its own server first has nothing to lose.
+        settled = time.time() + 2
+        self.wait(lambda: hub.gets(ROOM) >= asked + 2
+                  or time.time() > settled, "a few cycles with it down")
         self.a.server.start(port)
         self.wait_said(self.a, "bob.owner", "while down")
         self.a.ok("say", ROOM, "after")

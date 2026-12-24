@@ -265,7 +265,6 @@ class RepoDamageTest(unittest.TestCase):
                 deliver.WATERMARK,
                 hub.STATE_FILE, os.path.join(hub.PROJECT, "joined.json"),
                 bridge.CURSOR, bridge.THREADS, bridge.REPLIES, bridge.ASKED,
-                os.path.join(bridge.STATE, "slack-inbound.txt"),
                 cli.maintenance_path(gate.ROOT),
                 cli.maintenance_lock(gate.ROOT)]
         for path in live:

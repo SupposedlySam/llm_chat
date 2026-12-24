@@ -499,6 +499,7 @@ class CliSeamTest(unittest.TestCase):
         self.mod = load("llm-chat-slack")
         self.mod.STATE = self.tmp.name
         self.calls = []
+        self.inputs = []
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -510,6 +511,7 @@ class CliSeamTest(unittest.TestCase):
             @staticmethod
             def run(argv, **kw):
                 outer.calls.append(argv)
+                outer.inputs.append(kw.get("input"))
                 if explode:
                     raise OSError("cli missing")
 
@@ -580,16 +582,15 @@ class CliSeamTest(unittest.TestCase):
         self.stub(explode=True)
         self.assertIsNone(self.mod.waiting_for_human("human", "me"))
 
-    def test_it_sends_via_file_so_the_shell_cannot_eat_the_text(self):
+    def test_it_sends_on_STDIN_so_the_shell_cannot_eat_the_text(self):
         """A Slack message can contain anything, including backticks — which a
         command line would substitute away before the CLI ever saw them."""
         self.stub()
         self.assertTrue(self.mod.say("human", "me", "run `date` now"))
         argv = self.calls[0]
         self.assertIn("--file", argv)
-        path = argv[argv.index("--file") + 1]
-        with open(path) as f:
-            self.assertEqual(f.read(), "run `date` now")
+        self.assertEqual(argv[argv.index("--file") + 1], "-")
+        self.assertEqual(self.inputs, ["run `date` now"])
 
     def test_a_failed_send_reports_false_rather_than_raising(self):
         self.stub(explode=True)
@@ -1053,8 +1054,7 @@ class RelayOutcomeTest(BridgeFixture):
             if "say" not in command:
                 return type("R", (), {"returncode": 0, "stderr": "",
                                       "stdout": rooms})()
-            with open(command[command.index("--file") + 1]) as f:
-                self.says.append((command, f.read()))
+            self.says.append((command, kw["input"]))
             code = self.codes.pop(0) if self.codes else 0
             if code is None:
                 raise subprocess.TimeoutExpired(command, 15)

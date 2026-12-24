@@ -207,6 +207,151 @@ class BridgeTest(unittest.TestCase):
         self.cycle()
         self.assertEqual(self.said_on_hub(), [])
 
+    # ── a room deleted and opened again (HUB-001d) ───────────────────────────
+    def reopen(self, machine, agent, born):
+        """The room deleted, and opened again by `agent` at `born`."""
+        for table in ("channels", "memberships", "messages"):
+            machine.fake.tables[table] = []
+        machine.fake.channel(ROOM, created_by=agent, created_at=born)
+        machine.fake.membership(ROOM, agent)
+
+    def members(self, machine):
+        return {m["identity"] for m in machine.fake.tables["memberships"]
+                if m["channel"] == ROOM}
+
+    def test_a_room_OPENED_AGAIN_is_carried_from_its_first_message(self):
+        self.cycle()
+        self.jonah.say("acme", "old one")
+        self.jonah.say("acme", "old two")
+        self.cycle(self.jonah, self.bob)
+        self.reopen(self.jonah, "acme", born=5000)
+        self.jonah.say("acme", "new one")
+        self.jonah.say("acme", "new two")
+        self.cycle(self.jonah, self.bob)
+        self.cycle(self.jonah, self.bob)
+        want = ["old one", "old two", "new one", "new two"]
+        self.assertEqual([m["text"] for m in self.said_on_hub()], want)
+        self.assertEqual([m["text"] for m in
+                          self.from_(self.bob, "jonah.acme")], want,
+                         "the other machine keys what it stores on the "
+                         "number, so a number used twice is a message lost")
+
+    def test_a_room_opened_again_still_has_its_REMOTE_members(self):
+        """Their announcements are behind the down mark and never come again,
+        so without this `say --to bob.owner` is refused in the new room."""
+        self.cycle()
+        self.cycle()
+        self.assertIn("bob.owner", self.members(self.jonah))
+        self.reopen(self.jonah, "acme", born=5000)
+        self.cycle(self.jonah)
+        self.assertIn("bob.owner", self.members(self.jonah))
+        self.jonah.say("acme", "still there?", "--to", "bob.owner")
+        self.cycle(self.jonah, self.bob)
+        self.assertEqual(self.from_(self.bob, "jonah.acme")[-1]["audience"],
+                         "owner")
+
+    def test_a_remote_member_who_LEFT_is_not_brought_back(self):
+        self.cycle()
+        self.bob.say("owner", "hello")
+        self.bob.fake.membership(ROOM, "other")
+        self.bob.fake.get_channel(ROOM)["created_by"] = "other"
+        self.cycle(self.bob, self.jonah)
+        self.bob.run(["leave", ROOM, "--as", "owner"])
+        self.cycle(self.bob, self.jonah)
+        self.reopen(self.jonah, "acme", born=5000)
+        self.cycle(self.jonah)
+        self.assertNotIn("bob.owner", self.members(self.jonah))
+        self.assertIn("bob.other", self.members(self.jonah))
+        self.bob.say("owner", "back again")
+        self.cycle(self.bob, self.jonah)
+        self.assertEqual([m["text"] for m in
+                          self.from_(self.jonah, "bob.owner")], ["back again"])
+        self.reopen(self.jonah, "acme", born=9000)
+        self.cycle(self.jonah)
+        self.assertIn("bob.owner", self.members(self.jonah),
+                      "speaking again undoes the leave")
+
+    def test_a_remote_member_who_cannot_be_added_is_TRIED_AGAIN(self):
+        self.cycle()
+        self.cycle()
+        self.reopen(self.jonah, "acme", born=5000)
+        self.jonah.say("acme", "new one")
+        real = self.jonah.bridge._cli
+        self.jonah.bridge._cli = lambda args, *rest: (
+            (3, "", "no answer") if args[:1] == ["join"]
+            and "bob.owner" in args else real(args, *rest))
+        self.cycle(self.jonah)
+        self.assertEqual(self.said_on_hub(), [])
+        self.jonah.bridge._cli = real
+        self.cycle(self.jonah)
+        self.assertIn("bob.owner", self.members(self.jonah))
+        self.assertEqual([m["text"] for m in self.said_on_hub()], ["new one"])
+
+    def test_a_DELETED_room_is_not_made_again_by_the_bridge(self):
+        self.cycle()
+        for table in ("channels", "memberships", "messages"):
+            self.jonah.fake.tables[table] = []
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.jonah.bridge.cycle()
+            self.jonah.bridge.cycle()
+        self.assertEqual(self.jonah.fake.tables["channels"], [])
+        self.assertEqual(err.getvalue().count("was deleted"), 1,
+                         "said once, not on every poll")
+
+    def test_marks_from_BEFORE_the_room_was_recorded_carry_on(self):
+        """An upgrade: the marks say nothing about which room they are of.
+        The same room goes on, with the numbers the hub already knows."""
+        self.reopen(self.jonah, "acme", born=5000)
+        self.cycle()
+        self.jonah.say("acme", "one")
+        self.cycle(self.jonah)
+        st = self.jonah.bridge.state[ROOM]
+        for key in ("born", "base", "left"):
+            st.pop(key)
+        self.jonah.say("acme", "two")
+        self.cycle(self.jonah)
+        self.assertEqual([(m["text"], m["origin_seq"]) for m in
+                          self.said_on_hub()], [("one", 5001), ("two", 2)])
+        self.assertEqual(st["born"], 5000)
+
+    def test_marks_from_before_of_a_room_ALREADY_opened_again(self):
+        """The room an older bridge was stuck on: its reader never joined it."""
+        self.cycle()
+        self.jonah.say("acme", "old one")
+        self.cycle(self.jonah)
+        st = self.jonah.bridge.state[ROOM]
+        for key in ("born", "base", "left"):
+            st.pop(key)
+        self.reopen(self.jonah, "acme", born=5000)
+        self.jonah.say("acme", "new one")
+        self.jonah.say("acme", "new two")
+        self.cycle(self.jonah)
+        self.assertEqual([m["text"] for m in self.said_on_hub()],
+                         ["old one", "new one", "new two"])
+
+    def test_a_room_that_cannot_be_LISTED_ships_no_backlog(self):
+        """The mark starts at the room's end. When the end cannot be told, the
+        bridge waits; starting at 0 would send what was said before it."""
+        self.jonah.say("acme", "private note from before the bridge")
+        real, asked = self.jonah.bridge._cli, []
+
+        def cli(args, *rest):
+            """The first listing fails; so does the one after the join."""
+            if args[:1] == ["channels"]:
+                asked.append(args)
+                if len(asked) in (1, 3):
+                    return 3, "", "no answer"
+            return real(args, *rest)
+        self.jonah.bridge._cli = cli
+        for _ in range(4):
+            self.cycle(self.jonah)
+        self.assertEqual(self.said_on_hub(), [])
+        self.jonah.say("acme", "said once it is bridged")
+        self.cycle(self.jonah)
+        self.assertEqual([m["text"] for m in self.said_on_hub()],
+                         ["said once it is bridged"])
+
     # ── departures, topic, close ─────────────────────────────────────────────
     def test_a_TOPIC_change_is_replayed_as_a_topic_change(self):
         self.cycle()
