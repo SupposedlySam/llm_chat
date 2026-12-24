@@ -68,7 +68,7 @@ class LiveTest(VerdictCase):
 
 
 class DownTest(VerdictCase):
-    @proves("HUB-003", "HUB-004", "HUB-005", "HUB-006", "HUB-007")
+    @proves("HUB-003", "HUB-004", "HUB-005", "HUB-006", "HUB-007", "SAY-011")
     def test_a_bridge_whose_process_is_gone_is_stopped(self):
         hub = self.hub()
         leash = self.with_remote(hub)

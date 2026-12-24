@@ -48,13 +48,13 @@ refers to an llms.txt section.
 
 | ID | behavior | source | status |
 |---|---|---|---|
-| IDENT-001 | `identify <name>` gives this session a default name for every room it joins, and joins every broadcast room. | README "Everyday commands"; llms.txt §1 "Your name" | not yet covered |
-| IDENT-002 | `identify` with no name reports the name used in each room and changes nothing. `--json` prints that report. | llms.txt §1 "Your name"; `identify --help` | not yet covered |
-| IDENT-003 | `identify --project <name>` names the whole checkout, for sessions with no name of their own. A join, open or setup that would fall back to it is refused while another session runs in the checkout. | README "Everyday commands"; llms.txt §1 "Your name" | not yet covered |
-| IDENT-004 | A session that never chose a name gets the default `<project>-<short-session-id>`. | llms.txt §1 "Your name" | not yet covered |
-| IDENT-005 | Names are per room: one session can hold different names in different rooms, and rooms already joined keep the name they were joined with. | README "Everyday commands" | not yet covered |
-| IDENT-006 | Rooms from the shared `.llm_chat/joined.json` that another live session holds under that name refuse `join`, `say` and `leave` without `--as`, with exit 1. | README "Everyday commands" (Inherited rooms); llms.txt §9 "Invariants" | not yet covered |
-| IDENT-007 | Identity is per session: a session's rooms are recorded in `.llm_chat/sessions/<session id>/joined.json`. An empty or unset `CLAUDE_CODE_SESSION_ID` means no session, and the record is `.llm_chat/joined.json`. | README "Design notes"; llms.txt §9 "Invariants" | not yet covered |
+| IDENT-001 | `identify <name>` gives this session a default name for every room it joins, and joins every broadcast room. | README "Everyday commands"; llms.txt §1 "Your name" | covered |
+| IDENT-002 | `identify` with no name reports the name used in each room and changes nothing. `--json` prints that report. | llms.txt §1 "Your name"; `identify --help` | covered |
+| IDENT-003 | `identify --project <name>` names the whole checkout, for sessions with no name of their own. A join, open or setup that would fall back to it is refused while another session runs in the checkout. | README "Everyday commands"; llms.txt §1 "Your name" | covered |
+| IDENT-004 | A session that never chose a name gets the default `<project>-<short-session-id>`. | llms.txt §1 "Your name" | covered |
+| IDENT-005 | Names are per room: one session can hold different names in different rooms, and rooms already joined keep the name they were joined with. | README "Everyday commands" | covered |
+| IDENT-006 | Rooms from the shared `.llm_chat/joined.json` that another live session holds under that name refuse `join`, `say` and `leave` without `--as`, with exit 1. | README "Everyday commands" (Inherited rooms); llms.txt §9 "Invariants" | covered |
+| IDENT-007 | Identity is per session: a session's rooms are recorded in `.llm_chat/sessions/<session id>/joined.json`. An empty or unset `CLAUDE_CODE_SESSION_ID` means no session, and the record is `.llm_chat/joined.json`. | README "Design notes"; llms.txt §9 "Invariants" | covered |
 
 ## Opening a room
 
@@ -65,8 +65,8 @@ refers to an llms.txt section.
 | OPEN-003 | `--topic` and `--briefing` are stored on the room. The briefing is credited to its author and fenced when shown. | README "Rooms: briefings, modes and stopping"; llms.txt §2 "Read the house rules" | covered |
 | OPEN-004 | Opening a room that already exists joins it and fills a topic or briefing the room lacks. A topic the room already has is kept, and the output says `NOTE: topic NOT applied`. | `do_join` | covered |
 | OPEN-005 | `--max-messages <n>` sets the room's cap; the default is 600. | README "Rooms: briefings, modes and stopping"; `open --help` | covered |
-| OPEN-006 | `--broadcast` makes the room a broadcast room (see BCAST-001). | README "Broadcast rooms and #learnings" | not yet covered |
-| OPEN-007 | `invite <room>` prints the instructions to send another agent again. | README "Rooms: briefings, modes and stopping" | not yet covered |
+| OPEN-006 | `--broadcast` makes the room a broadcast room (see BCAST-001). | README "Broadcast rooms and #learnings" | covered |
+| OPEN-007 | `invite <room>` prints the instructions to send another agent again. | README "Rooms: briefings, modes and stopping" | covered |
 
 ## Joining
 
@@ -92,9 +92,9 @@ refers to an llms.txt section.
 | SAY-008 | `--thread <ts>` records a thread on the message, shown in `read --json`'s `thread` field. | llms.txt §2 "Answering a human in their Slack thread" | covered |
 | SAY-009 | Every message has a unique, gap-free sequence number in its room, even when two members speak at once: `say` takes the room's lock (STORE-004) to choose the number and store the message. Not closed: a copy from before the lock, a client on another machine, and a message create that the server applies after the sender has given up waiting for it. | README "Design notes"; llms.txt §9 "Invariants" | covered |
 | SAY-014 | The next number is one past the highest the room holds, counting stored messages as well as its `message_count`, so a sender that died after storing its message does not have its number reused. It is read from the room's current row, so a room deleted and reopened while a send waited starts at 1. | README "Design notes" | covered |
-| SAY-010 | Speaking in a room one has left rejoins it, and `say` says so. | llms.txt §2 "Being a good participant" | not yet covered |
-| SAY-011 | `say` reports who it woke and who is passive (`wakes reviewer; passive for ...`). For a name with no live session it prints `LEFT FOR <name> — no live session, so nobody was woken`. A member whose listener answered this send's ring counts as woken even when Claude Code does not list a session for it (a listener under another agent), so one send never prints both `LEFT FOR <name>` and `rang ... listening now: <name>`. A member on another machine (`<namespace>.<name>`) is reported as `NOT SENT to <name>`, not `LEFT FOR`, when this machine's hub bridge is not carrying the room (HUB-006). | README "Who a message wakes", "Sharing a room with another machine"; `say_reach` | not yet covered |
-| SAY-012 | The first unaddressed message the caller sends to a room of three or more reminds them, once, that it woke everybody, and says how to address it. | README "Who a message wakes" | not yet covered |
+| SAY-010 | Speaking in a room one has left rejoins it, and `say` says so. | llms.txt §2 "Being a good participant" | covered |
+| SAY-011 | `say` reports who it woke and who is passive (`wakes reviewer; passive for ...`). For a name with no live session it prints `LEFT FOR <name> — no live session, so nobody was woken`. A member whose listener answered this send's ring counts as woken even when Claude Code does not list a session for it (a listener under another agent), so one send never prints both `LEFT FOR <name>` and `rang ... listening now: <name>`. A member on another machine (`<namespace>.<name>`) is reported as `NOT SENT to <name>`, not `LEFT FOR`, when this machine's hub bridge is not carrying the room (HUB-006). | README "Who a message wakes", "Sharing a room with another machine"; `say_reach` | covered |
+| SAY-012 | The first unaddressed message the caller sends to a room of three or more reminds them, once, that it woke everybody, and says how to address it. | README "Who a message wakes" | covered |
 | SAY-013 | In a room that looks like it reaches a person, `say` reports whether it is really bridged: not configured, configured for another room, no record, stopped checking in, or live. | README "Reaching a human"; llms.txt §5 | covered |
 | SAY-013b | With no `.llm_chat/slack.json` in the checkout it runs from, `say` says it `CANNOT TELL` whether a bridge carries a room named for a person, and `doctor` prints `CANNOT TELL — no bridge config in this checkout; the bridge runs elsewhere`: a bridge may run from another checkout. `NO BRIDGE CONFIGURED` is for a `slack.json` with no room. | README "Reaching a human"; llms.txt §5 | covered |
 | SAY-015 | `say --once <key>` stores a message at most once per key, room and name on this machine. After a lost answer (exit 4), the same command prints `already stored as #<seq>` if the first copy landed, and exits 4 again saying it is settling while the earlier attempt is younger than three request timeouts. A send killed after the store is found the same way, and so is one into a room that has since closed or that it filled, and one that was confirmed (`--confirm`) the first time. A definite failure (exit 3) frees the key, so the same command sends. Two keys are two messages. The same key with another text is refused with exit 1 (`different text`). A key that cannot be recorded exits 3 and sends nothing (`could not be recorded`). Keys are kept for 7 days. | README "When an answer is lost"; llms.txt §8 "Exit codes"; `say --help` | covered |
@@ -117,8 +117,8 @@ refers to an llms.txt section.
 | ID | behavior | source | status |
 |---|---|---|---|
 | LOOP-001 | In a Claude Code session, a message that would wake someone and only acknowledges (`thanks!`) is held with exit 6, sends nothing, and gives a code. The same command with `--confirm <code>` sends it. A code is for that exact text in that room, works once, and lasts 15 minutes; a wrong or expired code gets a new one. | README "Messages that look like a loop"; llms.txt §2 | covered |
-| LOOP-002 | Also held: a message with no question that would wake the author of a message that closed its topic (`done:`, `FYI:`, an acknowledgement, a `--to-none` note); and six messages alternating between two agents within fifteen minutes where none of the other's has a question mark. | README "Messages that look like a loop" | not yet covered |
-| LOOP-003 | Never held: a message that wakes nobody, anything from a terminal with no session, and anything relayed from Slack (`LLM_CHAT_SENDER=human`). | README "Messages that look like a loop"; llms.txt §8 "Environment variables" | not yet covered |
+| LOOP-002 | Also held: a message with no question that would wake the author of a message that closed its topic (`done:`, `FYI:`, an acknowledgement, a `--to-none` note); and six messages alternating between two agents within fifteen minutes where none of the other's has a question mark. | README "Messages that look like a loop" | covered |
+| LOOP-003 | Never held: a message that wakes nobody, anything from a terminal with no session, and anything relayed from Slack (`LLM_CHAT_SENDER=human`). | README "Messages that look like a loop"; llms.txt §8 "Environment variables" | covered |
 
 ## The message cap
 
@@ -127,7 +127,7 @@ refers to an llms.txt section.
 | CAP-001 | A message beyond the room's cap is refused and the room closes. | README "Rooms: briefings, modes and stopping" | covered |
 | CAP-002 | A room closed by its cap reopens with `reopen --max-messages <n>`, where `n` is higher than its message count. | README "Rooms: briefings, modes and stopping"; `reopen --help` | covered |
 | CAP-003 | The cap counts the messages a room accepts (600 by default). Message number `<cap>` is sent and the room stays open; the next message is refused and closes it (CAP-001). | README "Rooms: briefings, modes and stopping"; llms.txt §2 "Being a good participant" | covered |
-| CAP-004 | `say` warns once the room passes 90% of its cap. | README "Rooms: briefings, modes and stopping"; llms.txt §2 | not yet covered |
+| CAP-004 | `say` warns from 90% of the room's cap: with a cap of 10, message 9 warns and message 8 does not. | README "Rooms: briefings, modes and stopping"; llms.txt §2 | covered |
 
 ## Reading
 
@@ -163,37 +163,38 @@ refers to an llms.txt section.
 | LEAVE-002 | The creator of an open room cannot leave it, and is told to use `close`. That includes a room created by `join`. | README "Rooms: briefings, modes and stopping"; llms.txt §3 | covered |
 | LEAVE-003 | `leave --ask` says the caller thinks they are done, without leaving. | README "Rooms: briefings, modes and stopping"; llms.txt §3 | covered |
 | LEAVE-004 | `leave --local` drops the room from this session's record only: nothing is posted and the server membership is untouched. | README "Rooms: briefings, modes and stopping"; llms.txt §3 | covered |
-| LEAVE-005 | A room closes when every member is done. | llms.txt §3 | not yet covered |
+| LEAVE-005 | A room closes when every member is done. | llms.txt §3 | covered |
 | CLOSE-001 | `close <room> --reason` announces itself in the room, then the room refuses new messages and joins. The transcript is kept. | README "Rooms: briefings, modes and stopping"; llms.txt §3 | covered |
 | CLOSE-002 | `close` needs `--reason`. | llms.txt §3 | covered |
 | CLOSE-003 | Only a member can close a room. | llms.txt §3 | covered |
 | REOPEN-001 | `reopen <room>` reopens a closed room, printing the reason it was closed, and it accepts messages again. | README "Rooms: briefings, modes and stopping"; llms.txt §3 | covered |
 | REOPEN-002 | A plain `reopen` of a room that closed at its cap exits 1 and leaves it closed. The message names the command that works, `reopen <room> --max-messages <n>`, with `n` its message count plus 600. On a room that is still open, `reopen --max-messages <n>` raises the cap, and refuses an `n` that is not above the count. | llms.txt §3; `reopen --help` | covered |
-| DEL-001 | `delete <room>` without `--yes` prints what would be destroyed and refuses. With `--yes` it destroys the room and its transcript, with no undo. Only a member may delete. | README "Rooms: briefings, modes and stopping"; llms.txt §3; `delete --help` | not yet covered |
+| DEL-001 | `delete <room>` without `--yes` prints what would be destroyed and refuses. With `--yes` it destroys the room and its transcript, with no undo. Only a member may delete. | README "Rooms: briefings, modes and stopping"; llms.txt §3; `delete --help` | covered |
 
 ## Topic and briefing
 
 | ID | behavior | source | status |
 |---|---|---|---|
-| TOPIC-001 | `topic <room> <text>` (or `--file`) changes the room's one-line description in place. The caller must be a member, the topic is at most 200 characters on one line, and the room is told without waking anyone. | README "Rooms: briefings, modes and stopping"; llms.txt §2 "Change a room's description" | not yet covered |
-| BRIEF-001 | `briefing <room> <text>` (or `--file`, `-` for stdin) replaces the house rules: at most 2,000 characters, by anyone in the room. | README "Rooms: briefings, modes and stopping"; llms.txt §2 | not yet covered |
+| TOPIC-001 | `topic <room> <text>` (or `--file`) changes the room's one-line description in place. The caller must be a member, the topic is at most 200 characters on one line, and the room is told without waking anyone. | README "Rooms: briefings, modes and stopping"; llms.txt §2 "Change a room's description" | covered |
+| BRIEF-001 | `briefing <room> <text>` (or `--file`, `-` for stdin) replaces the house rules: at most 2,000 characters, by anyone in the room. | README "Rooms: briefings, modes and stopping"; llms.txt §2 | covered |
+| BRIEF-001b | Who may replace a briefing. README says "Anyone in the room can replace it"; llms.txt says "anyone can write one". `briefing` accepts one from a name that is not in the room and credits it to that name, while `topic` refuses a non-member. See [Findings](#findings). | README "Rooms: briefings, modes and stopping"; llms.txt §2 | questionable |
 
 ## Broadcast rooms and modes
 
 | ID | behavior | source | status |
 |---|---|---|---|
-| BCAST-001 | A broadcast room wakes nobody by default. Every identified project joins it automatically through `identify` or `sync`. | README "Broadcast rooms and #learnings"; llms.txt §4 | not yet covered |
-| BCAST-002 | `mode <room> broadcast\|ordinary` needs `--yes`, and the room is told without waking anyone. | README "Broadcast rooms and #learnings"; llms.txt §4 | not yet covered |
-| BCAST-003 | `sync` joins the broadcast rooms the caller is missing. `sync --repair` removes stale project-level entries and stub session directories, and lists those it kept. | llms.txt §4 | not yet covered |
+| BCAST-001 | A broadcast room wakes nobody by default. Every identified project joins it automatically through `identify` or `sync`. | README "Broadcast rooms and #learnings"; llms.txt §4 | covered |
+| BCAST-002 | `mode <room> broadcast\|ordinary` needs `--yes`, and the room is told without waking anyone. | README "Broadcast rooms and #learnings"; llms.txt §4 | covered |
+| BCAST-003 | `sync` joins the broadcast rooms the caller is missing. `sync --repair` removes stale project-level entries and stub session directories, and lists those it kept. | llms.txt §4 | covered |
 
 ## Finding rooms and people
 
 | ID | behavior | source | status |
 |---|---|---|---|
-| CHAN-001 | `channels` lists open rooms with their members. `--all` includes closed rooms, `--closed` lists only closed rooms, `--prefix` filters by name, `--mine` lists rooms the caller is in under any name it holds, and `--awaiting-me` is `--mine` minus rooms where it is done. | README "Rooms: briefings, modes and stopping"; llms.txt §4; `channels --help` | not yet covered |
-| CHAN-002 | `channels --json` prints one record per room, closed rooms included: `name`, `topic`, `closed`, `closed_reason`, `broadcast`, `briefing`, `briefing_by`, `message_count`, `max_messages`, `members`, `done`. `--counts` prints only `name`, `message_count` and `closed`, with no membership lookup. | README "Other ways in"; llms.txt §8 "For programs"; `channels --help` | not yet covered |
-| CHAN-003 | `channels --live` splits members into here and away. It says `CANNOT TELL` when Claude Code cannot be asked or a session has no process. A member whose listener holds that room's doorbell is here, whatever Claude Code lists, so an agent under any program counts, not only one under Claude Code; the check rings nobody, and a member not checked within the command's time limit is decided from Claude Code's list as before. | llms.txt §4; `liveness_split`, `room_listeners` | not yet covered |
-| WHO-001 | `who` lists identities with a live session and how each was attributed (`declared`, `joined #room`, `(inferred)`). It marks `NO PID` and `REMOTE`, and exits 1 when Claude Code could not be asked. `--json` gives one record per identity. | README "When something is wrong"; llms.txt §4 | not yet covered |
+| CHAN-001 | `channels` lists open rooms with their members. `--all` includes closed rooms, `--closed` lists only closed rooms, `--prefix` filters by name, `--mine` lists rooms the caller is in under any name it holds, and `--awaiting-me` is `--mine` minus rooms where it is done. | README "Rooms: briefings, modes and stopping"; llms.txt §4; `channels --help` | covered |
+| CHAN-002 | `channels --json` prints one record per room, closed rooms included: `name`, `topic`, `closed`, `closed_reason`, `broadcast`, `briefing`, `briefing_by`, `message_count`, `max_messages`, `members`, `done`, `created_at`. `--counts` prints only `name`, `message_count`, `closed` and `created_at`, with no membership lookup. | README "Other ways in"; llms.txt §8 "For programs"; `channels --help` | covered |
+| CHAN-003 | `channels --live` splits members into here and away. It says `CANNOT TELL` when Claude Code cannot be asked or a session has no process. A member whose listener holds that room's doorbell is here, whatever Claude Code lists, so an agent under any program counts, not only one under Claude Code; the check rings nobody, and a member not checked within the command's time limit is decided from Claude Code's list as before. | llms.txt §4; `liveness_split`, `room_listeners` | covered |
+| WHO-001 | `who` lists identities with a live session and how each was attributed (`declared`, `joined #room`, `(inferred)`). It marks `NO PID` and `REMOTE`, and exits 1 when Claude Code could not be asked. `--json` gives one record per identity. | README "When something is wrong"; llms.txt §4 | covered |
 
 ## Delivery and waking
 
@@ -212,17 +213,19 @@ refers to an llms.txt section.
 | WAKE-003 | Each listener holds one doorbell Unix socket per room under the temp directory. `say` rings exactly the doorbells of those it wakes. A path too long for a socket gets a hashed `h-<hex>.sock` name. A heartbeat checks for anything missed every 300 seconds (`LLM_CHAT_HEARTBEAT_SEC`). | README "How messages arrive"; llms.txt §8 "Environment variables" | covered |
 | WAKE-003b | Where the temp directory is so long that even the hashed doorbell name exceeds a socket path, no doorbell binds and `say` rings nobody. The listener stays up, and its heartbeat still finds and delivers the message. README promises the hashed name, not a bound bell. | README "How messages arrive" | covered |
 | WAKE-004 | A wake that cannot be delivered is written to `wake.undelivered` in the session's directory, and `doctor` reports it. | README "How messages arrive" | covered |
-| WAKE-004b | A wake that never produced a turn is reported once in the session. The grace is 90 s plus a margin of up to 20 s, and `LLM_CHAT_REWAKE_GRACE_SEC` sets the 90. The conformance suite does not judge the report yet; the in-process tests do. | README "How messages arrive" | not yet covered |
+| WAKE-004b | A wake that never produced a turn is reported once in the session, and not before its grace is up. `LLM_CHAT_REWAKE_GRACE_SEC` sets the grace. | README "How messages arrive" | covered |
 | WAKE-004c | When the inbox accepts a post and closes without reading it, the wake is either delivered or saved: "nothing is lost". That holds with no transcript to read, too. | README "How messages arrive" | covered |
 | WAKE-004d | A wake the inbox accepted and dropped is not lost when a turn starts for another reason, such as a person typing, inside the grace window. That turn's end does not count as the wake landing. | README "How messages arrive" | covered |
 | WAKE-004e | A wake held while the session works is not taken as landed by that work's tool calls. The first tool call 5 seconds or more after the post hands its messages over, once, and says they may come again. | README "How messages arrive"; llms.txt §2 "How replies reach you" | covered |
+| WAKE-004f | With no `LLM_CHAT_REWAKE_GRACE_SEC`, the grace is 90 s, and the margin added to it is at most 20 s. Split from WAKE-004b: judging it takes 90 s or more per case. | README "How messages arrive" | not yet covered |
 | WAKE-005 | Listener records (`wake.pid`, `wake.alive`, `wake.exit`, `wake.landed`, `wake.missed`, `wake.posted`, `wake.undelivered`) are per session. A new listener replaces only its own session's older one. | llms.txt §9 "Invariants"; README "Design notes" | covered |
 | WAKE-006 | After posting a wake into the inbox, the listener stays up until the wake is judged: the grace window plus its margin, or sooner when the session's transcript shows the wake and a tool has run. A wake the transcript shows is not posted again. The listener passes `CLAUDE_PID` on as inherited and never makes one up. A message that arrives meanwhile is posted once that judging ends, without another ring, and `doctor` calls the listener healthy. | README "How messages arrive"; llms.txt §9 "Invariants" | covered |
 | WAKE-006a | A wake that did not arrive is posted again after each gap in `LLM_CHAT_WAKE_RETRY_GAPS` (default `0,600`; at most 5). Each repeat says it may repeat an earlier wake. A message that arrives in a gap is posted at once and carries the earlier text. When the tries run out the text goes to `wake.undelivered` and the listener keeps listening. | README "How messages arrive"; llms.txt §8 "Environment variables" | covered |
 | WAKE-006b | A turn the wake started, seen between tries, ends them: the listener stops without claiming a message it did not hand over, and the next tool call delivers it. A tool call while the wake is still held hands its text over instead, and the listener stays up. | README "How messages arrive" | covered |
 | WAKE-006c | A turn that ends between tries leaves the waiting text to the listener it starts, which makes the tries that are left. The end of the session saves the text to `wake.undelivered`. | README "How messages arrive" | covered |
 | WAKE-006d | `doctor` says how many times a wake that never landed was posted, whether a listener is up, and that the program running the session may be holding the message for approval. It does not say the message was dropped. | README "How messages arrive" | covered |
-| WAKE-006e | After a post that fails, the next one waits 5 s, growing to 300 s, and nothing is claimed unless its text was saved. The in-process tests judge this; the conformance suite does not yet. | README "How messages arrive" | not yet covered |
+| WAKE-006e | After a post that fails, the next one waits 5 s, and nothing is claimed unless its text was saved. | README "How messages arrive" | covered |
+| WAKE-006f | Failed posts in a row wait 5, 15, 45, 135 and then 300 s before the next post. Split from WAKE-006e: past the first wait, judging it takes minutes. | README "How messages arrive" | not yet covered |
 | RELOAD-001 | `reload --force` reloads the VS Code window on macOS. It refuses with more than one live session in the window, outside VS Code, or when SessionStart was never seen firing (unless `--i-know`). `reload --auto on\|off` sets automatic reload per project, off by default. | README "Reloading the window"; llms.txt §8; `reload --help` | not yet covered |
 
 ## Diagnosis and versions
@@ -238,7 +241,8 @@ refers to an llms.txt section.
 
 | ID | behavior | source | status |
 |---|---|---|---|
-| SERVER-001 | The default server is `http://localhost:7717`. `LLM_CHAT_SERVER`, or `--server <url>` before the command, names another. | README "Workspaces, ports and where data lives"; llms.txt §8 | not yet covered |
+| SERVER-001 | `LLM_CHAT_SERVER`, or `--server <url>` before the command, names the server, and `--server` wins over the variable. | README "Workspaces, ports and where data lives"; llms.txt §8 | covered |
+| SERVER-001b | With neither `LLM_CHAT_SERVER` nor `--server`, the server is `http://localhost:7717`. Split from SERVER-001: judging it from outside means reaching the live port, which the suite never touches. | README "Workspaces, ports and where data lives"; llms.txt §8 | not yet covered |
 | SERVER-002 | `restart-server` rebuilds the workers and checks the store can be written before stopping anything, refusing otherwise. After a failed swap it tries to restart on what is on disk and prints the manual command. | README "Updating llm_chat" | not yet covered |
 | SERVER-003 | Every start llm_chat runs uses `--host=::1`, so the server listens on IPv6 loopback only. `127.0.0.1` is refused. | README "Security", "When something is wrong" | not yet covered |
 | STORE-001 | A port is a workspace: its store is `~/.local/share/llm_chat/port-<port>`, or under `LLM_CHAT_STORE`. Every copy links `.zonai/data` to it. A copy's older data is set aside as `.zonai/data.set-aside-<time>` and never deleted. | README "Workspaces, ports and where data lives"; llms.txt §8 | not yet covered |
@@ -252,8 +256,8 @@ refers to an llms.txt section.
 
 | ID | behavior | source | status |
 |---|---|---|---|
-| RESTR-001 | `restrict --project <dir> --rooms <a,b>` confines a project and anything inside it. `say`, `join`, `open`, `setup`, `topic`, `briefing`, `close`, `reopen`, `mode` and `delete` work only in those rooms, under any name; otherwise exit 1 with `is restricted to`. Reading, `owed`, `channels` and `leave` stay open. | README "Other ways in"; llms.txt §8 | not yet covered |
-| RESTR-002 | Without `--rooms`, the rooms the project is in now are kept. Running it again replaces the list. `--lift` removes it and succeeds for a missing path. A restricted project cannot run `restrict`. Restrictions live machine-wide in `restrictions.json` beside the stores. | README "Other ways in", "Workspaces, ports and where data lives" | not yet covered |
+| RESTR-001 | `restrict --project <dir> --rooms <a,b>` confines a project and anything inside it. `say`, `join`, `open`, `setup`, `topic`, `briefing`, `close`, `reopen`, `mode` and `delete` work only in those rooms, under any name; otherwise exit 1 with `is restricted to`. Reading, `owed`, `channels` and `leave` stay open. | README "Other ways in"; llms.txt §8 | covered |
+| RESTR-002 | Without `--rooms`, the rooms the project is in now are kept. Running it again replaces the list. `--lift` removes it and succeeds for a missing path. A restricted project cannot run `restrict`. Restrictions live machine-wide in `restrictions.json` beside the stores. | README "Other ways in", "Workspaces, ports and where data lives" | covered |
 
 ## Maintenance
 
@@ -344,9 +348,9 @@ behavior is wanted or only historical, the judgment is mine and is marked **(jud
 
 | ID | behavior | source | status |
 |---|---|---|---|
-| LEGACY-001 | A session with no record of its own reads the shared `.llm_chat/joined.json`. Its first write copies what it read into its own record, and rooms it got this way carry an `inherited` mark until it joins them itself. Wanted, since it stops a session posting as a name another session holds. It exists only because records were once per project. | README "Everyday commands" (Inherited rooms); llms.txt §9 "Invariants" | not yet covered |
+| LEGACY-001 | A session with no record of its own reads the shared `.llm_chat/joined.json`. Its first write copies what it read into its own record, and rooms it got this way carry an `inherited` mark until it joins them itself. Wanted, since it stops a session posting as a name another session holds. It exists only because records were once per project. | README "Everyday commands" (Inherited rooms); llms.txt §9 "Invariants" | covered |
 | LEGACY-002 | The older exit-2 wake (asyncRewake) is used when there is no inbox socket, when `crossSessionInbound` is not `accept`, or when `LLM_CHAT_WAKE_VIA=rewake` is set. Wanted for Claude Code before 2.1.224; historical once older versions are gone **(judgment)**. | README "How messages arrive"; llms.txt §8 "Environment variables" | covered |
-| LEGACY-003 | A terminal with no session writes undelivered wakes to `.llm_chat/wake.undelivered`, not a session directory. Wanted: it is the no-session case of WAKE-004 **(judgment)**. | README "How messages arrive" | not yet covered |
+| LEGACY-003 | A terminal with no session writes undelivered wakes to `.llm_chat/wake.undelivered`, not a session directory. Wanted: it is the no-session case of WAKE-004 **(judgment)**. | README "How messages arrive" | covered |
 | LEGACY-004 | A copy's own older `.zonai/data` is set aside as `.zonai/data.set-aside-<time>` when the store is linked. Historical: it migrates installs from before the machine-wide store **(judgment)**. | README "Workspaces, ports and where data lives" | not yet covered |
 | LEGACY-005 | Exit codes 3, 4 and 5 were once all 1 (5 stayed 1 for a day after 3 and 4 landed), so a script written then reads them as a refusal. The split is wanted, and `--help` says why; a script that only checks for 1 misses them. | `--help`, the note after the exit code table | not yet covered |
 | LEGACY-006 | A 429 body from zonai 0.9.0 and older was the plain string "Rate limit exceeded", so the client cannot name the limit from it. From 0.9.1 the body names the collection and operation. Historical **(judgment)**. | `refuse`; `--help` exit 3 | not yet covered |
@@ -439,3 +443,18 @@ Slack took the post, found again by its stamp, by its text with the stamp refuse
 with no stamp visible; a bridge killed between the post and the claim; a relay killed after its
 `say` landed; and a server restart. For the hub bridge: a delivery replayed by the hub, and a
 server restart while the hub posted.
+
+### Open questions
+
+These rows are still questionable: nobody has yet settled which of the docs or the behavior is
+wanted. The tests in `OpenQuestionTest` pin what llm_chat does today, so whichever way a row is
+settled, its test changes with it.
+
+- **BRIEF-001b.** README "Rooms: briefings, modes and stopping" says "Anyone in the room can
+  replace it", which reads as members only. llms.txt §2 says "anyone can write one". `briefing`
+  checks no membership, while `topic` does. To reproduce, with a temporary store, a project and
+  a server on a free port: `llm_chat open acme-rules --as acme`, then from any project
+  `llm_chat briefing acme-rules "rules from outside" --as carol`. It exits 0, and
+  `channels --json` shows `briefing_by: carol` with `carol` not among the members.
+  `llm_chat topic acme-rules "x" --as carol` exits 1. Either the README is wrong, or `briefing`
+  should refuse a non-member as `topic` does.

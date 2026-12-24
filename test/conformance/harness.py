@@ -681,6 +681,22 @@ class Case(unittest.TestCase):
         self.addCleanup(lambda: process.poll() is None and process.kill())
         return process
 
+    def cli_without_server_flag(self, *args, env, agent="acme"):
+        """Run with no `--server`, so the environment names the server. The
+        env must name one that is not the live port: the default is never
+        reached."""
+        named = urllib.parse.urlsplit(env.get("LLM_CHAT_SERVER") or "")
+        if not named.port or named.port == LIVE_PORT:
+            self.fail("refusing to run without --server: LLM_CHAT_SERVER=%r"
+                      % env.get("LLM_CHAT_SERVER"))
+        argv = self.argv(args, agent)
+        del argv[1:3]
+        done = subprocess.run(
+            argv, capture_output=True, text=True, timeout=30,
+            env=self.env(env, agent or "acme"),
+            cwd=self.project(agent or "acme"), stdin=subprocess.DEVNULL)
+        return Result(argv, done.returncode, done.stdout, done.stderr)
+
     # helpers that state the common arrangements
     def ok(self, *args, **kw):
         result = self.cli(*args, **kw)
@@ -716,6 +732,57 @@ class Case(unittest.TestCase):
         if self.server:
             self.assertEqual(self.server.wrote(table, "create"), [],
                              "the executable wrote to %s" % table)
+
+    # WHICH SESSIONS THE HOST SAYS ARE LIVE. The program asks
+    # `claude agents --json`; the sandbox's `claude` stub fails, which reads as
+    # "the host cannot be asked". live_sessions() makes the stub answer that one
+    # question with a list, and fail every other one as before (so `setup`'s
+    # `claude mcp add` still finds no Claude Code).
+    #
+    # THE SHAPE, AS SEEN on 2026-12-24 (key names and types only, no values
+    # kept): a JSON list whose every row has `pid` (int), `cwd`, `kind`
+    # (`interactive`), `sessionId`, `name`, `startedAt` (int ms) and `status`.
+    # None of the 17 rows seen lacked a pid. A row with `"pid": null` stands for
+    # a host listing with no process behind it; that shape is the documented
+    # case (`NO PID`, `CANNOT TELL`), NOT an observed one.
+    #
+    # Only liveness is faked. Which name a session holds is never written here:
+    # the session records it through the program's own commands.
+    def live_sessions(self, rows):
+        """Make the host list `rows` (from live_row) as running; None puts
+        back the stub that cannot be asked."""
+        stubs = os.path.join(self.sandbox, "stubs")
+        if rows is None:
+            body = "#!/bin/sh\nexit 1\n"
+        else:
+            listing = os.path.join(stubs, "agents.json")
+            with open(listing + ".new", "w") as f:
+                json.dump(list(rows), f)
+            os.replace(listing + ".new", listing)
+            body = ('#!/bin/sh\nif [ "$1" = agents ] && [ "$2" = --json ]; '
+                    'then\n  exec /bin/cat \'%s\'\nfi\nexit 1\n' % listing)
+        stub = os.path.join(stubs, "claude")
+        with open(stub + ".new", "w") as f:
+            f.write(body)
+        os.chmod(stub + ".new", 0o755)
+        os.replace(stub + ".new", stub)
+
+    def live_row(self, session, agent="acme", pid=None, no_process=False):
+        """One live session as the host lists it: running in `agent`'s project.
+        Its pid is this test process's (a process that is really running),
+        unless given; `no_process` lists it with no pid at all."""
+        return {"pid": None if no_process else (pid or os.getpid()),
+                "cwd": self.project(agent), "kind": "interactive",
+                "sessionId": session, "name": agent,
+                "startedAt": int(time.time() * 1000), "status": "idle"}
+
+    def assert_host_is_the_stub(self, env=None):
+        """The `claude` the program finds is the sandbox's stub, never a real
+        install, so the host it asks is the one this case wrote."""
+        path = (env or self.env())["PATH"]
+        self.assertEqual(shutil.which("claude", path=path),
+                         os.path.join(self.sandbox, "stubs", "claude"),
+                         "a real `claude` is reachable from the program's PATH")
 
     def joined_file(self, agent="acme"):
         """The documented on-disk record of joined rooms, parsed."""
