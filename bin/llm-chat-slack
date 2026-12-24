@@ -570,10 +570,12 @@ def waiting_for_human(room, identity):
 def run_cli(args, timeout=15):
     """Run the llm_chat CLI: (exit code or None if it never finished, stdout,
     stderr). The one place the bridge's reads go through, so a test can put
-    the real CLI behind it in-process."""
+    the real CLI behind it in-process. The child is handed the time it has
+    (`claim.budgeted`), so it stops and says so before the kill."""
     try:
         done = subprocess.run([sys.executable, CLI] + list(args),
-                              capture_output=True, text=True, timeout=timeout)
+                              capture_output=True, text=True, timeout=timeout,
+                              env=claim.budgeted(timeout))
     except Exception as problem:
         return None, "", str(problem)
     return done.returncode, done.stdout or "", done.stderr or ""
@@ -651,7 +653,8 @@ def members_of(room):
     try:
         out = subprocess.run(
             [sys.executable, CLI, "channels", "--json"],
-            capture_output=True, text=True, timeout=8)
+            capture_output=True, text=True, timeout=8,
+            env=claim.budgeted(8))
     except Exception:
         return ()
     try:
@@ -896,9 +899,13 @@ def say(room, identity, text, addressing=None, thread=None, key=None):
         # A PERSON IS SPEAKING. `say` holds loop-shaped agent messages for a
         # confirmation code; a human on a phone saying "thanks" must never be
         # told to resend it with one.
+        # The budget is under the kill, so a send that cannot finish says
+        # NOT sent (exit 3) or may-have-landed (exit 4) instead of dying
+        # silent; `--once` makes the retry of either safe.
+        env = claim.budgeted(15)
+        env["LLM_CHAT_SENDER"] = "human"
         done = subprocess.run(command, capture_output=True, text=True,
-                              timeout=15,
-                              env=dict(os.environ, LLM_CHAT_SENDER="human"))
+                              timeout=15, env=env)
     except Exception as problem:
         print("could not relay into #%s: %s" % (room, problem),
               file=sys.stderr)
@@ -1668,7 +1675,7 @@ def room_is_gone(config):
     """
     done = subprocess.run(
         [sys.executable, CLI, "channels", "--json", "--all"],
-        capture_output=True, text=True)
+        capture_output=True, text=True, env=claim.budgeted(None))
     if done.returncode != 0:
         print("  (could not list rooms: %s)"
               % (done.stderr or done.stdout).strip()[:120])

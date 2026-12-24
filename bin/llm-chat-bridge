@@ -97,6 +97,9 @@ import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import llm_chat_claim as claim  # noqa: E402  the time budget a child is handed
 CLI = os.path.join(HERE, "llm_chat")
 ROOT = os.path.dirname(HERE)
 STATE = os.path.join(ROOT, ".llm_chat")
@@ -169,8 +172,12 @@ def run_cli(args, server=None, text=None, project=PROJECT):
     an impersonator after its first join. It is not one; it is several
     proxies, and each gets its own record.
     """
-    env = {k: v for k, v in os.environ.items()
-           if k not in ("CLAUDE_CODE_SESSION_ID", "LLM_CHAT_SENDER")}
+    # Handed the time it has, under the kill below, so a send that cannot
+    # finish says NOT sent (exit 3) or may-have-landed (exit 4) rather than
+    # being killed into this function's exit 2.
+    env = claim.budgeted(30, {
+        k: v for k, v in os.environ.items()
+        if k not in ("CLAUDE_CODE_SESSION_ID", "LLM_CHAT_SENDER")})
     env["CLAUDE_PROJECT_DIR"] = project
     os.makedirs(project, exist_ok=True)
     command = [sys.executable, CLI] + (["--server", server] if server else [])

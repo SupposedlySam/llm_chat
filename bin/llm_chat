@@ -1443,6 +1443,10 @@ def gt(column: str, value):
     return {"type": "gt", "column": column, "value": value}
 
 
+def lt(column: str, value):
+    return {"type": "lt", "column": column, "value": value}
+
+
 def and_(*conditions):
     return {"type": "and", "conditions": list(conditions)}
 
@@ -1710,6 +1714,90 @@ def http_timeout():
     return seconds if 0 < seconds < float("inf") else DEFAULT_HTTP_TIMEOUT
 
 
+# THE CALLER'S DEADLINE, HANDED OVER (the timeouts leaf). Every caller that
+# runs this CLI kills it at a deadline of its own: the hooks at 8 s, Slack at
+# 15, the bridge and MCP at 30. A killed command reports nothing, so the exit
+# codes that say "not sent" (3) and "may be stored" (4) never reached anyone,
+# and MCP called the kill "REFUSED — permanent". So the caller says how long
+# it will wait, in LLM_CHAT_BUDGET (seconds from this command's start), and
+# the command stops early enough to say what it knows. The kill stays, as a
+# backstop a second later (llm_chat_claim.KILL_GRACE_SEC).
+#
+# ONE PROCESS'S ALONE. `take_budget` takes it OUT of the environment before
+# any verb runs, so a server, a listener or a build step this starts never
+# inherits a deadline that was meant for this command.
+#
+# THE NUMBERS. EXIT_RESERVE_SEC is kept back for printing and exiting.
+# Below READ_MIN_SEC a read is not asked: it could not answer in time, and
+# not asking costs nothing. A WRITE needs WRITE_MIN_SEC, five times as much,
+# because a write sent whose answer then misses the deadline is "unknown,
+# exit 4" where not sending it was a clean "NOT sent, exit 3". Measured on a
+# real zonai 0.9.1 on loopback, 2026-12-23, 300 of each: a create answered
+# in p99 11 ms, max 18; an update p99 12 ms, max 20. A second covers that
+# fifty times over, and a round trip to a hub across the internet (a few
+# hundred ms) with room to spare. It is still small beside every budget a
+# caller hands over (7 s and up), so it refuses a write only when the
+# command was nearly out of time anyway.
+BUDGET_ENV = "LLM_CHAT_BUDGET"
+EXIT_RESERVE_SEC = 0.5
+READ_MIN_SEC = 0.2
+WRITE_MIN_SEC = 1.0
+# When this command began, as near as Python lets it be seen: the budget is
+# counted from here, not from when a verb got round to looking.
+STARTED = time.monotonic()
+BUDGET_DEADLINE = None
+
+
+def take_budget(environ=None, started=None):
+    """Take LLM_CHAT_BUDGET out of `environ` (os.environ) and keep it.
+
+    A value that is not a number, or negative or infinite, is ignored, as
+    LLM_CHAT_HTTP_TIMEOUT's is: a typo must not stop every verb. Zero is
+    kept. It means the caller has no time left, and treating it as "no
+    budget" would hand that caller an unbounded command.
+    """
+    global BUDGET_DEADLINE
+    environ = os.environ if environ is None else environ
+    raw = environ.pop(BUDGET_ENV, None)
+    BUDGET_DEADLINE = None
+    try:
+        seconds = float(raw or "")
+    except ValueError:
+        return
+    if 0 <= seconds < float("inf"):
+        BUDGET_DEADLINE = (STARTED if started is None else started) + seconds
+
+
+def budget_left():
+    """Seconds this command may still spend before it must say what it
+    knows and exit, or None with no budget. Can be negative."""
+    if BUDGET_DEADLINE is None:
+        return None
+    return BUDGET_DEADLINE - EXIT_RESERVE_SEC - time.monotonic()
+
+
+def budget_allows(seconds):
+    """True when `seconds` more still fit in the budget (always, with none)."""
+    left = budget_left()
+    return left is None or left >= seconds
+
+
+def budget_cap(seconds):
+    """`seconds`, or what is left of the budget if that is less."""
+    left = budget_left()
+    return seconds if left is None else max(0.0, min(seconds, left))
+
+
+def out_of_budget(method, server, path, body=None, query=None):
+    """call()'s answer for a request it did not send: there was no time."""
+    table = (body or query or {}).get("table")
+    what = f"{method} {table}" if table else f"{method} {path}"
+    return {"error": f"{what} on {server}: not sent, because the time "
+                     f"budget this command was given ({BUDGET_ENV}) ran out",
+            "out_of_budget": True, "unanswered": True, "landed": False,
+            "write": method != "GET"}
+
+
 # GATEWAY ANSWERS: a proxy in front of the server gave up waiting for it, so
 # the server may still have applied the request. Every other 5xx comes from
 # the server itself, and those are taken as NOT applied — an assumption about
@@ -1748,13 +1836,23 @@ def call(server, method, path, body=None, query=None, timeout=None):
     NONE OF THESE ARE RETRIED HERE. Repeating a write whose first copy may
     have landed is how a message gets stored twice; that decision belongs to
     a caller who can look first.
+
+    INSIDE THE BUDGET, when the caller gave one (BUDGET_ENV). A request is
+    sent only if its minimum still fits, a write's larger than a read's, and
+    then waits no longer than what is left. One that does not fit is not
+    sent, and comes back `out_of_budget`: nothing landed. A 429 is retried
+    only if the wait and the retry both fit.
     """
     if timeout is None:
         timeout = http_timeout()
+    least = READ_MIN_SEC if method == "GET" else WRITE_MIN_SEC
     url = server.rstrip("/") + path
     if query is not None:
         url += "?body=" + urllib.parse.quote(json.dumps(query))
     for attempt, wait in enumerate((retry_waits() + (None,))):
+        if not budget_allows(least):
+            return out_of_budget(method, server, path, body, query)
+        timeout = budget_cap(timeout)
         req = urllib.request.Request(
             url, data=json.dumps(body).encode() if body is not None else None,
             method=method
@@ -1773,8 +1871,12 @@ def call(server, method, path, body=None, query=None, timeout=None):
                     offered = float(e.headers.get("Retry-After") or 0)
                 except (TypeError, ValueError):
                     offered = 0
-                time.sleep(min(offered, wait) if offered else wait)
-                continue
+                pause = min(offered, wait) if offered else wait
+                # ONLY IF THE RETRY STILL FITS. Otherwise the throttle is the
+                # answer: it says "wait and retry", and it is true.
+                if budget_allows(pause + least):
+                    time.sleep(pause)
+                    continue
             found = {"error": f"HTTP {e.code}",
                      "body": error_body(e), "landed": False}
             if e.code in UNKNOWN_OUTCOME_STATUS:
@@ -1951,6 +2053,23 @@ class Throttled(SystemExit):
     """
 
 
+class BudgetSpent(Throttled):
+    """The caller's deadline (LLM_CHAT_BUDGET) came before the next step.
+
+    Exit 3, as a throttle is: nothing more was sent, and the same command
+    with more time may well work. A step that STARTED something before the
+    deadline (a server, a stop, a build) says so with Indeterminate instead.
+    """
+
+
+def budget_check(doing):
+    """Raise BudgetSpent unless some of the budget is left for `doing`."""
+    if not budget_allows(0):
+        raise BudgetSpent(f"NOT done: {doing}. The time budget this command "
+                          f"was given ({BUDGET_ENV}) ran out first, and "
+                          f"nothing more was started.")
+
+
 class Unreachable(SystemExit):
     """Nothing is listening. Nothing was sent, and nothing is wrong with you.
 
@@ -2041,6 +2160,14 @@ def refuse(res, kind=None, then=None):
     # nor "no" is true of it, so it is the third state, whatever caused it.
     if res.get("landed", False) is None:
         raise Indeterminate(problem + "\n\n" + unknown_outcome(kind, then))
+    # NOT SENT, FOR WANT OF TIME. Exit 3, and true: nothing went out. What
+    # this command did before it may have landed; @writes says so if it did.
+    if res.get("out_of_budget"):
+        raise BudgetSpent(problem + (
+            "\n  NOT sent: the caller's deadline was too close to send it "
+            "and hear back." if res.get("write") else
+            "\n  The read was not asked: no time was left to hear the "
+            "answer.") + "\n  Try again with more time.")
     # A READ THAT GOT NO ANSWER changed nothing and may well work in a
     # moment: the same remedy as a throttle. Not "nothing was written" —
     # this request knows only about itself (see throttled_advice).
@@ -2246,27 +2373,44 @@ def remove(server, table, where, says=None):
     """
     res = call(server, "DELETE", "/db", {"table": table, "where": where})
     if "error" in res:
-        body = res.get("body", "")
-        if "not found" in (res["error"] + body).lower():
+        if matched_nothing(res):
             return {}
         refuse(res)
     LEDGER.record("remove", table, says)
     return res
 
 
-def update(server, table, where, fields, says=None, primary=True):
+def matched_nothing(res):
+    """True when a failed write's answer is zonai's "no row matched".
+
+    zonai 0.9.1 answers an update or delete whose filter matched no row with
+    `404 Record not found (table: ...)`, not with a success that changed
+    nothing. Measured on a real server, 2026-12-23, for an update naming a
+    gone id and for one whose filter left the row out: the same answer.
+    """
+    return "not found" in (res["error"] + res.get("body", "")).lower()
+
+
+def update(server, table, where, fields, says=None, primary=True,
+           none_is_fine=False):
     """Set fields. `primary=False`: a write the ledger never counts.
 
     Not the same as `incidental`: a refusal still raises. For the close that
     `refuse_at_cap` makes on the way to refusing a send — the command's
     outcome is that refusal, and the close must not turn it into a partial
     success.
+
+    `none_is_fine`: a filter that matched no row has done its job (see
+    matched_nothing). For an update that applies only while it would move
+    something forward.
     """
     res = call(server, "PATCH", "/db", {
         "table": table, "where": where,
         "updates": [{"type": "object", "object": fields}],
     })
     if "error" in res:
+        if none_is_fine and matched_nothing(res):
+            return res
         refuse(res, "update")
     if primary:
         LEDGER.record("update", table, says)
@@ -2719,7 +2863,17 @@ def room_lock(server, name):
     or not pulled, writes without it, and the race stays open against it.
     """
     path = room_lock_path(server, name)
-    with flocked(path, ROOM_LOCK_TIMEOUT) as state:
+    # NO LONGER THAN THE BUDGET. Waiting out the full timeout past the
+    # caller's deadline would end in a kill, which says nothing.
+    budget_check(f"#{name}'s lock was not taken, and nothing was written")
+    wait = budget_cap(ROOM_LOCK_TIMEOUT)
+    with flocked(path, wait) as state:
+        if state == LOCK_TIMED_OUT and wait < ROOM_LOCK_TIMEOUT:
+            raise BudgetSpent(
+                f"NOT applied — another write to #{name} held its lock for "
+                f"{wait:.1f}s, and the time budget this command was given "
+                f"({BUDGET_ENV}) ran out.\n  Nothing was written. Try again "
+                f"with more time.")
         if state == LOCK_TIMED_OUT:
             raise Throttled(
                 f"NOT applied — another write to #{name} held its lock for "
@@ -4978,6 +5132,10 @@ def room_listeners(channel, names, server, deadline=None):
     for name in sorted(names):
         if deadline is not None and time.monotonic() >= deadline:
             break
+        # AND NOT PAST THE CALLER'S DEADLINE, by the same rule: unprobed is
+        # left to the host list, never reported gone.
+        if not budget_allows(LISTENER_PROBE_SEC):
+            break
         if bell_answers(channel, name, server, LISTENER_PROBE_SEC):
             heard.add(name)
     return heard
@@ -5028,7 +5186,11 @@ def ring_bell(channel, identity, server, byte):
     path = os.path.join(doorbell_dir(server),
                         doorbell_name(channel, identity, server))
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(2)
+    # A STUCK BELL (backlog full) holds a connect until this passes, and a
+    # ring comes after the send has landed: past the caller's deadline it
+    # would turn a sent message into a kill that reports nothing. Never 0,
+    # which would make the socket non-blocking.
+    sock.settimeout(max(0.05, budget_cap(2)))
     try:
         sock.connect(path)
         sock.sendall(byte)
@@ -5740,10 +5902,22 @@ def claim_and_send(server, name, chan, identity, text, audience, thread,
             raise
         if record is not None:
             record.confirm(once, seq)
+        # ONLY FORWARD. This update can land after a later send's: its
+        # answer lost and the write applied late, or the lock given up to a
+        # deadline while it was on its way. Unconditional, it set the count
+        # BACK, and a reader of the count then took messages already in the
+        # room for new ones: a join set its cursor below them and was handed
+        # them as unread, and the bridge forwarded them again. So it applies
+        # only while the stored count is below this one. Proved on a real
+        # zonai 0.9.1 (2026-12-23): a late lower update matches nothing (404,
+        # taken here as done), 0 moves to 1, and 30 racing updates leave the
+        # highest every time, where the unconditional one left the last.
+        # message_count is NOT NULL, so there is no null to compare.
         with incidental(f"message #{seq} is stored, but the room's count was "
                         f"not moved; the next send catches it up"):
-            update(server, "channels", eq("id", chan["id"]),
-                   {"message_count": seq})
+            update(server, "channels",
+                   and_(eq("id", chan["id"]), lt("message_count", seq)),
+                   {"message_count": seq}, none_is_fine=True)
     return seq, cap, False
 
 
@@ -9027,6 +9201,10 @@ def server_up(server) -> bool:
                    timeout=3)
     except OSError:
         return False
+    # A QUESTION NOT ASKED IS NOT A YES. Out of budget, call() sends nothing,
+    # and its answer does not say "no server", which read as "up".
+    if res.get("out_of_budget"):
+        refuse(res)
     return not str(res.get("error", "")).startswith("no llm_chat server")
 
 
@@ -9643,9 +9821,20 @@ def dart_env():
 def run_steps(steps, env):
     """Run each step in this copy, stopping at the first that fails."""
     for step in steps:
+        budget_check(f"`{' '.join(step)}` was not started")
         print(f"  {' '.join(step)}", flush=True)
-        done = subprocess.run(step, cwd=ROOT, capture_output=True, text=True,
-                              timeout=900, env=env)
+        # STOPPED AT THE CALLER'S DEADLINE, not killed with this command
+        # after it. A step stopped part way may have written part of what it
+        # writes, so it is said as unknown (exit 4), never as a traceback.
+        try:
+            done = subprocess.run(step, cwd=ROOT, capture_output=True,
+                                  text=True, timeout=budget_cap(900), env=env)
+        except subprocess.TimeoutExpired:
+            raise Indeterminate(
+                f"`{' '.join(step)}` was stopped when the time budget this "
+                f"command was given ({BUDGET_ENV}) ran out.\n  It may have "
+                f"written part of its output. Run the same command again "
+                f"with more time.") from None
         output = (done.stdout or "") + (done.stderr or "")
         if done.returncode != 0 or compile_failed(step, output):
             raise SystemExit(
@@ -9684,10 +9873,20 @@ def launch_server(server, env):
             start_new_session=True, env=env,
         )
 
-    for _ in range(60):
-        if server_up(server):
-            return
-        time.sleep(1)
+    # STARTED, SO A DEADLINE HERE IS NOT "NOTHING HAPPENED". The server may
+    # answer a second later, so it is said as unknown (exit 4).
+    try:
+        for _ in range(60):
+            if server_up(server):
+                return
+            budget_check("the server had not answered yet")
+            time.sleep(budget_cap(1))
+    except BudgetSpent:
+        raise Indeterminate(
+            f"the server was started at {server} and had not answered when "
+            f"the time budget this command was given ({BUDGET_ENV}) ran out."
+            f"\n  It may still come up: `llm_chat doctor` says whether it "
+            f"did. See {log_path}.") from None
     raise SystemExit(f"server never came up at {server}; see {log_path}")
 
 
@@ -9714,10 +9913,19 @@ def stop_listener(pid, server, seconds=15):
     except ProcessLookupError:
         return True
     deadline = time.time() + seconds
-    while time.time() < deadline:
-        if not server_up(server) and listener_pid(server) is None:
-            return True
-        time.sleep(0.2)
+    # ASKED TO STOP, SO A DEADLINE HERE IS NOT "NOTHING HAPPENED": exit 4.
+    try:
+        while time.time() < deadline:
+            if not server_up(server) and listener_pid(server) is None:
+                return True
+            budget_check("the server had not stopped yet")
+            time.sleep(budget_cap(0.2))
+    except BudgetSpent:
+        raise Indeterminate(
+            f"the server (pid {pid}) was asked to stop and had not when the "
+            f"time budget this command was given ({BUDGET_ENV}) ran out.\n  "
+            f"It may be stopping still: `llm_chat doctor` says whether "
+            f"anything answers at {server}.") from None
     return False
 
 
@@ -10611,7 +10819,11 @@ def run():
     --help and SystemExit(2) for a usage error, and rewriting either would
     make this wrapper the thing that broke the convention it exists to
     publish.
+
+    THE BUDGET IS TAKEN FIRST, before any verb can start a child that would
+    inherit it (see BUDGET_ENV).
     """
+    take_budget()
     try:
         return main()
     except Indeterminate as stop:

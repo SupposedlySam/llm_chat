@@ -315,6 +315,11 @@ class FakeZonai:
                 if _matches(row, where):
                     row.update(fields)
                     hit += 1
+            if not hit:
+                # zonai 0.9.1, measured: an update that matches no row is a
+                # 404, for a gone id and for a filter that leaves it out alike.
+                raise Fault(404, {"error": "Record not found (table: %s)"
+                                  % table})
             return {"data": {"updated": hit}}
         keep = [r for r in rows if not _matches(r, where)]
         gone = len(rows) - len(keep)
@@ -381,6 +386,9 @@ def _matches(row, where):
     if kind == "gt":
         value = row.get(where["column"])
         return value is not None and value > where["value"]
+    if kind == "lt":
+        value = row.get(where["column"])
+        return value is not None and value < where["value"]
     if kind == "and":
         return all(_matches(row, c) for c in where["conditions"])
     raise Fault(400, {"error": "unsupported clause %r" % kind})

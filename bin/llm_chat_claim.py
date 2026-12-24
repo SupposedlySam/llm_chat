@@ -42,6 +42,28 @@ import time
 HANDOVER_LOCK = "handover.lock"
 HANDED = "handed.json"
 
+# ONE OWNER FOR THE DEADLINE. A caller that kills its child at `timeout`
+# hands the child that budget, so the child stops first and says what it
+# knows, and a THROTTLED or INDETERMINATE exit reaches the caller instead of
+# a kill that reports nothing. The CLI reads LLM_CHAT_BUDGET at start and
+# takes it out of its own environment (`take_budget`), so it never leaks to
+# what the CLI runs in turn. KILL_GRACE_SEC is the CLI's start-up (measured
+# ~0.2 s cold, ~0.09 s warm) plus the time to print and exit, with margin.
+BUDGET_ENV = "LLM_CHAT_BUDGET"
+KILL_GRACE_SEC = 1.0
+
+
+def budgeted(kill_timeout, environ=None):
+    """The environment for a child the caller kills after `kill_timeout`
+    seconds: a copy of `environ` (default os.environ) carrying that budget,
+    less the grace. None strips any budget, so an inherited one never reaches
+    a child whose caller set no deadline of its own."""
+    env = dict(os.environ if environ is None else environ)
+    env.pop(BUDGET_ENV, None)
+    if kill_timeout is not None:
+        env[BUDGET_ENV] = "%.3f" % max(kill_timeout - KILL_GRACE_SEC, 0)
+    return env
+
 
 # EVERY CALLER PASSES ITS OWN `run(args, timeout)`, returning (exit code, or
 # None if it never finished; stdout; stderr). Each relay's tests stand in for

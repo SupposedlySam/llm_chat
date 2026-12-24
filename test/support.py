@@ -122,6 +122,14 @@ def _observe(table, where=None, obj=None):
         stack.extend(clause.get("conditions") or [])
 
 
+# What `call` hands back for a PATCH that matched no row, as zonai 0.9.1 sends
+# it. Measured against a real server for a gone id and for a filter that left
+# the row out (`lt` on a count already past the value): the same answer.
+NO_ROW = {"error": "HTTP 404",
+          "body": '{"error":"Record not found (table: channels)"}',
+          "landed": False}
+
+
 class FakeServer:
     """An in-memory zonai, faithful to the parts llm_chat actually uses.
 
@@ -145,6 +153,9 @@ class FakeServer:
         if kind == "gt":
             value = row.get(where["column"])
             return value is not None and value > where["value"]
+        if kind == "lt":
+            value = row.get(where["column"])
+            return value is not None and value < where["value"]
         if kind == "and":
             return all(self._matches(row, c) for c in where["conditions"])
         raise AssertionError("fake server got an unsupported clause: %r" % kind)
@@ -177,6 +188,11 @@ class FakeServer:
                 if self._matches(row, body.get("where")):
                     row.update(fields)
                     hit += 1
+            if not hit:
+                # AS ZONAI 0.9.1 ANSWERS IT, measured on a real server: an
+                # update whose filter matches no row is a 404, not a success
+                # that updated nothing. See NO_ROW.
+                return dict(NO_ROW)
             return {"data": {"updated": hit}}
         if method == "DELETE" and path == "/db":
             table = self.tables.setdefault(body["table"], [])

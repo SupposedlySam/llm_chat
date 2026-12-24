@@ -47,6 +47,9 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import llm_chat_claim as claim  # noqa: E402  the time budget a child is handed
 CLI = os.path.join(HERE, "llm_chat")
 
 SERVER_NAME = "llm_chat"
@@ -100,6 +103,11 @@ def run_cli(argv, timeout, stdin_text=None):
     bytes named, so nothing is inherited and nothing is raced — the JSON-RPC
     stream is untouched. That is what lets `text` reach the CLI as data
     without ever appearing in argv; see `_build_say`.
+
+    THE CODE IS None WHEN THE CHILD WAS KILLED at `timeout`. It said nothing,
+    so there is no exit code to report; it used to come back as 1, which a
+    client reads as REFUSED, "do not retry". `handle_tools_call` turns None
+    into what the tool's kind allows: see `killed_code`.
     """
     # UNBUFFERED, so that the timeout path below has something to return.
     # Python block-buffers stdout when it is a pipe, and `capture_output`
@@ -114,7 +122,12 @@ def run_cli(argv, timeout, stdin_text=None):
     # A guard that cannot fire is indistinguishable from one that is fine,
     # which is the defect this whole rescue exists to remove. The cost is one
     # write syscall per line on verbs nobody is timing.
-    env = dict(os.environ, PYTHONUNBUFFERED="1")
+    #
+    # THE CHILD IS HANDED THE TIME IT HAS, a grace under the kill, so it
+    # stops and says what it knows (THROTTLED, NOT sent; or INDETERMINATE)
+    # and the kill below is the rare case, not the usual one.
+    env = claim.budgeted(timeout)
+    env["PYTHONUNBUFFERED"] = "1"
     # `input=` and `stdin=` are mutually exclusive to subprocess.run, so this
     # picks one rather than passing both and getting a ValueError on the path
     # that matters most.
@@ -143,11 +156,11 @@ def run_cli(argv, timeout, stdin_text=None):
         if not got.strip():
             # Say that the emptiness was measured rather than let it read as
             # a verb that produces no output.
-            return 1, notice + ("\n(it had produced no output at all when the "
-                                "deadline passed)")
+            return None, notice + ("\n(it had produced no output at all when "
+                                   "the deadline passed)")
         # The partial output goes FIRST: a client that truncates keeps the
         # part with the answer in it, not the part with the excuse.
-        return 1, "%s\n\n--- the above is PARTIAL: %s ---" % (got, notice)
+        return None, "%s\n\n--- the above is PARTIAL: %s ---" % (got, notice)
     return done.returncode, (done.stdout or "") + (done.stderr or "")
 
 
@@ -574,6 +587,7 @@ TOOLS = [
                         "only need to decide whether reading is worth it.",
         "build": _build_pending,
         "timeout": 30,
+        "read_only": True,
         "schema": {
             "type": "object",
             "properties": {"channel": _CHANNEL, "identity": _IDENTITY,
@@ -590,6 +604,8 @@ TOOLS = [
                         "instead of the rendered transcript.",
         "build": _build_read,
         "timeout": 30,
+        # A peek moves no cursor; a plain read does (see killed_code).
+        "read_only": lambda a: bool(a.get("peek")),
         "schema": {
             "type": "object",
             "properties": {
@@ -677,6 +693,7 @@ TOOLS = [
                         "who asked, from an agent that died.",
         "build": _build_owed,
         "timeout": 30,
+        "read_only": True,
         "schema": {
             "type": "object",
             "properties": {
@@ -752,6 +769,7 @@ TOOLS = [
         "description": "Reprint the invite block for an existing channel.",
         "build": _build_invite,
         "timeout": 15,
+        "read_only": True,
         "schema": {
             "type": "object",
             "properties": {"channel": _CHANNEL, "server": _SERVER},
@@ -767,6 +785,7 @@ TOOLS = [
                         "rendered listing.",
         "build": _build_channels,
         "timeout": 30,
+        "read_only": True,
         "schema": {
             "type": "object",
             "properties": {
@@ -883,6 +902,7 @@ TOOLS = [
                        "be asked, which is NOT the same as nobody running.",
         "build": _build_who,
         "timeout": 15,
+        "read_only": True,
         "schema": {
             "type": "object",
             "properties": {
@@ -898,6 +918,7 @@ TOOLS = [
                         "installs that are running stale wiring.",
         "build": _build_fingerprint,
         "timeout": 10,
+        "read_only": True,
         "schema": {
             "type": "object",
             "properties": {
@@ -918,6 +939,7 @@ TOOLS = [
                        "Null means it could not tell, not no.",
         "build": _build_version,
         "timeout": 15,
+        "read_only": True,
         "schema": {
             "type": "object",
             "properties": {
@@ -1066,6 +1088,26 @@ def with_outcome(code, text):
                                   body)
 
 
+def killed_code(tool, arguments):
+    """The exit code for a call whose child was killed at its deadline.
+
+    It said nothing, so this is what its KIND allows: a tool that only reads
+    changed nothing, and is THROTTLED (3): retry after a pause. Any other
+    tool may have written before the kill (a say stored, a cursor moved), and
+    is INDETERMINATE (4): look before trying again. Never 1, REFUSED, which
+    tells a client the opposite of both.
+
+    Declared in TOOLS, next to each tool's timeout, as `read_only`: True, or a
+    function of the arguments for a tool whose kind depends on them (`read`
+    only reads with `peek`). Absent means it can write, so a new tool that
+    forgets to say is told "may have landed": the cautious one.
+    """
+    read_only = tool.get("read_only", False)
+    if callable(read_only):
+        read_only = read_only(arguments)
+    return 3 if read_only is True else 4
+
+
 def handle_tools_call(params):
     name = params.get("name")
     tool = TOOLS_BY_NAME.get(name)
@@ -1077,6 +1119,8 @@ def handle_tools_call(params):
     # other verb, which has nothing to put on stdin and keeps DEVNULL.
     feed = tool["stdin"](arguments) if tool.get("stdin") else None
     code, text = run_cli(argv, budget_for(tool), feed)
+    if code is None:
+        code = killed_code(tool, arguments)
     return {"content": [{"type": "text",
                          "text": with_outcome(code, text)}],
             # UNCHANGED, and deliberately: `isError` is boolean by the
