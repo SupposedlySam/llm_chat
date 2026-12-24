@@ -66,6 +66,13 @@
 # so a slice that is cut off still hands on what it learned. Losing it costs time, never
 # correctness.
 #
+# THE SUITE IS ASKED IN TWO HALVES. A mutation is judged by the tests that run in their own
+# process, and only what they do not notice goes to test/conformance, which judges the executable
+# from outside, takes 70% of the suite's time and has timing a crowded runner breaks. With both
+# halves in every run, one run took ten minutes here and went red with nothing broken. The outside
+# tests run one worker at a time and have their own control; when that is red the log names the
+# tests, and those mutations keep the first half's verdict.
+#
 # A SWEEP THAT CANNOT TELL SAYS SO. Before its first mutation each worker makes a change with no
 # effect, and that has to SURVIVE. If it turns the suite red, some test fails for any edit, every
 # mutation would read as caught, and the sweep refuses.
@@ -304,7 +311,7 @@ jobs:
             title="mutation sweep: a behaviour is covered but not defended"
             lead="A mutation that SURVIVES is the finding: the lines are covered, the suite is green, and the behaviour is not defended. A CRASHED mutation is not a pass either — it means the mutant killed its test by raising rather than by being measured, and that number may only go down."
             verdicts=$(printf '%s' "$log" \
-              | grep -hE 'SURVIVED|CRASHED|mutation\(s\)|ceiling' \
+              | grep -hE 'SURVIVED|CRASHED|mutation\(s\)|ceiling|OUTSIDE TESTS CANNOT|^ {4}conformance\.' \
               | sort -u | head -40)
           elif [ "$COMPLETE" != "yes" ]; then
             # A SLICE THAT NEVER FINISHED, named rather than guessed at. A

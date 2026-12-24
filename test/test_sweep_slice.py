@@ -258,7 +258,7 @@ class SliceReachesTheWorkerTest(unittest.TestCase):
         patched = {
             "MUTATIONS": self.table, "ROOT": self.tmp.name,
             "sole_sweep": lambda: None,
-            "run_suite": lambda: (True, 0, 0, [], ""),
+            "run_suite": lambda part=None: (True, 0, 0, [], ""),
             "sweep_verdict": lambda *a: ("caught", "measured"),
             "report_unaccounted": lambda: False,
         }
@@ -290,7 +290,7 @@ class SliceReachesTheWorkerTest(unittest.TestCase):
     def test_a_sweep_that_goes_red_for_ANYTHING_refuses(self):
         """An edit with no effect turned the suite red, so `caught` would mean
         nothing. It used to be printed beside every mutation."""
-        def reds(path=os.path.join(self.tmp.name, "f.py")):
+        def reds(part, path=os.path.join(self.tmp.name, "f.py")):
             with open(path) as f:
                 same = f.read() == clean
             return (same, 0 if same else 1, 0,
@@ -311,7 +311,7 @@ class SliceReachesTheWorkerTest(unittest.TestCase):
     def test_ONE_flaky_test_does_not_cost_the_night(self):
         runs = iter([(True, 0, 0, [], None, []),
                      (False, 0, 1, [], None, ["t.C.test_flaky"])])
-        mutate.run_suite = lambda: next(runs, (True, 0, 0, [], None, []))
+        mutate.run_suite = lambda part: next(runs, (True, 0, 0, [], None, []))
         sys.argv = ["mutate.py", "--slice", "0/3"]
         code, said = quietly(mutate.main)
         self.assertEqual(code, 0, said)
@@ -353,9 +353,79 @@ class SliceReachesTheWorkerTest(unittest.TestCase):
         mine = [m[0] for m in self.table[0::3][1::2]]
         self.assertEqual(seen, [None, mine[:1]])
 
+    def two_halves(self, outside, inside=("survived", "the suite stayed "
+                                                      "green")):
+        """Every mutation gets `inside` from the in-process tests; `outside`
+        answers for the outside ones, told whether a mutation is applied."""
+        path = os.path.join(self.tmp.name, "f.py")
+        asked = []
+
+        def run_suite(part):
+            if part == mutate.INSIDE:
+                return (True, 0, 0, [], None, [])
+            with open(path) as f:
+                applied = "x\n" in f.read()
+            asked.append(applied)
+            return outside(applied)
+        mutate.run_suite = run_suite
+        mutate.sweep_verdict = lambda *a: inside
+        with open(path) as f:
+            clean = f.read()
+        sys.argv = ["mutate.py", "--slice", "0/3"]
+        code, said = quietly(mutate.main)
+        with open(path) as f:
+            self.assertEqual(f.read(), clean, "an edit was left in the tree")
+        return code, said, asked
+
+    GREEN = (True, 0, 0, [], None, [])
+
+    def test_what_only_the_OUTSIDE_tests_notice_is_caught(self):
+        """And remembered, so the next night asks that test and no suite."""
+        for inside in (("survived", "green"), ("crashed", "1 ERRORED")):
+            with self.subTest(inside=inside[0]):
+                code, said, asked = self.two_halves(
+                    lambda applied: (False, 1, 0, ["conformance.t.C.test_o"],
+                                     None, []) if applied else self.GREEN,
+                    inside)
+                self.assertEqual(code, 0, said)
+                self.assertEqual(said.count("caught from outside"), 2, said)
+                self.assertNotIn("SURVIVED", said)
+                self.assertNotIn("CRASHED", said)
+                # its own control once, then each mutation
+                self.assertEqual(asked, [False, True, True])
+                with open(mutate.killers_path()) as f:
+                    self.assertEqual(json.load(f), {
+                        "m03": ["conformance.t.C.test_o"],
+                        "m09": ["conformance.t.C.test_o"]})
+
+    def test_what_NEITHER_half_notices_survived(self):
+        code, said, _ = self.two_halves(lambda applied: self.GREEN)
+        self.assertEqual(code, 1)
+        self.assertIn("2 mutation(s) SURVIVED", said)
+
+    def test_the_outside_tests_are_NOT_run_when_nothing_needs_them(self):
+        """They are most of the suite's time, and the reason a night did not
+        fit."""
+        code, said, asked = self.two_halves(
+            lambda applied: self.GREEN, ("measured", "1 disagreed"))
+        self.assertEqual(code, 0, said)
+        self.assertEqual(asked, [])
+
+    def test_outside_tests_ALREADY_RED_judge_nothing_and_are_named(self):
+        """Their red says nothing about a mutation, so the first verdict
+        stands, and the log says why nobody else was asked."""
+        code, said, asked = self.two_halves(
+            lambda applied: (False, 1, 0, ["conformance.t.C.test_red"], None,
+                             []))
+        self.assertEqual(code, 1)
+        self.assertIn("2 mutation(s) SURVIVED", said)
+        self.assertIn("    conformance.t.C.test_red", said)
+        self.assertNotIn("caught", said)
+        self.assertEqual(asked, [False, False], "asked twice, then given up")
+
     def test_a_REFUSED_sweep_records_nothing(self):
         """A red baseline measures nothing, so it must not count as swept."""
-        mutate.run_suite = lambda: (False, 1, 0, ["t.C.test_x"], "")
+        mutate.run_suite = lambda part: (False, 1, 0, ["t.C.test_x"], "")
         sys.argv = ["mutate.py", "--slice", "0/3"]
         code, said = quietly(mutate.main)
         self.assertEqual(code, 1)

@@ -28,6 +28,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -86,6 +87,17 @@ CRASHED_CEILING = 0
 # MINUTES because a mutation made it block forever, which is how this number
 # came to exist.
 SUITE_DEADLINE = 600
+
+# THE SUITE IN TWO HALVES (run.py --part), because they cost so differently.
+# INSIDE is every test that runs in its own process. OUTSIDE is
+# test/conformance, which judges the executable: a server and a process tree
+# per test, 70% of the suite's time, and timing that a crowded machine breaks.
+# Two workers each running all of it took ten minutes a run on a CI runner and
+# went red before any mutation was applied. So a mutation is judged INSIDE,
+# and OUTSIDE is asked only about what nothing inside noticed.
+INSIDE, OUTSIDE = PARTS = ("inside", "outside")
+OUTSIDE_LOCK = os.path.join(tempfile.gettempdir(),
+                            "llm_chat-sweep-outside-%d.lock" % os.getuid())
 
 # Set in the child so the copy does not copy itself forever.
 IN_COPY = "LLM_CHAT_SWEEP_ISOLATED"
@@ -6703,8 +6715,9 @@ def report_unaccounted():
 VERDICT = re.compile(r"(?<!expected )(failures|errors)=(\d+)")
 
 
-def run_suite():
-    """(green, failures, errors, which tests failed, why, which ERRORED).
+def run_suite(part=None):
+    """(green, failures, errors, which tests failed, why, which ERRORED),
+    for one half of the suite or, by default, all of it.
 
     Not just green. The fifth element says why a run gave no verdict, and the
     sixth names the tests that raised. Those are for the refusal, not the
@@ -6737,7 +6750,7 @@ def run_suite():
     # waiting for it measures nothing either.
     try:
         argv = [sys.executable, os.path.join(HERE, "run.py"), "--tests-only",
-                "--name-failures"]
+                "--name-failures"] + (["--part", part] if part else [])
         done = subprocess.run(argv,
                               cwd=ROOT, capture_output=True, text=True,
                               timeout=SUITE_DEADLINE)
@@ -6941,6 +6954,51 @@ def ask_the_killers(name, known):
     return counts.get("failures", 0) > 0
 
 
+# How a verdict's reason begins when it was not a run of the INSIDE half.
+BY_NAME = "its known killer(s) "
+FROM_OUTSIDE = "from outside, "
+
+
+class Verdicts:
+    """What a worker's mutations came to, printed as each is settled."""
+
+    def __init__(self):
+        self.survivors, self.crashed = [], []
+
+    def settle(self, name, consequence, verdict, why):
+        if verdict == "survived":
+            print("  !! %-38s SURVIVED" % name)
+            print("     %s" % consequence)
+            self.survivors.append((name, consequence))
+        elif verdict == "hung":
+            # A HANG IS A SURVIVOR, not a crash. Nothing measured the
+            # behaviour AND the sweep cannot finish, so it fails the run
+            # rather than counting against the crash ceiling — the ceiling is
+            # for known debt, and a hang is a new defect every time.
+            print("  !! %-38s HUNG" % name)
+            print("     %s" % why)
+            self.survivors.append((name, why))
+        elif verdict == "crashed":
+            # NOT counted as caught. The suite went red, which the old version
+            # read as proof; it is not. A crash says the line is load-bearing,
+            # never that anything watches what it does.
+            print("  ?? %-38s CRASHED, not measured" % name)
+            print("     %s" % why)
+            self.crashed.append((name, why))
+        else:
+            # SAY WHICH QUESTION ANSWERED IT. A cache that cannot be seen
+            # working is one nobody can tell has stopped working — the whole
+            # run would just get quietly slower again, and the only symptom
+            # would be a number nobody is watching. `by name` means the
+            # ledger answered in milliseconds; a bare `caught` means this
+            # mutation cost a run of the suite and taught the ledger
+            # something, and `from outside` that it cost both halves.
+            print("  ok %-38s caught%s"
+                  % (name, " by name" if why.startswith(BY_NAME)
+                     else " from outside" if why.startswith(FROM_OUTSIDE)
+                     else ""))
+
+
 def note_killers(name, ids, ledger):
     if ids and ledger.get(name) != ids:
         ledger[name] = ids
@@ -6987,32 +7045,85 @@ def sweep_verdict(baseline, path, original, find, replace, name, ledger):
 
     SOUND, because a named killer that fails is a real measurement: an
     assertion looked and disagreed. Running fewer tests can only MISS a kill,
-    never invent one — so "the killers passed" means ask the whole suite, not
-    "survivor". Escalation is always to the FULL suite, and the ledger is
-    rewritten from whatever actually killed it there, so a renamed or deleted
-    killer repairs itself at the cost of one slow run.
+    never invent one — so "the killers passed" means ask the INSIDE half, and
+    "nothing inside noticed" means ask the OUTSIDE half (`settle_outside`),
+    never "survivor". The ledger is rewritten from whatever actually killed it
+    there, so a renamed or deleted killer repairs itself at the cost of one
+    slow run.
 
-    A REDUCED SUITE WAS TRIED HERE FIRST AND MEASURED WORSE. The idea was to
-    drop the two REAL-WORLD modules — 30 of the suite's 59 seconds — and
-    re-run anything that did not die against the full suite. Sound, and
-    slower: on a cold ledger the reduced run is pure overhead for every
-    mutation that then escalates, and each escalation cost three suite runs
-    instead of one. Measured on this repo: 57 of 223 mutations in 40 minutes,
-    against ~20 minutes for the whole sweep before the change. Deleted rather
-    than tuned — the win was never in the suite's size, it was in not running
-    a suite at all.
+    A REDUCED SUITE WAS TRIED HERE BEFORE AND MEASURED WORSE. It dropped 30 of
+    59 seconds and ran everything again, in full, for whatever did not die.
+    Two things differ now. The half left for later is 70% of the time and is
+    needed by almost nothing, and an escalation runs only that half, never the
+    first one again.
     """
     # ASK THE NAMED KILLERS FIRST — milliseconds, and it answers most of the
     # time. A killer that still fails is a real measurement; one that does not
     # means "ask the bigger question", never "survivor".
     if ask_the_killers(name, ledger.get(name)):
-        return "measured", "its known killer(s) disagreed"
+        return "measured", BY_NAME + "disagreed"
 
-    after = run_suite()
+    after = run_suite(INSIDE)
     verdict, why = killed_by_measurement(baseline, after)
     if verdict == "measured":
         note_killers(name, after[3], ledger)
     return verdict, why
+
+
+@contextlib.contextmanager
+def one_at_a_time():
+    """One worker on this machine runs the OUTSIDE tests at a time."""
+    with open(OUTSIDE_LOCK, "w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def outside_refusal():
+    """Why the OUTSIDE tests cannot judge a mutation here, or None.
+
+    THEIR OWN CONTROL, taken only when something needs them. One run answers
+    both questions the INSIDE half is asked separately: it is made with a
+    neutral change applied, so green says they are not already red AND that
+    they are quiet about an edit that breaks nothing. Tried twice, because a
+    flaky test is not a red one.
+    """
+    relative, changed = neutral_change(MUTATIONS)
+    for _ in range(2):
+        with one_at_a_time(), mutated(os.path.join(ROOT, relative), changed):
+            control = run_suite(OUTSIDE)
+        if control[0]:
+            return None
+    names = "".join("\n    %s" % name for name in control[3] + control[5])
+    return ("THE OUTSIDE TESTS CANNOT JUDGE: they are red with nothing broken, "
+            "so the verdicts\nbelow are the in-process tests' alone.%s"
+            % (names or "\n    %s" % (control[4] or "(they named no test)")))
+
+
+def settle_outside(unsettled, ledger, told):
+    """Ask the OUTSIDE tests about each mutation nothing INSIDE measured.
+
+    They can only turn a verdict into a kill. Green, hung or crashed, they
+    have not measured the behavior either, so what was found first stands.
+    """
+    if not unsettled:
+        return
+    refusal = outside_refusal()
+    if refusal:
+        print(refusal)
+    for mutation, verdict, why in unsettled:
+        name, relative, find, replace, consequence = mutation
+        if not refusal:
+            path = os.path.join(ROOT, relative)
+            with open(path) as f:
+                changed = f.read().replace(find, replace, 1)
+            with one_at_a_time(), mutated(path, changed):
+                after = run_suite(OUTSIDE)
+            seen, how = killed_by_measurement((True, 0, 0), after)
+            if seen == "measured":
+                verdict, why = seen, FROM_OUTSIDE + how
+                note_killers(name, after[3], ledger)
+                save_killers(ledger)
+        told.settle(name, consequence, verdict, why)
 
 
 @contextlib.contextmanager
@@ -7075,7 +7186,7 @@ def blind_sweep_refusal(baseline):
     relative, changed = control
     for _ in range(2):
         with mutated(os.path.join(ROOT, relative), changed):
-            after = run_suite()
+            after = run_suite(INSIDE)
         verdict, why = killed_by_measurement(baseline, after)
         if verdict == "survived":
             return None
@@ -7407,7 +7518,7 @@ def main():
     #
     # IT MUST MATCH the runs it is compared against — a delta is only
     # meaningful between two readings of the same suite.
-    baseline = run_suite()
+    baseline = run_suite(INSIDE)
     # ONLY ITS OWN mutations. A worker that also wrote back what it had read
     # about the others would stamp old entries as the newest.
     everyone = read_killers()
@@ -7435,8 +7546,10 @@ def main():
     if blind := blind_sweep_refusal(baseline):
         print(blind)
         return 1
-    survivors, crashed = [], []
-    for name, relative, find, replace, consequence in mine:
+    told, unsettled = Verdicts(), []
+    survivors, crashed = told.survivors, told.crashed
+    for mutation in mine:
+        name, relative, find, replace, consequence = mutation
         path = os.path.join(ROOT, relative)
         with open(path) as f:
             original = f.read()
@@ -7468,35 +7581,13 @@ def main():
             # throw away everything it had learned, so the next night was as
             # slow and was cut off in the same place.
             save_killers(ledger)
-        if verdict == "survived":
-            print("  !! %-38s SURVIVED" % name)
-            print("     %s" % consequence)
-            survivors.append((name, consequence))
-        elif verdict == "hung":
-            # A HANG IS A SURVIVOR, not a crash. Nothing measured the
-            # behaviour AND the sweep cannot finish, so it fails the run
-            # rather than counting against the crash ceiling — the ceiling is
-            # for known debt, and a hang is a new defect every time.
-            print("  !! %-38s HUNG" % name)
-            print("     %s" % why)
-            survivors.append((name, why))
-        elif verdict == "crashed":
-            # NOT counted as caught. The suite went red, which the old version
-            # read as proof; it is not. A crash says the line is load-bearing,
-            # never that anything watches what it does.
-            print("  ?? %-38s CRASHED, not measured" % name)
-            print("     %s" % why)
-            crashed.append((name, why))
-        else:
-            # SAY WHICH QUESTION ANSWERED IT. A cache that cannot be seen
-            # working is one nobody can tell has stopped working — the whole
-            # run would just get quietly slower again, and the only symptom
-            # would be a number nobody is watching. `by name` means the
-            # ledger answered in milliseconds; a bare `caught` means this
-            # mutation cost a full suite and taught the ledger something.
-            print("  ok %-38s caught%s"
-                  % (name, " by name" if why.startswith("its known killer")
-                     else ""))
+        if verdict in ("survived", "crashed"):
+            print("  .. %-38s nothing inside measured it; the outside tests "
+                  "are next" % name)
+            unsettled.append((mutation, verdict, why))
+            continue
+        told.settle(name, consequence, verdict, why)
+    settle_outside(unsettled, ledger, told)
 
     print()
     if crashed:

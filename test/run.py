@@ -53,7 +53,8 @@ BIN = os.path.join(ROOT, "bin")
 # a completeness check that has drifted reports completeness about the wrong
 # set. That is the whole family of failures this file exists to talk about.
 import mutate
-from mutate import discover_sources, FAILED_IDS, ERRORED_IDS  # noqa: E402
+from mutate import (discover_sources, FAILED_IDS, ERRORED_IDS,  # noqa: E402
+                    OUTSIDE, PARTS)
 import workers  # noqa: E402
 
 
@@ -406,7 +407,18 @@ def report_repo_damage(before, after):
     return True
 
 
-def suite():
+def in_part(ids, part):
+    """Do these tests, one file's or the conformance package's, belong to
+    `part` of the suite? None is all of it."""
+    outside = workers.unit_name(ids) == "conformance"
+    return part is None or outside == (part == OUTSIDE)
+
+
+def units_in(units, part):
+    return [unit for unit in units if in_part(unit[2], part)]
+
+
+def suite(part=None):
     loader = unittest.TestLoader()
     found = loader.discover(start_dir=HERE, pattern="test_*.py",
                             top_level_dir=HERE)
@@ -414,7 +426,9 @@ def suite():
     # outside. It is found by the same discovery, through its load_tests, so a
     # rename or a broken __init__ would drop it without a word. Say so instead.
     require_conformance(t.id() for t in flatten(found))
-    return found
+    named = ((child, [t.id() for t in flatten(child)]) for child in found)
+    return unittest.TestSuite(child for child, ids in named
+                              if ids and in_part(ids, part))
 
 
 def require_conformance(ids):
@@ -434,8 +448,8 @@ class Outcome:
         self.complete = complete      # every worker reported its coverage
 
 
-def execute(coverage, verbosity):
-    """Run the whole suite once: on workers, or in this process for one job.
+def execute(coverage, verbosity, part=None):
+    """Run the suite, or one half of it, once: on workers, or in this process for one job.
 
     THE ONE-JOB PATH IS THE OLD RUNNER, in this process, not a worker pool
     of size one: it is what a mutation sweep's shard runs, and what anyone
@@ -453,7 +467,8 @@ def execute(coverage, verbosity):
             runner = unittest.TextTestRunner(
                 verbosity=verbosity, durations=workers.slowest_wanted())
             # each file from the same environ and cwd, as on a worker
-            result["value"] = runner.run(workers.from_the_start(suite()))
+            result["value"] = runner.run(
+                workers.from_the_start(suite(part)))
 
         counts = None
         if coverage:
@@ -467,7 +482,8 @@ def execute(coverage, verbosity):
                        {t: set(c) for t, c in support.OBSERVED_COLUMNS.items()})
     units = workers.discover()
     require_conformance(i for _, _, ids, _ in units for i in ids)
-    result, fanout = workers.run_suite(units, jobs, coverage, verbosity)
+    result, fanout = workers.run_suite(units_in(units, part), jobs, coverage,
+                                       verbosity)
     return Outcome(result, fanout.counts, fanout.observed, sorted(fanout.leaked),
                    fanout.complete)
 
@@ -480,7 +496,7 @@ def flatten(tests):
             yield test
 
 
-def run_tests(name_failures=False):
+def run_tests(name_failures=False, part=None):
     """Run the suite. Optionally print WHICH tests failed, machine-readably.
 
     `name_failures` exists for the mutation sweep. Reverting a fix and running
@@ -491,7 +507,7 @@ def run_tests(name_failures=False):
 
     Ids only, on one line, so the caller parses a list rather than a report.
     """
-    outcome = execute(coverage=False, verbosity=2)
+    outcome = execute(coverage=False, verbosity=2, part=part)
     if name_failures:
         for line in named_results(outcome.result):
             print(line)
@@ -680,12 +696,19 @@ def main():
                     help="also check every column the client sent against "
                          "lib/src/schemas/*.dart (test/contract.py), from "
                          "this same run instead of a second one")
+    ap.add_argument("--part", choices=PARTS,
+                    help="with --tests-only, only the tests that run in this "
+                         "process (inside), or only test/conformance, which "
+                         "judges the executable (outside). For the mutation "
+                         "sweep, which asks the cheap half first.")
     ap.add_argument("--ask", nargs="+", metavar="ID",
                     help="run only these tests, by id, stopping at the first "
                          "that fails. For the mutation sweep, which asks the "
                          "tests that caught a mutation last time first.")
     ap.add_argument("--worker", help=argparse.SUPPRESS)
     args = ap.parse_args()
+    if args.part and not args.tests_only:
+        ap.error("--part needs --tests-only: coverage is of the whole suite")
 
     if args.worker:                     # one of test/workers.py's processes
         hermetic()
@@ -711,7 +734,7 @@ def main():
     globals_before = shared_callables()
 
     if args.tests_only:
-        outcome = run_tests(name_failures=args.name_failures)
+        outcome = run_tests(args.name_failures, args.part)
         if report_repo_damage(before, fingerprint_repo()):
             return 1
         if report_global_leaks(globals_before, outcome.leaked):
