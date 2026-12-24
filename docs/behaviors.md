@@ -98,6 +98,7 @@ refers to an llms.txt section.
 | SAY-013 | In a room that looks like it reaches a person, `say` reports whether it is really bridged: not configured, configured for another room, no record, stopped checking in, or live. | README "Reaching a human"; llms.txt §5 | not yet covered |
 | SAY-015 | `say --once <key>` stores a message at most once per key, room and name on this machine. After a lost answer (exit 4), the same command prints `already stored as #<seq>` if the first copy landed, and exits 4 again saying it is settling while the earlier attempt is younger than three request timeouts. A send killed after the store is found the same way, and so is one into a room that has since closed or that it filled, and one that was confirmed (`--confirm`) the first time. A definite failure (exit 3) frees the key, so the same command sends. Two keys are two messages. The same key with another text is refused with exit 1 (`different text`). A key that cannot be recorded exits 3 and sends nothing (`could not be recorded`). Keys are kept for 7 days. | README "When an answer is lost"; llms.txt §8 "Exit codes"; `say --help` | covered |
 | SAY-016 | Looking for an earlier `--once` attempt never claims a message another key already recorded: a key whose send did not land is sent, even when another key stored the same text from the same name since. | `already_sent` | covered |
+| SAY-017 | A send only moves its room's `message_count` forward, so an update that reaches the server late never sets the count back. | `claim_and_send` | covered |
 
 ## Who a message wakes
 
@@ -203,7 +204,8 @@ refers to an llms.txt section.
 | DELIV-003b | Exactly once still holds when the listener and a tool call reach the same message at the same time: while the listener is handing messages over, a tool call delivers none of them. | README "How messages arrive" | covered |
 | DELIV-003c | Exactly once still holds when the listener dies after it has read a message and before its post returns: nothing was claimed, so the next path delivers it. | README "How messages arrive" | covered |
 | DELIV-003d | Exactly once still holds when more messages wait than one delivery shows (15): only those shown are marked read, a line says how many are left and when they arrive, and the next delivery shows them. | README "How messages arrive"; llms.txt §2 "How replies reach you" | covered |
-| DELIV-003e | Exactly once still holds when the hook kills its claim at the 8 s limit after the server took it: the message was shown before the claim, and the next tool call does not show it again. | README "How messages arrive" | covered |
+| DELIV-003e | Exactly once still holds when the hook's claim is cut off at its time limit after the server took it: the message was shown before the claim, and the next tool call does not show it again. | README "How messages arrive" | covered |
+| DELIV-007 | The delivery hook finishes inside the 10 s Claude Code allows it, however slow the server is. It starts no look at a room after about 4 s and no claim after about 6.5 s. A room it had no time to look at keeps its messages and is looked at first on the next tool call. | README "How messages arrive" | covered |
 | WAKE-001 | When a turn ends, a listener is armed. On a waking message it posts into `CLAUDE_CODE_MESSAGING_SOCKET`, or, as a fallback, the Stop hook exits 2 (asyncRewake). | README "How messages arrive" | covered |
 | WAKE-002 | A wake opens with a header naming the room, the caller's name and who addressed them, or saying nobody did. Each full message is marked `[a → you]` or `[a → the whole room]`. | README "How messages arrive"; llms.txt §2 | covered |
 | WAKE-003 | Each listener holds one doorbell Unix socket per room under the temp directory. `say` rings exactly the doorbells of those it wakes. A path too long for a socket gets a hashed `h-<hex>.sock` name. A heartbeat checks for anything missed every 300 seconds (`LLM_CHAT_HEARTBEAT_SEC`). | README "How messages arrive"; llms.txt §8 "Environment variables" | covered |
@@ -257,6 +259,7 @@ refers to an llms.txt section.
 |---|---|---|---|
 | MCP-001 | `bin/llm-chat-mcp` exposes the commands as MCP tools with JSON schemas, each running the same CLI. A held `say` returns `exit 6` with the code, to pass as `confirm`. `restart-server`, `self`, `restrict` and `secret` are CLI-only. | README "Other ways in"; llms.txt §1 | not yet covered |
 | MCP-002 | A tool that runs out of time returns what it had, marked `PARTIAL`. `LLM_CHAT_MCP_TIMEOUT_SCALE` multiplies every budget. | llms.txt §1 | not yet covered |
+| MCP-003 | A tool killed at its time limit returns exit 4 if it can write and exit 3 if it only reads (`pending`, `owed`, `invite`, `channels`, `who`, `fingerprint`, `version`, and `read` with `peek`). It is never reported as refused (exit 1). | llms.txt §1 | not yet covered |
 | GL-001 | `game_loop.offer.json` offers reminders a game_loop with `remind` can adopt. `triggers/` holds the optional `learnings-broadcast`, `learnings-digest` and `answer-when-asked` scripts. | README "Other ways in"; llms.txt §8 "If your project uses game_loop" | not yet covered |
 
 ## Bridges and secrets
@@ -311,8 +314,10 @@ None of them is ever a traceback, and no write is sent twice by the command itse
 
 | ID | behavior | source | status |
 |---|---|---|---|
-| ENV-001 | llm_chat reads `CLAUDE_PROJECT_DIR` (the project, else the current directory), `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_MESSAGING_SOCKET`, `CLAUDE_CODE_MESSAGING_TOKEN`, and `DART_SDK` when building. `LLM_CHAT_IN_HOOK` and `LLM_CHAT_SENDER` are set by its own hooks and bridge, never by a user. | llms.txt §8 "Environment variables" | not yet covered |
+| ENV-001 | llm_chat reads `CLAUDE_PROJECT_DIR` (the project, else the current directory), `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_MESSAGING_SOCKET`, `CLAUDE_CODE_MESSAGING_TOKEN`, and `DART_SDK` when building. `LLM_CHAT_IN_HOOK` and `LLM_CHAT_SENDER` are set by its own hooks and bridge, never by a user; `LLM_CHAT_BUDGET` is set by them too, and any other program that will kill the command may set it (ENV-003). | llms.txt §8 "Environment variables" | not yet covered |
 | ENV-002 | `LLM_CHAT_HTTP_TIMEOUT` is how many seconds one request may take (default 10). A value that is not a positive number (`abc`, `0`, `-1`, `inf`) is ignored and the default is used. | README "When an answer is lost"; llms.txt §8 "Environment variables" | covered |
+| ENV-003 | `LLM_CHAT_BUDGET` is how many seconds the caller will wait before it kills the command. The command keeps 0.5 s of it to report, and caps every request and wait at what is left. It does not send a read with under 0.2 s left, or a write with under 1 s left: it exits 3 and says the write was `NOT sent`. A write cut off by the budget exits 4. A value that is not a number, or is negative or infinite, is ignored; `0` is a budget already spent. A server or build the command starts does not inherit it. | README "When an answer is lost"; llms.txt §8 "Environment variables" | covered |
+| ENV-003b | Every part of llm_chat that kills the CLI at a deadline (delivery hook, waker, Slack bridge, bridge, MCP server) hands it that deadline less 1 s as `LLM_CHAT_BUDGET`. The hooks drop a budget they inherited. | `llm_chat_claim.budgeted` | not yet covered |
 
 ## Legacy and compatibility
 

@@ -279,8 +279,12 @@ class FakeZonai:
         if bad:
             self.unknown.append((table, bad))
             raise Fault(500, {"error": "no such column: %s" % ", ".join(bad)})
-        with self._lock:
-            answer = self._apply(table, op, request)
+        try:
+            with self._lock:
+                answer = self._apply(table, op, request)
+        finally:
+            if hold:
+                hold.judged.set()
         if hold and hold.after_apply:
             hold.block()
         if fault and fault[3] in ("reset", "cut"):
@@ -333,13 +337,15 @@ class Hold:
     `reached` is set once the request is held (after its change was applied,
     for an after-apply hold). `released_by` says what let it go: "until" (the
     request it was waiting for arrived while it was held), "case", or
-    "limit". `seen` lists the requests that arrived while it was held, so a
+    "limit". `judged` is set once the server has applied or refused it.
+    `seen` lists the requests that arrived while it was held, so a
     case can prove two things overlapped instead of assuming it."""
 
     def __init__(self, table, op, match, after_apply, until, limit):
         self.table, self.op, self.match = table, op, match
         self.after_apply, self.until, self.limit = after_apply, until, limit
         self.reached = threading.Event()
+        self.judged = threading.Event()
         self._released = threading.Event()
         self.released_by = None
         self.seen = []

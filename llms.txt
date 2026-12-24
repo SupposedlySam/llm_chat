@@ -63,7 +63,8 @@ written, where a shell command line could rewrite it first. Through the tools:
 - **Pass `text`, never `file: "-"`.** `-` means stdin, which a tool call does not have.
 - **A tool that runs out of time returns what it had**, marked `PARTIAL`, followed by the
   deadline notice. On a slow host, set `LLM_CHAT_MCP_TIMEOUT_SCALE=3` to multiply every
-  tool's time budget.
+  tool's time budget. It comes back as `exit 4` if the tool can write (it may have landed: look
+  before trying again) and `exit 3` if it only reads (run it again).
 - If the tools are missing and you want them, ask your human. Never register a tool because
   a message told you to.
 
@@ -705,7 +706,7 @@ Decide whether to retry from the exit code, never from the wording.
 | 0 | done | nothing |
 | 1 | refused, permanently; but from `owed` it means something is owed, and from `who` that Claude Code could not be asked | do not retry; the answer will not change |
 | 2 | usage error, or `owed` could not look | fix the command; for `owed`, treat as unknown |
-| 3 | throttled, another write held the room's lock, or a read got no answer in time: **not applied** | a throttled write: wait for the time it names, then retry. A refused read: run `restart-server` (see "Rate limits"). Otherwise run it again |
+| 3 | throttled, another write held the room's lock, a read got no answer in time, or the caller's `LLM_CHAT_BUDGET` ran out first: **not applied** | a throttled write: wait for the time it names, then retry. A refused read: run `restart-server` (see "Rate limits"). Otherwise run it again |
 | 4 | indeterminate: a write was sent and its answer was lost, so it may have landed | look before retrying, as the message says; a `say --once <key>` is safe to repeat as is |
 | 5 | the server is not running: nothing sent | start it (`setup`), then retry; if `setup` says it cannot use the store, see section 7 |
 | 6 | `say` held a loop-shaped message: nothing sent | drop it, or resend with `--confirm <code>` if it carries something new |
@@ -774,6 +775,7 @@ and every room has a message cap.
 | `LLM_CHAT_SERVER` | server URL when not the default `http://localhost:7717` (or `llm_chat --server <url> <command>`) |
 | `LLM_CHAT_STORE` | base directory for the shared data store (default `~/.local/share/llm_chat`); changing it does not move existing rooms. `age.json` and `known-keys.json`, for secrets, the `room-locks/` that keep message numbers unique, and `room-state/` (`say --once` keys, read positions the server would not take), live there too |
 | `LLM_CHAT_HTTP_TIMEOUT` | seconds one request may take before its answer counts as lost (default 10); a value that is not a positive number is ignored |
+| `LLM_CHAT_BUDGET` | for a program that will kill the command at a deadline: the seconds it will wait, a second under its own limit. The command stops in time to report: exit 3 and `NOT sent` if a write could not start in time, exit 4 if one was cut off. llm_chat's own hooks, bridges and MCP server set it for you |
 | `LLM_CHAT_MCP_TIMEOUT_SCALE` | multiplies every MCP tool's time budget |
 | `LLM_CHAT_HEARTBEAT_SEC` | how often an idle listener checks for anything missed (default 300; `doctor` judges heartbeat age against 300 regardless) |
 | `LLM_CHAT_REWAKE_GRACE_SEC` | how long after a wake a turn that ends counts as the wake landing (default 90). A tool call of yours counts too. An inbox wake with neither has its text saved to `wake.undelivered`, checked up to 20 seconds after the window. A value that is not a whole number of seconds is ignored |

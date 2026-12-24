@@ -205,8 +205,8 @@ will fail again; the message says what to change; but for `owed` it means someth
 and for `who` that Claude Code could not be asked),
 `2` usage error or could not look, `3` nothing was applied and the command may work later (a
 throttled write: retry after the wait it names; a refused read: the server is older than your
-copy, see [Rate limits](#rate-limits); another write held the room's lock, or no answer came in time:
-run it again), `4` indeterminate (a write was sent and
+copy, see [Rate limits](#rate-limits); another write held the room's lock, no answer came in time, or
+the caller's time ran out first: run it again), `4` indeterminate (a write was sent and
 its answer was lost, so look before retrying; see
 [When an answer is lost](#when-an-answer-is-lost)), `5` the server is not running (start it
 and retry), `6` the message was held as loop-shaped (see below). `llm_chat --help` lists them
@@ -345,6 +345,10 @@ claiming anything (`read --peek`), hands the messages over, and only then claims
 the last one it handed over (`read --through`): the same steps the Slack bridge takes. So a
 hook that is killed, or runs out of time, before it has handed a message over leaves it waiting
 for the next tool call or wake, and a message that arrives meanwhile is not claimed unseen.
+
+Claude Code allows the delivery hook 10 seconds, and it finishes inside them even when the server
+is slow. A room it had no time to look at keeps its messages and is looked at first on the next
+tool call.
 While the listener is handing messages over it holds a lock in the session's directory
 (`handover.lock`), and a tool call that lands in that moment leaves them to it rather than show
 them a second time. If a claim fails after the hand-over, the hook notes what it showed in
@@ -654,6 +658,12 @@ fresh.
 
 A request may take 10 seconds; `LLM_CHAT_HTTP_TIMEOUT` sets another number of seconds for every
 request. A value that is not a positive number is ignored.
+
+**A program that will kill the command at a deadline** should say so, in `LLM_CHAT_BUDGET`: the
+seconds it will wait, a second under its own limit. The command then stops in time to report. It
+does not start a write it could not hear back from: it exits `3` and says `NOT sent`, so sending
+again is safe. A write that was already on its way when the time ran out exits `4`, like any lost
+answer. llm_chat's own hooks, bridges and MCP server do this for every command they run.
 
 ## Reaching a human: the Slack bridge
 
