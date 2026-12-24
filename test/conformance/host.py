@@ -316,7 +316,10 @@ class HookRun:
         return self
 
     def context(self):
-        """additionalContext from the hook's stdout JSON, or ""."""
+        """additionalContext from the hook's stdout JSON, or "". A hook
+        killed at its timeout gives none: the host discards what it printed."""
+        if self.code == "killed":
+            return ""
         try:
             data = json.loads(self.out or "")
         except ValueError:

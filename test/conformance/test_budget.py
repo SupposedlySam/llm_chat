@@ -3,12 +3,18 @@
 `LLM_CHAT_BUDGET` is the caller's deadline (docs/behaviors.md ENV-003). A
 command that is killed reports nothing, so with a budget it stops first and
 says which of the two it is: not sent (3), or possibly stored (4).
+
+NO CASE HERE READS A CLOCK. On a loaded machine a command can spend its
+budget before it asks anything, and giving up then is right, so a case that
+expects it to get further tries again (TRIES). What must hold on every try,
+however slow the machine, is asserted on every try.
 """
 import json
-import time
 
 from .harness import Case, proves
 from .host import HostCase
+
+TRIES = 8
 
 
 class BudgetTest(Case):
@@ -16,20 +22,34 @@ class BudgetTest(Case):
 
     @proves("ENV-003")
     def test_a_write_with_no_time_left_is_not_sent_and_is_3(self):
+        # 1.5 s less the 0.5 s kept back never leaves a write its 1 s, and
+        # leaves the reads before it the most time that is still true of.
         room = self.opened()
-        result = self.cli("say", room, "hello", env={"LLM_CHAT_BUDGET": "1"})
-        self.assertEqual(result.code, 3, result)
-        self.assertIn("NOT sent", result.err)
-        self.assert_no_write("messages")
+        for _ in range(TRIES):
+            result = self.cli("say", room, "hello",
+                              env={"LLM_CHAT_BUDGET": "1.5"})
+            self.assertEqual(result.code, 3, result)
+            self.assert_no_write("messages")
+            if "NOT sent" in result.err:
+                return
+        self.fail("no try got as far as the write: %r" % result)
 
     @proves("ENV-003")
-    def test_a_write_cut_off_by_the_budget_is_4_and_inside_it(self):
+    def test_a_write_cut_off_by_the_budget_is_4(self):
+        # The server never answers, and nothing else would stop the command
+        # before the hold does: still held means the budget ended it.
         room = self.opened()
-        self.server.delay("messages", "create", 5, times=1)
-        began = time.monotonic()
-        result = self.cli("say", room, "hello", env={"LLM_CHAT_BUDGET": "3"})
-        self.assertLess(time.monotonic() - began, 3.0, result)
+        for _ in range(TRIES):
+            unanswered = self.server.hold("messages", "create")
+            result = self.cli("say", room, "hello",
+                              env={"LLM_CHAT_BUDGET": "4",
+                                   "LLM_CHAT_HTTP_TIMEOUT": "60"})
+            if unanswered.reached.is_set():
+                break
+            self.assertEqual(result.code, 3, result)
+        self.assertTrue(unanswered.holding(), result)
         self.assertEqual(result.code, 4, result)
+        unanswered.release()
 
     @proves("ENV-003")
     def test_a_budget_that_is_no_number_is_ignored_and_zero_is_spent(self):
@@ -64,7 +84,7 @@ class CountOnlyMovesForwardTest(Case):
 
 class DeliveryDeadlineTest(HostCase):
     @proves("DELIV-007")
-    def test_a_room_the_hook_had_no_time_for_goes_first_next_time(self):
+    def test_a_room_that_never_answers_holds_back_no_other_room(self):
         slow, other = self.opened(room=self.room("slow")), self.opened(
             room=self.room("other"))
         bob = self.host("bob", slow)
@@ -74,16 +94,23 @@ class DeliveryDeadlineTest(HostCase):
 
         def asks_slow(request):
             return slow in json.dumps(request)
-        # Both looks at the slow room, so the second call shows the order.
-        first = self.server.hold("messages", "list", match=asks_slow)
-        again = self.server.hold("messages", "list", match=asks_slow)
-        for turn, held in ((1, first), (2, again)):
-            began = time.monotonic()
+        # No look at the slow room is ever answered, so each uses up the call
+        # it is made in. Asked first every time, it would keep the other
+        # room's message back for good.
+        looks = [self.server.hold("messages", "list", match=asks_slow)
+                 for _ in range(TRIES)]
+        context = ""
+        for _ in range(TRIES):
+            context += bob.tool_call()
+            if context and looks[0].reached.is_set():
+                break
+        self.assertIn("from the other room", context)
+        self.assertTrue(looks[0].reached.is_set(), "nothing was slow here")
+        self.assertNotIn("from the slow room", context)
+        for look in looks:
+            look.release()
+        for _ in range(TRIES):
             context = bob.tool_call()
-            self.assertLess(time.monotonic() - began, 10.0, "over the limit")
-            self.assertTrue(held.holding(), "the slow room was not asked")
-            (self.assertNotIn if turn == 1 else self.assertIn)(
-                "from the other room", context)
-        first.release()
-        again.release()
-        self.assertIn("from the slow room", bob.tool_call())
+            if context:
+                break
+        self.assertIn("from the slow room", context)

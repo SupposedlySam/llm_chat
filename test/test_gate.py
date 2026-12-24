@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import run as gate  # noqa: E402
@@ -907,8 +908,15 @@ class SweepOrchestratorTest(unittest.TestCase):
             self.waited = True
             return self.code
 
+        def poll(self):
+            return self.code if self.waited else None
+
+        def terminate(self):
+            pass
+
     def setUp(self):
         import mutate
+        import sweep_folder
         self.mutate = mutate
         self.tmp = tempfile.TemporaryDirectory()
         # `worker_count` TOO — `run_it` pins it, and a patch left behind here
@@ -958,6 +966,10 @@ class SweepOrchestratorTest(unittest.TestCase):
 
         self.child_codes = []
         mutate.subprocess = FakeSubprocess
+        # The shards are started by the folder they run in.
+        shards = mock.patch.object(sweep_folder, "subprocess", FakeSubprocess)
+        shards.start()
+        self.addCleanup(shards.stop)
 
     def tearDown(self):
         for name, value in self.real.items():

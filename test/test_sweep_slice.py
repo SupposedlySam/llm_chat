@@ -19,6 +19,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mutate  # noqa: E402
+import sweep_folder  # noqa: E402
 
 
 def quietly(fn, *args, **kw):
@@ -319,13 +320,16 @@ class SliceReachesTheWorkerTest(unittest.TestCase):
             @staticmethod
             def Popen(argv, **kw):
                 spawned.append(argv)
-                return type("Child", (), {"wait": lambda self: 0})()
+                return type("Child", (), {"wait": lambda self: 0,
+                                          "poll": lambda self: 0})()
 
         for name, value in (("subprocess", Fake), ("worker_count", lambda: 2)):
             self.addCleanup(setattr, mutate, name, getattr(mutate, name))
             setattr(mutate, name, value)
         sys.argv = ["mutate.py", "--slice", "1/3"]
-        quietly(mutate.main)
+        # The shards are started by the folder they run in.
+        with mock.patch.object(sweep_folder, "subprocess", Fake):
+            quietly(mutate.main)
         self.assertEqual(len(spawned), 2)
         for argv in spawned:
             self.assertEqual(argv[-2:], ["--slice", "1/3"])

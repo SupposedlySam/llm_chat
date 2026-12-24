@@ -25,13 +25,15 @@ import fcntl
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
-import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+
+from sweep_folder import SweepFolder  # noqa: E402
+
 LOCK = os.path.join(HERE, ".mutate.lock")
 
 
@@ -324,11 +326,10 @@ def sweep_in_a_copy():
     # independent copies is the only lever, since each mutation genuinely
     # needs the whole suite.
     workers = worker_count()
-    parent = tempfile.mkdtemp(prefix="llm_chat-sweep-")
-    try:
+    with SweepFolder() as folder:
         copies = []
         for shard in range(workers):
-            copy = os.path.join(parent, "repo%d" % shard)
+            copy = os.path.join(folder.path, "repo%d" % shard)
             # THE TREE IS LIVE WHILE THIS RUNS. `cp -R` failed here with
             # "slack-asked.json.tmp: No such file or directory" — the bridge
             # wrote a temp file, cp listed it, the bridge renamed it, cp went
@@ -352,6 +353,8 @@ def sweep_in_a_copy():
             # a temp nobody needs. Accepted rather than treated as failure.
             done = subprocess.run(
                 ["rsync", "-a", "--exclude", ".zonai/data/",
+                 # Scratch the suite does not read, times every copy.
+                 "--exclude", "/.worktrees/", "--exclude", "/.state/",
                  ROOT + "/", copy + "/"],
                 capture_output=True, text=True)
             if done.returncode == 24:
@@ -368,7 +371,7 @@ def sweep_in_a_copy():
             copies.append(copy)
         print("sweeping %d copies under %s — the live tree is not touched,\n"
               "because other agents run bin/llm_chat out of it by absolute "
-              "path.\n" % (workers, parent))
+              "path.\n" % (workers, folder.path))
         running = []
         for shard, copy in enumerate(copies):
             env = dict(os.environ)
@@ -382,7 +385,7 @@ def sweep_in_a_copy():
             env[LIVE_ROOT] = ROOT
             # -u because a long run's progress is the only sign it is alive;
             # buffered, it is indistinguishable from a hang.
-            running.append(subprocess.Popen(
+            running.append(folder.start(
                 [sys.executable, "-u",
                  os.path.join(copy, "test", "mutate.py")] + sys.argv[1:],
                 cwd=copy, env=env))
@@ -390,8 +393,6 @@ def sweep_in_a_copy():
         # early would leave copies mutating files in the background and report
         # a result that had not finished being measured.
         return max(child.wait() for child in running)
-    finally:
-        shutil.rmtree(parent, ignore_errors=True)
 
 
 def sole_sweep():
