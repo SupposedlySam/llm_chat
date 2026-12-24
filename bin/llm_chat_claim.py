@@ -106,7 +106,7 @@ HELD, BUSY, UNLOCKED = "held", "busy", "unlocked"
 
 
 @contextlib.contextmanager
-def handover(state_dir, wait):
+def handover(state_dir, wait, name=HANDOVER_LOCK, clock=None, sleep=None):
     """Hold this session's hand-over lock for the block: HELD, BUSY (another
     process held it for all of `wait` seconds) or UNLOCKED (the file could not
     be opened; the caller goes ahead, as `read_lock` does).
@@ -121,8 +121,14 @@ def handover(state_dir, wait):
     The delivery hook passes `wait=0` and skips on BUSY: whoever holds it is
     handing over this session's messages right now, and the hook has a 10 s
     budget it cannot spend waiting. The listener waits and then goes ahead.
+
+    `name` lets the Slack bridge hold its own single-instance lock with the
+    same code (SLACK-007) instead of a fourth copy of this loop; `clock` and
+    `sleep` let a test measure the wait without sleeping.
     """
-    path = os.path.join(state_dir, HANDOVER_LOCK)
+    clock = clock or time.monotonic
+    sleep = sleep or time.sleep
+    path = os.path.join(state_dir, name)
     try:
         os.makedirs(state_dir, exist_ok=True)
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
@@ -130,7 +136,7 @@ def handover(state_dir, wait):
         yield UNLOCKED
         return
     try:
-        end = time.monotonic() + max(0.0, wait)
+        end = clock() + max(0.0, wait)
         state = BUSY
         while True:
             try:
@@ -138,9 +144,9 @@ def handover(state_dir, wait):
                 state = HELD
                 break
             except OSError:
-                if time.monotonic() >= end:
+                if clock() >= end:
                     break
-                time.sleep(0.05)
+                sleep(0.05)
         yield state
     finally:
         os.close(fd)            # closing the only descriptor releases it

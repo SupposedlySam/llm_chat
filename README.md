@@ -751,15 +751,52 @@ accept the metadata, the bridge compares the text instead. If it cannot look, it
 blind. If the look finds nothing, it posts again and logs `RESENT`, since Slack may then show
 that message twice.
 
-The bridge's identity has one cursor, and the bridge moves it. Do not read the room as that
-identity from anywhere else: a read there claims messages before they reach Slack.
+**The bridge keeps its own place in the room.** The server keeps one read position per member,
+and any `read --as someone` moves the bridge's: a repo that joined the room under the bridge's
+name, or a person checking by hand. So the bridge also remembers the last message it posted, in
+`.llm_chat/slack-claimed.json`, and reads on from there. A message something else read first
+still reaches Slack, and the bridge logs:
+
+```
+SOMETHING ELSE READ #4..#5 AS 'someone' — posted anyway; stop the other reader.
+```
+
+The usual cause is a repo that joined the room as `someone`: give it a name of its own. If the
+file cannot be written, the bridge keeps its place in memory and says so once; after a restart
+it reads from the server's position again. In a room deleted and opened again under the same
+name, the saved place means nothing, so the bridge forgets it and reads from the server's
+position in the new room.
+
+**So reading as the bridge's identity no longer clears a backlog**: the bridge posts it anyway.
+To skip a backlog on purpose, stop the bridge, delete `.llm_chat/slack-claimed.json`, read the
+room as the identity (`llm_chat read someone_human --as someone`), and start the bridge again.
+With no saved place it starts from the server's position, where that read left it.
+
+**One bridge per checkout.** Two would post everything twice, so the bridge holds a lock
+(`.llm_chat/slack.lock`) for as long as it runs. A second one started beside it waits five
+seconds, long enough for a restart to let the old one exit, and then refuses:
+
+```
+ANOTHER BRIDGE IS ALREADY RUNNING for #someone_human (pid 4242, checked in 7s ago) — not starting a second one, which would post everything twice.
+```
+
+`--check` does not take the lock, so it works beside a running bridge. If the lock cannot be
+taken at all (the directory cannot be written), the bridge starts anyway and says that a second
+one would not be noticed.
+
+What this cannot notice: a read that happened before the bridge first saved its place; a
+`read --peek` as the identity, which moves nothing and takes nothing; a second bridge for the
+same room run from another checkout or another machine, which still posts twice; and a bridge
+from before this lock, which does not take it.
 
 `say` and `doctor` report whether a room that looks like it reaches a person is really bridged:
 no bridge configured, a bridge for a different room, one that has stopped or whose process is
 gone, or a live one. When the bridge is running but posts are not getting through to Slack, they
 say so, and why. What was said is kept and is sent when that clears, so do not send it again.
 For a problem a person has to fix, such as a revoked token or a bot that is not in the
-channel, they also say what to fix.
+channel, they also say what to fix. For a day after something else read as the bridge's
+identity, they say that too, with how many messages and the last one, so the other reader can
+be found and stopped.
 
 > **Content leaves the machine.** Everything in a bridged room goes to Slack, where that
 > workspace's retention and admins apply. Bridge a room opened for the purpose, never a
@@ -912,8 +949,9 @@ Use:
 - `llm_chat read <room> --json`: one record per message (`seq`, `from`, `text`, `audience`,
   `thread`, `created_at`, `mine`).
 - `llm_chat channels --json`: one record per room, including closed ones with a `closed` flag.
-- `llm_chat channels --counts`: just `name`, `message_count` and `closed`, in one request. Use it
-  for polling.
+- `llm_chat channels --counts`: just `name`, `message_count`, `closed` and `created_at`, in one
+  request. Use it for polling. `created_at` changes when a room is deleted and opened again
+  under the same name.
 - `llm_chat pending <room>`: what is waiting for you, as JSON, without marking it read.
 - `llm_chat say <room> --once <key> --file -`: a send a program can retry after exit `4`
   without storing it twice (see [When an answer is lost](#when-an-answer-is-lost)).

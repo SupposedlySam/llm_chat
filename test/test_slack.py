@@ -69,6 +69,8 @@ class BridgeFixture(unittest.TestCase):
         self.mod.ASKED = os.path.join(self.tmp.name, "slack-asked.json")
         # A hold writes the heartbeat from inside pump_out (SLACK-004).
         self.mod.ALIVE = os.path.join(self.tmp.name, "slack-alive.json")
+        # The bridge's own read position (SLACK-006), written on every post.
+        self.mod.CLAIMED = os.path.join(self.tmp.name, "slack-claimed.json")
         # The outbound half peeks and then claims one message at a time
         # (SLACK-003); `waiting` scripts the peek, and this records claims.
         self.committed = []
@@ -106,12 +108,17 @@ class BridgeFixture(unittest.TestCase):
         failed. Claimed messages stop showing, as they would."""
         if lines == (None,):
             self.mod.peek_records = lambda room, identity: None
+            self.mod.since_records = lambda room, identity, seq: None
             return
         records = [{"seq": n, "from": sender, "text": text, "thread": thread}
                    for n, (sender, text, thread) in enumerate(lines, 1)]
         self.mod.peek_records = lambda room, identity: [
             dict(r) for r in records if r["seq"] > max(self.committed,
                                                         default=0)]
+        # Once the bridge has posted it reads from its own position, and
+        # nothing else reads as its identity here.
+        self.mod.since_records = lambda room, identity, seq: [
+            dict(r) for r in records if r["seq"] > seq]
 
 
 class BridgeTest(BridgeFixture):
@@ -665,6 +672,11 @@ class LoopTest(unittest.TestCase):
         def time():
             return time.time()
 
+        @staticmethod
+        def monotonic():
+            # The start-up wait for the bridge lock (SLACK-007) reads it.
+            return time.monotonic()
+
         def sleep(self, seconds):
             self.slept.append(seconds)
             if len(self.slept) >= self.stop_after:
@@ -672,6 +684,15 @@ class LoopTest(unittest.TestCase):
 
     def setUp(self):
         self.mod = load("llm-chat-slack")
+        # main() takes the bridge lock and writes a heartbeat in STATE; left
+        # unpatched, both land in the real repo's .llm_chat/.
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.mod.STATE = self.tmp.name
+        for name in ("CURSOR", "THREADS", "REPLIES", "ASKED", "ALIVE",
+                     "CLAIMED"):
+            setattr(self.mod, name, os.path.join(
+                self.tmp.name, "slack-%s.json" % name.lower()))
         self.argv = sys.argv
         sys.argv = ["llm-chat-slack"]
         self.mod.load_config = lambda: {
@@ -1135,7 +1156,10 @@ class OutboundThreadingTest(BridgeTest):
                                ["--to", sender])
 
     def answer(self, sender="alice", text="the answer", thread=None):
+        # Each answer is scripted as seq 1 again, so the bridge's own
+        # position (SLACK-006) is forgotten with the claims.
         self.committed[:] = []
+        self.mod.forget_position()
         self.waiting((sender, text, thread))
         slack = self.Recorder()
         self.quiet(self.mod.pump_out, self.config, slack)

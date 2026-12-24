@@ -91,6 +91,24 @@ ALIVE = os.path.join(STATE, "slack-alive.json")
 THREADS = os.path.join(STATE, "slack-threads.json")
 REPLIES = os.path.join(STATE, "slack-replies.json")
 ASKED = os.path.join(STATE, "slack-asked.json")
+# THE BRIDGE'S OWN READ POSITION (SLACK-006). The server keeps one cursor per
+# member, and ANY consuming `read --as <bridge identity>` moves it: a repo that
+# joined the room under that name, a human checking by hand. The bridge used
+# to read only what was past that cursor, so what the other reader took never
+# reached Slack and nothing said so. It now reads from the last message IT
+# settled, posts what the other reader took, and says so.
+#
+# Keyed by server, room and identity, so a changed slack.json starts afresh,
+# and stamped with the room's birth, so a room deleted and opened again under
+# the same name (its seqs start at 1 again) is not read from the old place.
+CLAIMED = os.path.join(STATE, "slack-claimed.json")
+# One bridge per checkout (SLACK-007): two would post everything twice. The
+# lock is held for the life of the process; the heartbeat's pid only names it.
+LOCK_NAME = "slack.lock"
+# A restart under launchd starts the new bridge while the old one is still
+# exiting, so a held lock is waited on this long before it is a refusal.
+START_WAIT_SEC = 5
+DEFAULT_SERVER = "http://localhost:7717"
 
 # Slack does NOT send "@here" in the text. It sends <!here> and <!channel>,
 # already parsed, and matching only the literal would be a feature that never
@@ -145,9 +163,18 @@ _READ_STATE = {"broken": False}
 #   held         why nothing is leaving, once it is a hold (beat() writes it)
 #   later_polls  consecutive polls that ended on a LATER
 #   metadata     whether relays carry the room/seq stamp
+#   position     the last message this process settled (SLACK-006); it wins
+#                over the file while the process lives, so a file that cannot
+#                be written costs nothing until a restart
+#   unsaved      the position file could not be written, and that was said
+#   caught_up    a position from an earlier process has been claimed once
+#   taken_seen   the highest seq already reported as taken by another reader
+#   shared       what another reader took: beat() writes it for doctor/say
+#   born         the room's created_at, looked up once per process
 _OUT = {"uncommitted": None, "unsure": None, "looked": False, "mine": [],
         "not_before": 0, "held": None, "later_polls": 0, "wedged_polls": 0,
-        "metadata": True}
+        "metadata": True, "position": None, "unsaved": False,
+        "caught_up": False, "taken_seen": 0, "shared": None, "born": None}
 
 # The stamp each relay carries: Slack message metadata, matched on room and
 # seq when the bridge has to find out whether a post landed.
@@ -317,6 +344,8 @@ def beat(room):
     `pid` lets a reader tell a bridge that died from one that is quiet, and
     `held` says why nothing is leaving for Slack (SLACK-004), so `say` and
     `doctor` can tell the sender their words are kept rather than lost.
+    `shared` says something else read as the bridge's identity (SLACK-006);
+    `doctor` decides how long that stays worth saying, not this.
     """
     try:
         os.makedirs(os.path.dirname(ALIVE), exist_ok=True)
@@ -324,6 +353,8 @@ def beat(room):
         record = {"room": room, "at": int(now() * 1000), "pid": os.getpid()}
         if _OUT["held"]:
             record["held"] = _OUT["held"]
+        if _OUT["shared"]:
+            record["shared"] = _OUT["shared"]
         with open(tmp, "w") as f:
             json.dump(record, f)
         os.replace(tmp, ALIVE)
@@ -597,6 +628,168 @@ def commit(room, identity, seq):
     whatever arrived after the peek, which nobody has posted yet. True only
     when the CLI said so."""
     return claim.claim_through(run_cli, room, identity, seq)
+
+
+def since_records(room, identity, seq):
+    """Every message after SEQ for the bridge identity, wherever the server's
+    cursor is, claiming nothing: `read --since` always peeks. None when it
+    could not look. No page cap applies, so a long outage comes back whole."""
+    code, out, _err = run_cli(["read", room, "--as", identity, "--json",
+                               "--since", str(seq)])
+    if code != 0:
+        return None
+    try:
+        records = json.loads(out or "[]")
+    except ValueError:
+        return None
+    return records if isinstance(records, list) else None
+
+
+def room_born(room):
+    """When the room was made (its `created_at`), or None when that cannot be
+    told. A room deleted and opened again under the same name has a new one."""
+    code, out, _err = run_cli(["channels", "--json", "--counts", "--all"])
+    if code != 0:
+        return None
+    try:
+        listing = json.loads(out or "[]")
+    except ValueError:
+        return None
+    for found in listing if isinstance(listing, list) else ():
+        if isinstance(found, dict) and found.get("name") == room:
+            return found.get("created_at")
+    return None
+
+
+def server_of():
+    """The server the bridge's CLI calls reach, as the CLI resolves it."""
+    return os.environ.get("LLM_CHAT_SERVER") or DEFAULT_SERVER
+
+
+def position_key(config):
+    return {"server": server_of(), "room": config["room"],
+            "identity": config["identity"]}
+
+
+def read_position(config):
+    """The saved position, or None: no file, an unreadable one, or one kept
+    for another server, room or identity all count as no position."""
+    try:
+        with open(CLAIMED) as f:
+            found = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(found, dict):
+        return None
+    if any(found.get(k) != v for k, v in position_key(config).items()):
+        return None
+    seq = found.get("seq")
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
+        return None
+    return found
+
+
+def born_of(room, fresh=False):
+    """The room's birth, looked up once per process unless asked afresh."""
+    if fresh or _OUT["born"] is None:
+        _OUT["born"] = room_born(room)
+    return _OUT["born"]
+
+
+def save_position(config, record):
+    """Move the position past RECORD. In memory first, so a file that cannot
+    be written costs nothing while this process lives; that failure is said
+    once. Written whole and replaced, so a reader never sees half of it."""
+    position = dict(position_key(config), born=born_of(config["room"]),
+                    seq=record.get("seq"), at=record.get("created_at"))
+    _OUT["position"] = position
+    _OUT["caught_up"] = True    # settle() claims it next
+    try:
+        os.makedirs(os.path.dirname(CLAIMED), exist_ok=True)
+        tmp = own_tmp(CLAIMED)
+        with open(tmp, "w") as f:
+            json.dump(position, f)
+        os.replace(tmp, CLAIMED)
+        _OUT["unsaved"] = False
+    except Exception as problem:
+        if not _OUT["unsaved"]:
+            _OUT["unsaved"] = True
+            print("could not save the bridge's read position (%s) — kept in "
+                  "memory; after a restart it reads from the server's cursor "
+                  "again" % problem, file=sys.stderr)
+
+
+def forget_position():
+    _OUT["position"] = None
+    try:
+        os.remove(CLAIMED)
+    except OSError:
+        pass
+
+
+def to_post(config):
+    """What waits for Slack, and which of it another reader already took:
+    (records, taken seqs), records None when it could not read.
+
+    With no position this is the server's cursor, as before. With one, it is
+    everything after the position, which the cursor may have passed. The
+    record AT the position is read too, to check the position still means
+    this room: if it is missing, the room's birth says whether one message
+    was deleted (go on from the position) or the room was made again (forget
+    it, and read from the cursor). A birth that cannot be told is treated as
+    a new room: reading from the cursor loses nothing the old way did not."""
+    room, identity = config["room"], config["identity"]
+    position = _OUT["position"]
+    if position is None:
+        position = read_position(config)
+    if position is None:
+        return peek_records(room, identity), []
+    seq = position["seq"]
+    records = since_records(room, identity, seq - 1)
+    if records is None:
+        return None, []
+    first = records[0] if records else {}
+    if first.get("seq") != seq or first.get("created_at") != position.get("at"):
+        # A birth that cannot be told is not this room's either: the cursor.
+        if born_of(room, fresh=True) != position.get("born"):
+            forget_position()
+            return peek_records(room, identity), []
+    later = [r for r in records if isinstance(r.get("seq"), int)
+             and r["seq"] > seq]
+    _OUT["position"] = position
+    # A position an earlier process saved may be past the server's cursor:
+    # the post went, the claim did not (condition 1 of the review). Claimed
+    # until it succeeds, so the cursor agrees; a claim below the cursor
+    # claims nothing and succeeds.
+    if not _OUT["caught_up"]:
+        _OUT["caught_up"] = commit(room, identity, seq)
+    if not later:
+        return later, []
+    still = peek_records(room, identity)
+    if still is None:
+        return later, []
+    unclaimed = {r.get("seq") for r in still}
+    return later, [r["seq"] for r in later if r["seq"] not in unclaimed]
+
+
+def report_taken(config, taken):
+    """Say, once per message, that another reader took it, and put it in the
+    heartbeat for `doctor` and `say`. The bridge posts it anyway."""
+    new = [seq for seq in taken if seq > _OUT["taken_seen"]]
+    if not new:
+        return
+    _OUT["taken_seen"] = max(new)
+    count = len(new) + ((_OUT["shared"] or {}).get("count") or 0)
+    _OUT["shared"] = {"seqs": [new[0], new[-1]], "count": count,
+                      "at": int(now() * 1000)}
+    span = ("#%s" % new[0] if new[0] == new[-1]
+            else "#%s..#%s" % (new[0], new[-1]))
+    print("SOMETHING ELSE READ %s AS '%s' — posted anyway; stop the other "
+          "reader.\n  A repo that joined #%s under that name reads its "
+          "messages too: give it its own name." % (span, config["identity"],
+                                                   config["room"]),
+          file=sys.stderr)
+    beat(config["room"])
 
 
 # A question for the BRIDGE, not for the room. `@llm_chat list` is answered in
@@ -1243,9 +1436,15 @@ def honour_retry_after(answer):
         pass
 
 
-def settle(config, seq):
-    """Claim SEQ. On failure the claim is retried at the next poll before
-    anything else, and the message is NOT posted again: it already went."""
+def settle(config, record):
+    """Move past RECORD: the bridge's own position FIRST, then the claim.
+
+    The position first, so a bridge that dies between the two, or whose claim
+    fails, knows after a restart that the message went (SLACK-006). On a
+    failed claim it is retried at the next poll before anything else, and the
+    message is NOT posted again: it already went."""
+    seq = record.get("seq")
+    save_position(config, record)
     if commit(config["room"], config["identity"], seq):
         return True
     _OUT["uncommitted"] = seq
@@ -1303,6 +1502,10 @@ def pump_out(config, slack):
     only past a message that was delivered or can never be delivered, the
     rule SLACK-002 applies inbound.
 
+    What waits is read from the bridge's OWN position once it has one
+    (SLACK-006, see `to_post`), so a message another reader took as this
+    identity is posted anyway and said, rather than lost without a word.
+
     A read that FAILED is reported and returns 0. Reported on the transition
     only: this runs every poll_sec, so printing on each failure would bury the
     first occurrence — the one that says when it started — under hundreds of
@@ -1317,7 +1520,7 @@ def pump_out(config, slack):
                                   None), 0, None)
             return 0
         _OUT["uncommitted"] = None
-    records = peek_records(room, identity)
+    records, taken = to_post(config)
     if records is None:
         if not _READ_STATE["broken"]:
             _READ_STATE["broken"] = True
@@ -1335,6 +1538,7 @@ def pump_out(config, slack):
     if _READ_STATE["broken"]:
         _READ_STATE["broken"] = False
         print("reading #%s again" % config["room"], file=sys.stderr)
+    report_taken(config, taken)
     asked = read_asked()
     delivered = 0
     stopped = None
@@ -1344,7 +1548,7 @@ def pump_out(config, slack):
         line = record.get("text") or ""
         waiting = len(records) - index
         if not line.strip():
-            if not settle(config, seq):
+            if not settle(config, record):
                 break
             continue
         # THE AGENT'S OWN ANSWER FIRST. `say --thread` is the agent saying
@@ -1380,7 +1584,7 @@ def pump_out(config, slack):
                 remember_mine(found if isinstance(found, str) else None)
                 _OUT["unsure"] = None
                 asked = owed
-                if not settle(config, seq):
+                if not settle(config, record):
                     break
                 continue
         kind, posted, where = deliver(config, slack, record, parent)
@@ -1395,7 +1599,7 @@ def pump_out(config, slack):
                 remember_thread(posted.get("ts"), sender)
             asked = owed
             delivered += 1
-            if not settle(config, seq):
+            if not settle(config, record):
                 break
             continue
         error = posted.get("error") or "no reason given"
@@ -1407,7 +1611,7 @@ def pump_out(config, slack):
                   "SKIPPED:\n  %s" % (error, seq, sender, line),
                   file=sys.stderr)
             asked = owed
-            if not settle(config, seq):
+            if not settle(config, record):
                 break
             continue
         if kind == "unsure":
@@ -1687,6 +1891,74 @@ def room_is_gone(config):
     return not any(room.get("name") == config["room"] for room in listing)
 
 
+def room_state_files():
+    """What the bridge keeps about its room, cleared when the room is gone."""
+    return (CURSOR, THREADS, REPLIES, CLAIMED)
+
+
+def pid_alive(pid):
+    """False only when the process is provably gone; None when it cannot be
+    told. A copy of the CLI's: the bridge imports nothing from it."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+    return True
+
+
+def mono():
+    """Seams for the start-up wait, so a test measures it without sleeping."""
+    return time.monotonic()
+
+
+def nap(seconds):
+    time.sleep(seconds)
+
+
+def last_beat():
+    try:
+        with open(ALIVE) as f:
+            found = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return found if isinstance(found, dict) else {}
+
+
+def may_start(config, lock):
+    """SLACK-007: whether this bridge may run, from the lock it tried to take.
+
+    BUSY is another bridge in this checkout, which has held the lock through
+    the whole start-up wait: refused, naming it from its heartbeat, because
+    two bridges post everything twice. A lock that could not be taken at all
+    is NOT a second bridge: the bridge starts and says so, since refusing
+    would turn a filesystem problem into a dead escalation path."""
+    previous = last_beat()
+    pid = previous.get("pid")
+    if lock == claim.BUSY:
+        at = previous.get("at")
+        named = "pid %s" % pid if pid else "no heartbeat yet"
+        if pid and isinstance(at, (int, float)):
+            named += ", checked in %ds ago" % max(0, int(now() - at / 1000.0))
+        print("ANOTHER BRIDGE IS ALREADY RUNNING for #%s (%s) — not starting "
+              "a second one, which would post everything twice.\n  Stop it "
+              "first, or leave it: it is doing this job."
+              % (config["room"], named), file=sys.stderr)
+        return False
+    if lock == claim.UNLOCKED:
+        print("could not take the bridge lock in %s — starting anyway; a "
+              "second bridge here would not be noticed" % STATE,
+              file=sys.stderr)
+    elif pid and pid != os.getpid() and pid_alive(pid) is False:
+        print("the last bridge (pid %s) is gone — this one takes over" % pid)
+    return True
+
+
 def main() -> int:
     config = load_config()
     if "--check" in sys.argv:
@@ -1697,6 +1969,16 @@ def main() -> int:
     slack = Slack(config["slack"]["bot_token"], config["slack"]["channel"],
                   config["slack"].get("api_base", "https://slack.com/api"))
     poll = int(config["slack"].get("poll_sec") or DEFAULT_POLL_SEC)
+    # Held for the life of the process, and opened close-on-exec so no CLI
+    # child keeps it after the bridge exits (claim.handover).
+    with claim.handover(STATE, START_WAIT_SEC, name=LOCK_NAME, clock=mono,
+                        sleep=nap) as lock:
+        if not may_start(config, lock):
+            return 1
+        return serve(config, slack, poll)
+
+
+def serve(config, slack, poll):
     print("bridging #%s as '%s' every %ds — Ctrl-C to stop"
           % (config["room"], config["identity"], poll))
     while True:
@@ -1712,7 +1994,7 @@ def main() -> int:
             # room that no longer exists, so leaving them means a NEW room of
             # the same name silently inherits another conversation's read
             # position and thread parents.
-            for path in (CURSOR, THREADS, REPLIES):
+            for path in room_state_files():
                 try:
                     os.remove(path)
                 except OSError:

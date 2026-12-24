@@ -1046,8 +1046,10 @@ class ChannelsAndInviteTest(unittest.TestCase):
         rows, asked = self.counted()
         self.assertEqual(asked, ["channels"],
                          "the cheap poll read %r" % (asked,))
+        # created_at comes on the same row: the Slack bridge tells a room
+        # deleted and opened again by it (SLACK-006).
         self.assertEqual(rows, [{"name": "room", "message_count": 0,
-                                 "closed": False}])
+                                 "closed": False, "created_at": 0}])
 
     def test_counts_carries_what_change_detection_NEEDS(self):
         """name and message_count, or the caller cannot tell a quiet room

@@ -3802,6 +3802,10 @@ HUMAN_ROOM = re.compile(r"_human$", re.IGNORECASE)
 # How long a bridge heartbeat stays believable. It beats every poll, and the
 # default poll is seconds, so minutes of silence is already many missed beats.
 BRIDGE_FRESH_MS = 5 * 60 * 1000
+# How long "something else read as the bridge's identity" stays worth saying
+# (SLACK-006). The bridge posted those messages anyway, so this is a fault to
+# find, not a loss; a day lets whoever runs `doctor` next see it.
+BRIDGE_SHARED_MS = 24 * 60 * 60 * 1000
 
 BRIDGE_CONFIG = os.path.join(ROOT, ".llm_chat", "slack.json")
 BRIDGE_ALIVE = os.path.join(ROOT, ".llm_chat", "slack-alive.json")
@@ -3822,6 +3826,10 @@ def bridge_for(room):
       ("held",  {reason, kind, fix, since, waiting, age})
                            beating, but posts are NOT getting into Slack;
                            what was said is kept and sent when it clears
+      ("shared", {seqs, count, at, ago, age, identity})
+                           beating, and in the last BRIDGE_SHARED_MS
+                           something else read as the bridge's identity; the
+                           bridge posted those messages anyway (SLACK-006)
       ("live",  age_ms)    configured, and beating
 
     WHY THIS EXISTS. `say` into a human-named room with nothing serving it
@@ -3870,8 +3878,9 @@ def bridge_for(room):
         return ("unknown", None)
     try:
         with open(BRIDGE_CONFIG) as f:
-            configured = (json.load(f) or {}).get("room")
-    except (OSError, ValueError):
+            config = json.load(f) or {}
+        configured = config.get("room")
+    except (OSError, ValueError, AttributeError):
         return ("none", None)
     if not configured:
         return ("none", None)
@@ -3895,6 +3904,14 @@ def bridge_for(room):
     held = beat.get("held")
     if isinstance(held, dict) and held.get("reason"):
         return ("held", dict(held, age=age))
+    # Below held and stale: a bridge that is not posting, or not running, is
+    # the more urgent news, and what another reader took was posted anyway.
+    shared = beat.get("shared")
+    if isinstance(shared, dict) and isinstance(shared.get("at"), (int, float)):
+        ago = now_ms() - shared["at"]
+        if ago <= BRIDGE_SHARED_MS:
+            return ("shared", dict(shared, age=age, ago=ago,
+                                   identity=config.get("identity")))
     return ("live", age)
 
 
@@ -3943,7 +3960,23 @@ def bridge_note(room):
         if detail.get("fix"):
             note += "\n  to fix: %s" % detail["fix"]
         return note
+    if state == "shared":
+        return ("  The Slack bridge is running, but SOMETHING ELSE READ AS "
+                "'%s' %s ago.\n  The bridge posted those messages anyway; "
+                "find and stop the other reader\n  (most often a repo that "
+                "joined this room under the bridge's name)."
+                % (detail.get("identity"), human_age(detail.get("ago"))))
     return ""
+
+
+def shared_says(detail):
+    """`doctor`'s words for a bridge something else read beside (SLACK-006)."""
+    seqs = detail.get("seqs") or [None, None]
+    return ("bridged, but SOMETHING ELSE READ AS '%s' (%s message%s, last #%s, "
+            "%s ago) — the bridge posted them anyway; find and stop the other "
+            "reader" % (detail.get("identity"), detail.get("count"),
+                        "" if detail.get("count") == 1 else "s", seqs[-1],
+                        human_age(detail.get("ago"))))
 
 
 def bridge_says(room):
@@ -3977,6 +4010,8 @@ def bridge_says(room):
         if detail.get("fix"):
             says += " — to fix: %s" % detail["fix"]
         return says
+    if state == "shared":
+        return shared_says(detail)
     if state == "live":
         return "bridged, last checked in %s ago" % human_age(detail)
     return None
@@ -9131,10 +9166,15 @@ def do_channels(server, show_closed=False, as_json=False, mine=False,
         # Deliberately not `--json`'s shape minus fields: a caller that wants
         # members should pay for them, and one that wants change-detection
         # should not have to parse a record it did not need.
+        #
+        # `created_at` tells a room from a reopened one of the same name: the
+        # Slack bridge keeps its own read position (SLACK-006) and must not
+        # carry it into a new room whose seqs start again at 1.
         print(json.dumps([{
             "name": c["name"],
             "message_count": c.get("message_count", 0),
             "closed": bool(c.get("closed")),
+            "created_at": c.get("created_at"),
         } for c in sorted(chans, key=lambda c: c.get("created_at") or 0)]))
         return
     members = rows(server, "memberships")
