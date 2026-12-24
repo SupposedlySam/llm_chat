@@ -720,7 +720,10 @@ def save_position(config, record):
 
 
 def forget_position():
+    """The position means nothing here any more, and neither does the mark of
+    what was already reported: both count in the old room's numbers."""
     _OUT["position"] = None
+    _OUT["taken_seen"] = 0
     try:
         os.remove(CLAIMED)
     except OSError:

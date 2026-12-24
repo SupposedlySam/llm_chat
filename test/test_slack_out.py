@@ -879,6 +879,20 @@ class SecondReaderTest(OutFixture):
                                                "*bob*: new 1",
                                                "*bob*: new 2"])
 
+    def test_a_second_reader_in_the_RECREATED_room_is_reported_too(self):
+        """What was already reported counts in the old room's numbers."""
+        room = self.settled_one()
+        room.records += [record(2), record(3)]
+        room.other_reader(3)
+        self.assertIn("SOMETHING ELSE READ #2..#3", self.poll()[1])
+        room.records = [record(1, "new 1", created_at=self.NOW * 1000)]
+        room.cursor = 0
+        room.born = 2000
+        self.poll()
+        room.records.append(record(2, "new 2"))
+        room.other_reader(2)
+        self.assertIn("SOMETHING ELSE READ #2 AS 'me'", self.poll()[1])
+
     def test_a_recreated_room_that_GREW_PAST_the_old_seq_loses_nothing(self):
         self.write_position(seq=5, at=111)
         room = self.room(*[record(n) for n in range(1, 8)])

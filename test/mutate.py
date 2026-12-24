@@ -2752,6 +2752,12 @@ MUTATIONS = [
      "a taken message Slack is not taking yet is reported again every poll "
      "and counted again each time"),
 
+    ("a recreated room starts with nothing reported", "bin/llm-chat-slack",
+     '    _OUT["position"] = None\n    _OUT["taken_seen"] = 0',
+     '    _OUT["position"] = None',
+     "a second reader in a room deleted and opened again goes unreported "
+     "until the new room outgrows the old one"),
+
     ("what another reader took reaches the heartbeat", "bin/llm-chat-slack",
      '        if _OUT["shared"]:\n            record["shared"] = _OUT["shared"]',
      '        if False:\n            record["shared"] = _OUT["shared"]',
@@ -6226,10 +6232,6 @@ NOT_SWEPT = {
     "bin/llm-chat-slack:server_of": "the default is asserted by the saved-"
         "position test; the LLM_CHAT_SERVER branch is not, and a wrong value "
         "only makes the bridge start afresh from the server's position",
-    "bin/llm-chat-slack:forget_position": "neither of its two effects is "
-        "visible alone: a position left behind is found not to match on the "
-        "next poll and forgotten again, so the room is still read from the "
-        "server's position",
     "bin/llm-chat-slack:last_beat": "reads the heartbeat for the refusal; "
         "the pid and age it gives are asserted by OneBridgeTest, and a "
         "missing or corrupt file only drops them from the message",
