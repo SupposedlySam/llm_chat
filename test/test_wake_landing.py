@@ -172,6 +172,9 @@ class MissedWakeWatcherTest(unittest.TestCase):
         self.mod.STATE = self.tmp.name
         self.mod.REWAKE_PATH = os.path.join(self.tmp.name, "wake.rewake")
         self.mod.MISSED_PATH = os.path.join(self.tmp.name, "wake.missed")
+        self.mod.POSTED_PATH = os.path.join(self.tmp.name, "wake.posted")
+        self.mod.UNDELIVERED_PATH = os.path.join(self.tmp.name,
+                                                 "wake.undelivered")
         self.mod.AUTO_RELOAD_PATH = os.path.join(self.tmp.name,
                                                  "wake-by-reload")
         self.mod.REWAKE_GRACE = 0
@@ -179,6 +182,7 @@ class MissedWakeWatcherTest(unittest.TestCase):
         self.slept = []
         self.mod.time = type("T", (), {
             "sleep": staticmethod(lambda s: self.slept.append(s)),
+            "strftime": staticmethod(lambda fmt, *a: "2026-01-01 00:00:00"),
             "time": staticmethod(lambda: 1000.0)})
         self.ran = []
         self.mod.subprocess = type("S", (), {
@@ -211,6 +215,22 @@ class MissedWakeWatcherTest(unittest.TestCase):
         self.pending()
         self.mod.watch(1000.0)
         self.assertEqual(self.missed()["requested_at"], 1000)
+
+    def test_a_missed_exit_2_wake_has_its_text_SAVED_and_is_tried_once(self):
+        """The exit-2 path has no listener left to post again: its watcher
+        saves the kept text and says no more tries are coming."""
+        self.pending()
+        with open(self.mod.POSTED_PATH, "w") as f:
+            json.dump({"at": 1000.0, "text": "the kept wake"}, f)
+        self.mod.watch(1000.0)
+        with open(self.mod.UNDELIVERED_PATH) as f:
+            self.assertIn("the kept wake", f.read())
+        self.assertFalse(os.path.exists(self.mod.POSTED_PATH))
+        record = self.missed()
+        self.assertTrue(record["parked"])
+        self.assertEqual((record["tries"], record["max_tries"],
+                          record["gave_up"], record["listening"]),
+                         (1, 1, True, None))
 
     def tool_mark(self, when):
         d = os.path.join(self.tmp.name, "probe")
@@ -395,12 +415,15 @@ class MissedWakeWatcherTest(unittest.TestCase):
         the mutation SURVIVED the next sweep.
 
         Ordered after note_rewake, because the watcher reads the note it is
-        going to watch."""
+        going to watch, and after the text is kept: the claim follows the
+        exit, so wake.posted is the copy the watcher parks on a miss."""
         order = []
         real_note = self.mod.note_rewake
+        real_keep = self.mod.keep_posted
         real_watch = self.mod.watch_for_a_missed_wake
         real_wake = self.mod.wake
         self.mod.note_rewake = lambda: order.append("note")
+        self.mod.keep_posted = lambda text, replaces=None: order.append("keep")
         self.mod.watch_for_a_missed_wake = lambda: order.append("watch")
         self.mod.wake = lambda blocks, settle=None: order.append("wake")
         try:
@@ -409,9 +432,10 @@ class MissedWakeWatcherTest(unittest.TestCase):
             pass
         finally:
             self.mod.note_rewake = real_note
+            self.mod.keep_posted = real_keep
             self.mod.watch_for_a_missed_wake = real_watch
             self.mod.wake = real_wake
-        self.assertEqual(order, ["note", "watch", "wake"])
+        self.assertEqual(order, ["note", "keep", "watch", "wake"])
 
     def test_a_corrupt_note_spawns_nothing(self):
         with open(self.mod.REWAKE_PATH, "w") as f:

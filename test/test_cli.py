@@ -3644,6 +3644,79 @@ class DoctorTest(unittest.TestCase):
         self.missed_at(now - 20_000)
         self.assertIn("while you are idle", self.report())
 
+    # ── a wake no turn followed, posted again (wake-retry) ──────────────────
+
+    def missed_record(self, **fields):
+        now = cli.now_ms() // 1000
+        record = {"at": now - 60, "requested_at": now - 170, "acted": False,
+                  "parked": False}
+        record.update(fields)
+        with open(os.path.join(self.project, ".llm_chat", "wake.missed"),
+                  "w") as f:
+            json.dump(record, f)
+
+    def test_a_miss_after_its_LAST_TRY_says_the_tries_and_where_to_look(self):
+        """The case measured on 2026-12-23 was a HOLD: the host waited for an
+        approval nobody gave. doctor says where to look, never "dropped"."""
+        self.joined_with_waker(os.getpid())
+        self.landed(at=cli.now_ms() / 1000.0 - 100_000, event="Stop")
+        self.missed_record(tries=3, max_tries=3, gave_up=True, parked=True,
+                           listening=os.getpid())
+        text = self.report()
+        self.assertIn("NEVER LANDED", text)
+        self.assertIn("posted 3 of 3 times", text)
+        self.assertIn("no more\n  tries are coming", text)
+        self.assertIn("holding the message for approval", text)
+        self.assertIn("A listener is up (pid %d)" % os.getpid(), text)
+        self.assertIn(os.path.join(self.project, ".llm_chat",
+                                   "wake.undelivered"), text)
+        self.assertNotIn("dropped", text.lower())
+
+    def test_a_miss_with_TRIES_LEFT_says_when_the_next_one_is(self):
+        self.joined_with_waker(os.getpid())
+        self.landed(at=cli.now_ms() / 1000.0 - 100_000, event="Stop")
+        self.missed_record(tries=1, max_tries=3, gave_up=False,
+                           next_at=cli.now_ms() // 1000 + 500,
+                           listening=os.getpid())
+        text = self.report()
+        self.assertIn("posted 1 of 3 times so far", text)
+        self.assertRegex(text, r"next try is in (49\d|500)s")
+
+    def test_a_miss_from_a_listener_that_DOES_NOT_RETRY_says_so(self):
+        """An older listener, across an upgrade, writes no tries."""
+        self.joined_with_waker(os.getpid())
+        self.landed(at=cli.now_ms() / 1000.0 - 100_000, event="Stop")
+        self.missed_record()
+        text = self.report()
+        self.assertIn("does not try again", text)
+        self.assertIn("holding the message for approval", text)
+
+    def test_a_miss_is_reported_where_no_wake_EVER_landed_too(self):
+        self.joined_with_waker(os.getpid())
+        self.missed_record(tries=3, max_tries=3, gave_up=True,
+                           listening=os.getpid())
+        text = self.report()
+        self.assertIn("NEVER LANDED", text)
+        self.assertIn("posted 3 of 3 times", text)
+
+    def test_a_listener_JUDGING_its_post_is_called_healthy(self):
+        self.joined_with_waker(os.getpid())
+        at = cli.now_ms() / 1000.0 - 5
+        with open(os.path.join(self.project, ".llm_chat", "wake.rewake"),
+                  "w") as f:
+            json.dump({"at": at, "pid": os.getpid()}, f)
+        text = self.report()
+        self.assertIn("is waiting for a turn to follow it (healthy)", text)
+        # Judged already, a miss between tries, is not judging.
+        self.missed_record(requested_at=int(at), tries=1, max_tries=3,
+                           gave_up=False, listening=os.getpid())
+        self.assertNotIn("waiting for a turn to follow it", self.report())
+        # Another process's note is not this listener's.
+        with open(os.path.join(self.project, ".llm_chat", "wake.rewake"),
+                  "w") as f:
+            json.dump({"at": at + 1, "pid": 1}, f)
+        self.assertNotIn("waiting for a turn to follow it", self.report())
+
     # ── issue #13: worked ONCE is not works NOW ─────────────────────────────
 
     def test_THE_AGE_IS_REPORTED_not_just_the_existence(self):

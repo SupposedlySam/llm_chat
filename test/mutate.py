@@ -776,14 +776,16 @@ MUTATIONS = [
      "while the watcher has recorded that no turn followed it — "
      "gravity-brew-owner, in VS Code, missed a reply that way"),
 
-    ("an accepted inbox post is not called healthy", "bin/llm-chat-wake",
-     '        record_exit("posted the wake to the session\'s inbox — whether a '
-     'turn "\n'
-     '                    "followed is checked %ds later" % (REWAKE_GRACE\n'
-     '                                                       + WATCH_MARGIN))',
-     '        record_exit("woke the session through its inbox (healthy)")',
-     "the exit record calls a post the host merely accepted healthy, and it "
-     "is read as proof a turn started"),
+    ("the listener that posted stays alive until its wake is judged",
+     "bin/llm-chat-wake",
+     "            self.deadline = at + JUDGE_AFTER\n"
+     "            self.next_at = None\n            return None",
+     "            self.deadline = at + JUDGE_AFTER\n"
+     "            self.next_at = None\n"
+     '            return "woke the session through its inbox (healthy)"',
+     "the listener exits a second after posting: a host holding the post "
+     "for approval finds the sender gone, nothing judges the wake, and after "
+     "a miss nothing listens until a person types (2026-12-23, 57 minutes)"),
 
     ("a borrowed project name is refused while another session is here (#45)",
      "bin/llm_chat",
@@ -2737,10 +2739,12 @@ MUTATIONS = [
      "human who already delegated the decision has to type 'yes'"),
 
     ("the waker PEEKS before it claims", "bin/llm-chat-wake",
-     '            info = addressed(channel, entry)\n'
-     '            if info is not None:\n                woken.append(',
-     '            info = {"wakes_me": True, "messages": []}\n'
-     '            if info is not None:\n                woken.append(',
+     '                info = addressed(channel, entry)\n'
+     '                if info is not None:\n'
+     '                    woken.append(',
+     '                info = {"wakes_me": True, "messages": []}\n'
+     '                if info is not None:\n'
+     '                    woken.append(',
      "every poll consumes the room, so a message meant to be passive is "
      "claimed and dropped and the wallflower never sees it at all"),
 
@@ -3077,8 +3081,8 @@ MUTATIONS = [
      "in silence"),
 
     ("reloading on a missed wake is OPT-IN", "bin/llm-chat-wake",
-     "    if os.path.isfile(AUTO_RELOAD_PATH):",
-     "    if True:",
+     "    if reload and os.path.isfile(AUTO_RELOAD_PATH):",
+     "    if reload:",
      "every project gets its window reloaded by a chat tool that decided a "
      "message was late — UI automation ending whatever turn was in flight, "
      "on machines whose owner never asked for it"),
@@ -4386,16 +4390,105 @@ MUTATIONS = [
      "a second time"),
 
     ("the waker claims only after the post", "bin/llm-chat-wake",
-     "    text = wake_text(blocks)\n    keep_posted(text)",
-     "    text = wake_text(blocks)\n    settle()\n    keep_posted(text)",
+     "    at = note_rewake()\n    keep_posted(text, replaces=replaces)",
+     "    at = note_rewake()\n    settle()\n"
+     "    keep_posted(text, replaces=replaces)",
      "a listener killed while posting has already claimed what it never "
      "delivered (DELIV-003c)"),
 
-    ("an inbox wake is watched too", "bin/llm-chat-wake",
-     "    keep_posted(text)\n    watch_for_a_missed_wake()\n",
-     "    keep_posted(text)\n",
-     "an inbox that accepts a post and drops it leaves no record and no "
-     "copy: nothing outlives the listener to notice (WAKE-004c)"),
+    ("an exit-2 wake keeps its text until it is judged", "bin/llm-chat-wake",
+     "        note_rewake()\n        keep_posted(text)\n"
+     "        watch_for_a_missed_wake()\n",
+     "        note_rewake()\n        watch_for_a_missed_wake()\n",
+     "a wake the host never acted on took the only copy of its claimed "
+     "messages with it: the watcher found nothing to save"),
+
+    ("a wake no turn followed is posted again", "bin/llm-chat-wake",
+     "        if self.retries > 0 and not took:",
+     "        if False:",
+     "the wake is never tried again, and a held or ignored post leaves its "
+     "messages in a file nobody reads until a person types"),
+
+    ("the tries of a wake are bounded", "bin/llm-chat-wake",
+     "            if repeat:\n                self.tries += 1\n"
+     "                self.retries -= 1",
+     "            if repeat:\n                self.tries += 1",
+     "a host holding every post for approval gets the same wake posted "
+     "forever, every gap, into the queue a person must clear"),
+
+    ("a ring waits while a wake is judged", "bin/llm-chat-wake",
+     "        return ((self.deadline is not None and now < self.deadline)\n"
+     "                or now < self.not_before)",
+     "        return now < self.not_before",
+     "a turn the wake started is running and a ring posts a second wake on "
+     "top of it, for messages the delivery hook would have handed over"),
+
+    ("a failed post backs off", "bin/llm-chat-wake",
+     "        self.not_before = self.clock() + wait\n",
+     "        self.not_before = self.clock()\n",
+     "an inbox refusing every post, with a full disk, is posted to on every "
+     "pass, as fast as the loop turns"),
+
+    ("a changed transcript stops a repeat", "bin/llm-chat-wake",
+     "        return os.path.getmtime(path) > at\n    except OSError:\n"
+     "        return False\n",
+     "        return False\n    except OSError:\n        return False\n",
+     "a long turn that took the wake and runs no tool gets the same messages "
+     "posted again on top of it"),
+
+    ("a try replaces its own earlier copy, not parks it", "bin/llm-chat-wake",
+     "    if replaces is not None:\n"
+     "        resolve_posted(landed=True, at=replaces)\n",
+     "",
+     "every try parks the copy it carries again, so a wake that lands on "
+     "its second try still reads as undelivered in doctor"),
+
+    ("the retry setting is capped", "bin/llm-chat-wake",
+     "    return gaps[:MAX_RETRIES]\n",
+     "    return gaps\n",
+     "a long LLM_CHAT_WAKE_RETRY_GAPS turns a held wake into an unbounded "
+     "string of held posts"),
+
+    ("a try says it may repeat a wake", "bin/llm-chat-wake",
+     "            \"%d). If you already saw these messages, this may repeat an \"\n"
+     "            \"earlier wake: skip what you have read.\"\n",
+     "            \"%d).\"\n",
+     "a woken turn that ran no tool reads the repeat as new messages"),
+
+    ("a session gone while judging parks the text", "bin/llm-chat-wake",
+     "        if self.at is not None and (self.deadline is None or session_gone):\n",
+     "        if self.at is not None and self.deadline is None:\n",
+     "a session that ends while its wake is judged leaves the text in "
+     "wake.posted, where no Stop will come to settle it"),
+
+    ("giving up parks the text", "bin/llm-chat-wake",
+     "        parked = resolve_posted(landed=False, at=at)\n",
+     "        parked = False\n",
+     "the last try's text is deleted instead of saved when the tries run out"),
+
+    ("the exit-2 watcher parks a missed wake", "bin/llm-chat-wake",
+     "    record_missed(at, parked=resolve_posted(landed=False, at=at), reload=True)\n",
+     "    record_missed(at, parked=False, reload=True)\n",
+     "an exit-2 wake no turn followed is never saved"),
+
+    ("a judged miss is acted on", "bin/llm-chat-wake",
+     "        self.missed()\n"
+     "        return None\n",
+     "        return None\n",
+     "a miss is never recorded nor tried again: the session is deaf until a "
+     "turn ends, the 2026-12-23 incident"),
+
+    ("doctor calls a judging listener healthy", "bin/llm_chat",
+     "    return max(0, now_ms() // 1000 - at)\n",
+     "    return None\n",
+     "doctor says nothing of a listener holding messages while it judges "
+     "its post, which looks like a stuck one"),
+
+    ("doctor says whether a listener is up after a miss", "bin/llm_chat",
+     "    if isinstance(listening, int) and pid_alive(listening):\n",
+     "    if False:\n",
+     "after a miss, doctor cannot tell a session still listening from a deaf "
+     "one"),
 
     ("a missed inbox wake's text is parked", "bin/llm-chat-wake",
      "    if not landed and text and not park(text):",
@@ -4471,6 +4564,35 @@ MUTATIONS = [
 # honest "should be swept, is not yet" is worth more than a false exclusion,
 # because a false one is exactly the gaming this whole family of checks is about.
 NOT_SWEPT = {
+    "bin/llm-chat-wake:__init__": "Wakes' starting state; the default "
+        "schedule and its bound are asserted in RetryGapsTest, and every "
+        "RetryTest starts from it",
+    "bin/llm-chat-wake:ago": "how long ago a retried wake was first posted, "
+        "in s or min: formatting beside the try counts, which are asserted",
+    "bin/llm-chat-wake:due": "asserted directly in RetryTest: true at a "
+        "miss with a gap of 0, false inside the ten-minute gap and after "
+        "giving up",
+    "bin/llm-chat-wake:judging": "asserted directly in JudgingTest and "
+        "FailedPostTest",
+    "bin/llm-chat-wake:max_tries": "1 + the gaps; asserted through the "
+        "tries and max_tries of every RetryTest record",
+    "bin/llm-chat-wake:reset": "the chain's state cleared by give_up and by "
+        "a failed post; FailedPostTest asserts a failed try ends the chain, "
+        "and give_up's parking is swept",
+    "bin/llm-chat-wake:timeout": "SHOULD BE SWEPT — asserted directly only "
+        "for the judging deadline; the gap and back-off bounds are "
+        "exercised by ListenLoopTest, not pinned",
+    "bin/llm-chat-wake:wait_sec": "a closure in listen() choosing "
+        "Wakes.timeout or the heartbeat; ListenLoopTest drives it",
+    "bin/llm-chat-wake:log_inbox": "a timestamped line in the listener's "
+        "own log; faked in the Wakes tests, its format asserted in "
+        "LogInboxTest",
+    "bin/llm-chat-wake:read_posted": "SHOULD BE SWEPT — only the in-a-gap "
+        "check that somebody else settled the text uses it, and no test "
+        "settles it from outside between tries",
+    "bin/llm-chat-wake:drop_rewake": "SHOULD BE SWEPT — removing the note "
+        "of a post that failed, so a later Stop does not count it as "
+        "answered, is not asserted",
     "bin/llm-chat-slack:__bool__": "_Skipped is falsy so a caller asking "
         "only 'was it delivered?' hears no; pump_in and pump_threads compare "
         "`is SKIPPED`, so its truth value decides nothing they do, and "

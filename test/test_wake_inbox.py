@@ -111,7 +111,8 @@ class InboxTest(unittest.TestCase):
 
     def test_a_post_sends_the_AUTH_line_first_then_one_user_message(self):
         """The auth line is what lets macOS verify a child that has already
-        exited — which a detached listener that posts and leaves always is."""
+        exited. The listener now stays up until its wake is judged, but the
+        line still goes first."""
         self.assertTrue(self.mod.post_to_inbox(self.box.path, "tok-123", "hi"))
         [lines] = self.box.lines()
         self.assertEqual(lines[0], {"type": "auth", "token": "tok-123"})
@@ -227,55 +228,59 @@ class InboxTest(unittest.TestCase):
     # ---- waking
 
     def quiet_announce(self):
-        self.mod.note_rewake = lambda: None
-        self.mod.watch_for_a_missed_wake = lambda: None
+        self.mod.note_rewake = lambda: 1000.0
+        self.mod.watch_for_a_missed_wake = lambda: self.fail(
+            "the inbox path is judged by its listener, not a watcher")
 
     def test_announce_POSTS_the_wake_text_and_does_not_exit_2(self):
         self.quiet_announce()
         blocks = ["#room (you are 'me')\n  [other] hello"]
-        self.assertEqual(self.mod.announce(blocks, (self.box.path, "t")), 0)
+        self.assertEqual(self.mod.announce(blocks, (self.box.path, "t")),
+                         self.mod.POSTED)
         [lines] = self.box.lines()
         self.assertEqual(lines[1]["message"]["content"],
                          self.mod.wake_text(blocks))
         self.assertIn("[other] hello", lines[1]["message"]["content"])
-        said = json.dumps(self.exits())
-        self.assertIn("inbox", said)
-        # Accepted is not landed: the host taking the post says nothing about
-        # whether a turn started, and "healthy" was read as if it did.
-        self.assertNotIn("healthy", said)
+        # Accepted is not landed, and the listener is not done: it stays up
+        # to judge the post, so it writes no exit record here at all.
+        self.assertEqual(self.exits(), [])
 
-    def test_the_inbox_path_STILL_arms_the_missed_wake_watcher(self):
-        """A held or dropped post looks exactly like an ignored exit 2 from
-        here, so the same watcher has to be left behind for it."""
+    def test_the_inbox_path_KEEPS_the_text_before_it_posts(self):
+        """The claim follows the post, and the inbox never acknowledges, so
+        wake.posted is the only copy until the listener judges the wake. No
+        watcher is armed: the listener that posted is the one that judges."""
         order = []
-        self.mod.note_rewake = lambda: order.append("note")
+        self.mod.note_rewake = lambda: order.append("note") or 1000.0
+        self.mod.keep_posted = lambda text, replaces=None: order.append("keep")
+        self.mod.post_to_inbox = lambda *a: order.append("post") or True
         self.mod.watch_for_a_missed_wake = lambda: order.append("watch")
-        self.mod.announce(["#r\n  x"], (self.box.path, "t"))
-        self.assertEqual(order, ["note", "watch"])
+        self.mod.announce(["#r\n  x"], (self.box.path, "t"),
+                          lambda: order.append("claim"))
+        self.assertEqual(order, ["note", "keep", "post", "claim"])
 
-    def test_a_FAILED_post_keeps_the_claimed_text_and_says_so(self):
+    def test_a_FAILED_post_keeps_the_claimed_text(self):
         """The messages were already read. Losing them silently is the one
         outcome this must not have."""
         self.quiet_announce()
         missing = os.path.join(self.box.dir, "gone.sock")
         self.assertEqual(self.mod.announce(["#room\n  [other] keep me"],
-                                           (missing, "t")), 0)
+                                           (missing, "t")), self.mod.SAVED)
         with open(self.mod.UNDELIVERED_PATH) as f:
             self.assertIn("[other] keep me", f.read())
-        self.assertIn("COULD NOT POST", json.dumps(self.exits()))
+        self.assertFalse(os.path.exists(self.mod.POSTED_PATH))
 
     def test_a_FAILED_post_whose_text_cannot_be_saved_claims_NOTHING(self):
         """No post and no file means nobody has the text, so the server must
         keep it waiting. A claim here would lose it."""
         self.quiet_announce()
         self.mod.park = lambda text: False
+        self.mod.resolve_posted = lambda **kw: False
         claimed = []
         missing = os.path.join(self.box.dir, "gone.sock")
         self.assertEqual(self.mod.announce(
             ["#room\n  [other] keep me"], (missing, "t"),
-            lambda: claimed.append(1)), 0)
+            lambda: claimed.append(1)), self.mod.WAITING)
         self.assertEqual(claimed, [])
-        self.assertIn("still waiting", json.dumps(self.exits()))
 
     def test_a_FAILED_post_whose_text_was_saved_is_claimed(self):
         self.quiet_announce()
@@ -287,6 +292,7 @@ class InboxTest(unittest.TestCase):
 
     def test_without_an_inbox_announce_still_EXITS_2(self):
         self.quiet_announce()
+        self.mod.watch_for_a_missed_wake = lambda: None
         with self.assertRaises(SystemExit) as caught:
             with open(os.devnull, "w") as sink:
                 saved, sys.stderr = sys.stderr, sink
@@ -320,7 +326,8 @@ class InboxTest(unittest.TestCase):
         self.with_inbox()
         self.in_a_room()
         started = []
-        self.mod.start_inbox_listener = lambda: started.append(1) or 4242
+        self.mod.start_inbox_listener = (
+            lambda transcript=None: started.append(1) or 4242)
         self.mod.listen = lambda rooms, box: self.fail("must not block here")
         for source in ("startup", "resume", "compact", None):
             with self.subTest(source=source):
@@ -333,14 +340,15 @@ class InboxTest(unittest.TestCase):
     def test_WITHOUT_an_inbox_a_fresh_start_still_does_not_listen(self):
         """The #39 guard is unchanged for hosts with no inbox."""
         self.in_a_room()
-        self.mod.start_inbox_listener = lambda: self.fail("no inbox to use")
+        self.mod.start_inbox_listener = (
+            lambda transcript=None: self.fail("no inbox to use"))
         self.mod.listen = lambda rooms, box: self.fail("must not listen")
         self.assertEqual(self.run_main("SessionStart", "startup"), 0)
 
     def test_if_the_listener_cannot_START_the_hook_listens_the_old_way(self):
         self.with_inbox()
         self.in_a_room()
-        self.mod.start_inbox_listener = lambda: None
+        self.mod.start_inbox_listener = lambda transcript=None: None
         seen = []
         self.mod.listen = lambda rooms, box: seen.append(box) or 0
         self.assertEqual(self.run_main("Stop"), 0)
@@ -358,6 +366,37 @@ class InboxTest(unittest.TestCase):
         self.assertEqual(self.mod.start_inbox_listener(), 777)
         [(argv, kw)] = calls
         self.assertEqual(argv[-1], "--inbox")
+        self.assertNotIn(self.mod.TRANSCRIPT_ENV, kw["env"])
+
+    def test_the_listener_is_told_the_TRANSCRIPT_and_nothing_else_changes(self):
+        """The transcript is how it tells a long turn from a miss before it
+        posts again. CLAUDE_PID and the rest are inherited untouched: a host
+        that lets a held wake in by the poster's pid reads them there."""
+        calls = []
+
+        class Popen:
+            def __init__(self, argv, **kw):
+                calls.append(kw)
+                self.pid = 778
+        self.mod.subprocess = type("S", (), {"Popen": Popen, "DEVNULL": -3})
+        saved = os.environ.get("CLAUDE_PID")
+        os.environ["CLAUDE_PID"] = "4321"
+        try:
+            self.mod.start_inbox_listener("/x/transcript.jsonl")
+        finally:
+            if saved is None:
+                os.environ.pop("CLAUDE_PID", None)
+            else:
+                os.environ["CLAUDE_PID"] = saved
+        [kw] = calls
+        env = dict(kw["env"])
+        self.assertEqual(env.pop(self.mod.TRANSCRIPT_ENV),
+                         "/x/transcript.jsonl")
+        self.assertEqual(env.pop("CLAUDE_PID"), "4321")
+        expected = dict(os.environ)
+        expected.pop("CLAUDE_PID", None)
+        expected.pop(self.mod.TRANSCRIPT_ENV, None)
+        self.assertEqual(env, expected)
         self.assertTrue(kw["start_new_session"])
         self.assertEqual(kw["stdin"], -3)
         for stream in ("stdout", "stderr"):
