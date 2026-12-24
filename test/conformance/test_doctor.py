@@ -3,8 +3,8 @@
 Judged by what the report names, not its wording: the server's address, the
 room and who posts there, each hook the repo has registered (by the name of
 the program its command runs, read from the settings setup wrote), and the
-copy the hooks use when doctor runs from another one. The report never
-names this checkout, and running it leaves this checkout's own state alone.
+copy the hooks use when doctor runs from another one. The report never names
+this checkout's programs or its state, and running it leaves that state alone.
 
 Not judged (DOC-001b): the server's bind, its store and the listener's
 process, which need the real server and the real machine.
@@ -18,12 +18,13 @@ SERVER IS OLDER half needs a real older server (LEGACY-007b).
 import json
 import os
 
-from .harness import ROOT, Case, checkout, copy_program, proves
+from .harness import DEFAULT_EXE, ROOT, Case, checkout, copy_program, proves
 from .host import HostCase
 from .test_setup import snapshot
 from .test_version import touch_every_text_file
 
 OWN_STATE = os.path.join(ROOT, ".llm_chat")
+OWN_PROGRAMS = os.path.dirname(DEFAULT_EXE)
 
 
 def hook_programs(case, agent="acme"):
@@ -55,10 +56,14 @@ class DoctorTest(Case):
         self.ok("setup", self.room_name)
 
     def doctor(self, program=None):
+        # lsof is in /usr/bin on Linux and /usr/sbin on a Mac. Doctor says more
+        # when it finds it, so both are on the PATH and both judge one report.
+        env = {"PATH": self.env()["PATH"] + ":/usr/sbin"}
         if program:
-            r = self.run_program([program, "--server", self.url, "doctor"])
+            r = self.run_program([program, "--server", self.url, "doctor"],
+                                 env=env)
         else:
-            r = self.cli("doctor")
+            r = self.cli("doctor", env=env)
         self.assertEqual(r.code, 0, r)
         return r.out + r.err
 
@@ -74,8 +79,11 @@ class DoctorTest(Case):
         for name in programs:
             self.assertIn(name, report)
         self.assertIn("bridge", report.lower())
-        # this checkout is not what it describes, and is left alone
-        self.assertNotIn(ROOT + os.sep, report)
+        # this checkout is not what it describes, and is left alone. Its folder
+        # may be named: the case's server runs in it, and doctor says where a
+        # server keeps its store
+        self.assertNotIn(OWN_PROGRAMS + os.sep, report)
+        self.assertNotIn(OWN_STATE, report)
         self.assertEqual(snapshot(OWN_STATE), before)
 
     @proves("DOC-001")

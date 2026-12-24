@@ -119,22 +119,28 @@
 # Cheaper too, not more expensive: verify runs each stale PATTERN once, so
 # collapsing three patterns into one means a commit touching two scripts pays
 # for the suite once instead of twice.
+#
+# THE SAME COMMAND, LETTER FOR LETTER, in every rule that needs the suite.
+# verify runs each distinct command once however many rules owe it, so one
+# spelling is one run and a second spelling is a second whole run. That is what
+# `test/contract.py` was in the test/** rule: it runs the suite again to see
+# which columns the client sends. `--contract` makes the same comparison from
+# the run that is already happening. Human's words: "yes, only run it once".
 "bin/**":
-  - "python3 test/run.py --min 85"
+  - "python3 test/run.py --min 85 --contract"
 
 # A change to the tests themselves must run them. Otherwise a broken or
 # vacuous test can be committed with the gate reporting clean, which is the
 # exact failure the coverage report exists to surface.
 "test/**":
-  - "python3 test/run.py --min 85"
-  - "python3 test/contract.py"
+  - "python3 test/run.py --min 85 --contract"
 
 # The game_loop triggers. They run inside ANOTHER tool's loop, on somebody
 # else's schedule, and their output goes to every agent in a shared room — so a
 # regression here is not noticed by the person who caused it. Same gate as the
 # entrypoints; they are in the same coverage and mutation denominator.
 "triggers/**":
-  - "python3 test/run.py --min 85"
+  - "python3 test/run.py --min 85 --contract"
 
 "install.sh":
   - "bash -n install.sh"
@@ -169,7 +175,7 @@
 # `dart pub get` runs first because compile against a stale .dart_tool is the
 # exact failure above, and it is a no-op when deps are already resolved. Note
 # what this still misses: compile catches a table with rules and no row-rules,
-# and does NOT catch a renamed column — which is why contract.py runs beside it.
+# and does NOT catch a renamed column — which is why the suite's `--contract` runs beside it.
 #
 # UNQUOTED, for the reason the `.showrunner/hooks/**` rule below gives. This
 # was a double-quoted scalar full of `\"`, which game_loop's reader passed to
@@ -181,7 +187,7 @@
 # `\n` either.
 "lib/**":
   - dart pub get >/dev/null 2>&1 || exit 1; out=$(./zonai compile 2>&1); echo "$out"; case "$out" in *'Failed to compile'*|*'AOT compilation failed'*|*'Compiled 0 rules'*) exit 1;; esac
-  - "python3 test/contract.py"
+  - "python3 test/run.py --min 85 --contract"
 
 # Genuinely nothing to check. Anything neither listed here nor matched above stays UNCHECKED and
 # says so on every commit that touches it — including `.zonai/migrations/**`, deliberately: the only
