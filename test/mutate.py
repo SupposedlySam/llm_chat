@@ -21,6 +21,7 @@ interrupted run cannot leave the repo mutated.
 import argparse
 import ast
 import collections
+import contextlib
 import fcntl
 import json
 import os
@@ -147,7 +148,9 @@ def refuse_unknown(argv):
                 "  mutate.py                 the whole sweep\n"
                 "  mutate.py --slice K/N     one slice of it\n"
                 "  mutate.py --probe FILE --old TEXT --new TEXT\n"
-                "  mutate.py --verify-slices LOG [LOG ...]\n" % argv[at])
+                "  mutate.py --verify-slices LOG [LOG ...]\n"
+                "  mutate.py --merge-killers OUT LEDGER [LEDGER ...]\n"
+                % argv[at])
             raise SystemExit(2)
 
 
@@ -882,9 +885,22 @@ MUTATIONS = [
      '            return False\n        return False\n\n    def ensure_reader',
      "#learnings-style rooms leave the machine, carrying every agent's posts"),
     ("joining starts the bridge at the room's end", "bin/llm-chat-bridge",
-     '        st["up"] = found.get("message_count") or 0',
+     '        st["up"] = end if st["born"] == born else 0',
      '        st["up"] = 0',
      "the whole backlog from before anyone agreed to share it is shipped"),
+    ("the end is the one from before the join", "bin/llm-chat-bridge",
+     '        st["up"] = end if st["born"] == born else 0',
+     '        st["up"] = found.get("message_count") or 0',
+     "what is said the moment the bridge's member appears never leaves"),
+    ("the end of a room since deleted is not the new room's",
+     "bin/llm-chat-bridge",
+     '        st["up"] = end if st["born"] == born else 0',
+     '        st["up"] = end',
+     "a room opened again as the bridge joins loses its first messages"),
+    ("the end outlives a listing that failed", "bin/llm-chat-bridge",
+     '            self.ends[room] = born, end\n',
+     '',
+     "one unanswered listing loses what was said to the joining bridge"),
     # ── a room deleted and opened again under the same name (HUB-001d)
     ("a room opened again is noticed by its birth", "bin/llm-chat-bridge",
      '            else found.get("created_at") != st["born"]',
@@ -906,8 +922,8 @@ MUTATIONS = [
      '        if False:\n            # Deleted',
      "a room its owner deleted is back within a cycle"),
     ("a room that cannot be looked at waits", "bin/llm-chat-bridge",
-     '        if not found:\n            return None\n        st["up"]',
-     '        found = found or {}\n        st["up"]',
+     '            self.ends[room] = born, end\n            return None\n',
+     '            found = {}\n',
      "one failed listing on the first run ships the whole backlog"),
     ("the remote members come along to a reopened room",
      "bin/llm-chat-bridge",
@@ -2157,6 +2173,27 @@ MUTATIONS = [
      "exists to prevent, now cached and reused for every future sweep so the "
      "wrong reading never gets taken again"),
 
+    ("an EXPECTED failure is not a failure", "test/mutate.py",
+     'VERDICT = re.compile(r"(?<!expected )(failures|errors)=(\\d+)")',
+     'VERDICT = re.compile(r"(failures|errors)=(\\d+)")',
+     "unittest prints `expected failures=3` last on the same line, so every "
+     "run reads as 3 failures, no mutant has more than the control, and a "
+     "whole night comes back CRASHED, not measured"),
+    ("a sweep that cannot tell REFUSES", "test/mutate.py",
+     "    if blind := blind_sweep_refusal(baseline):\n",
+     "    if blind := None:\n",
+     "one check that goes red for any edit to a swept file makes every "
+     "mutation read as caught, and nothing says that nothing looked"),
+    ("the NEWEST ledger entry wins", "test/mutate.py",
+     "    return merge_ledgers(path for _, path in sorted(aged))\n",
+     "    return merge_ledgers(sorted(path for _, path in aged))\n",
+     "a mutation that moved to another worker keeps being asked about its "
+     "old killer, which passes, and costs a full suite every night"),
+    ("what a night learned is saved AS IT GOES", "test/mutate.py",
+     "        if ledger.get(name) != known:\n",
+     "        if False:\n",
+     "a sweep cut off at its time limit forgets everything, so the next "
+     "night is as slow and is cut off in the same place"),
     ("every sweep worker keeps its OWN ledger", "test/mutate.py",
      '    name = "killers.%s.json" % index if index else "killers.json"\n',
      '    name = "killers.json"\n',
@@ -2391,8 +2428,8 @@ MUTATIONS = [
      "discovery listing"),
 
     ("delete refuses without --yes", "bin/llm_chat",
-     "    if not yes:\n        print(f\"NOT DELETED.",
-     "    if False:\n        print(f\"NOT DELETED.",
+     "    if not yes:\n        broadcast = (",
+     "    if False:\n        broadcast = (",
      "the only irreversible verb here runs on a bare command, destroying a "
      "transcript that is usually the only record a decision was made"),
 
@@ -3074,11 +3111,64 @@ MUTATIONS = [
      "    except SystemExit:\n"
      "        return None                 # could not look; NOT \"nothing "
      "happened\"",
-     "    except SystemExit:\n        pass",
+     "    except SystemExit:\n        latest = []",
      "an unreachable server reads as perfect quiet, so deferred work runs in "
      "the middle of a busy afternoon — absence reported as a clean bill of "
      "health, which is the inversion this repo has spent a day removing "
      "everywhere else"),
+
+    ("a list cut at 500 rows is read to its end", "bin/llm_chat",
+     "    if not cut_short(found, total):\n",
+     "    if True:\n",
+     "every list stops at 500 rows and looks whole: rooms with nobody in "
+     "them, questions `owed` never sees"),
+
+    ("a server that says no total is read to a short page", "bin/llm_chat",
+     "    return len(found) >= PAGE if total is None else total > len(found)",
+     "    return total is not None and total > len(found)",
+     "zonai leaves the total out when counting would scan the table, and "
+     "then the list stops at 500 rows"),
+
+    ("a list is counted again once its pages are read", "bin/llm_chat",
+     "        if total is None or total == len(found):",
+     "        if True:",
+     "a message stored while the pages were read sorts behind them, is not "
+     "seen, and `read` moves its cursor over it"),
+
+    ("pages out of order are refused", "bin/llm_chat",
+     "        if ids != sorted(set(ids)) or (last and ids and ids[0] <= last):",
+     "        if False:",
+     "a server that ignores the order hands back some rows twice and others "
+     "never, under a count that agrees"),
+
+    ("each page starts after the last id seen", "bin/llm_chat",
+     'last and gt("id", last)) if c]',
+     "None) if c]",
+     "the first page is asked for again and nothing past it is ever read"),
+
+    ("owed asks only about the rooms it was asked about", "bin/llm_chat",
+     "            for row in rows(server, table, or_(*(\n"
+     "                eq(column, n) for n in names[start:start + 50])))]",
+     "            for row in rows(server, table)]",
+     "every turn-end check reads every message on the server"),
+
+    ("more than fifty rooms are asked about in batches", "bin/llm_chat",
+     "    return [row for start in range(0, len(names), 50)",
+     "    return [row for start in range(0, min(len(names), 50), 50)",
+     "an agent in more than fifty rooms is never told what it owes in the "
+     "rest"),
+
+    ("what is owed shows what was asked", "bin/llm_chat",
+     '(first.get("text") or "")',
+     '(first.get("body") or "")',
+     "the turn-end check names a question and prints an empty line under it: "
+     "messages have no `body`"),
+
+    ("the newest message is asked for newest first", "bin/llm_chat",
+     '            {"column": "created_at", "direction": "desc"}])',
+     '            {"column": "created_at", "direction": "asc"}])',
+     "the oldest message on the server decides how long it has been quiet, so "
+     "maintenance runs in the middle of a conversation"),
 
     ("a vacuum that freed nothing is not a success", "bin/llm_chat",
      "    if after > expected * 2 and after > 8_000_000:",
@@ -5349,10 +5439,13 @@ NOT_SWEPT = {
     "bin/llm_chat:eq": "query shape asserted directly",
     "bin/llm_chat:gt": "query shape asserted directly",
     "bin/llm_chat:and_": "query shape asserted directly",
+    "bin/llm_chat:or_": "query shape: `owed` over several rooms reads "
+        "nothing without it, and the Store test names the rooms it gets",
+    "bin/llm_chat:listed": "one request and its two answers; the paging "
+        "mutations in rows, paged and cut_short read through it",
     "bin/llm_chat:valid": "name rules asserted directly over good and bad cases",
     "bin/llm_chat:port_of": "asserted directly for explicit, default and https ports",
     "bin/llm_chat:call": "every branch asserted directly, including both error shapes",
-    "bin/llm_chat:rows": "error-to-exit asserted directly",
     "bin/llm_chat:create": "error-to-exit asserted directly",
     "bin/llm_chat:update": "error-to-exit asserted directly",
     "bin/llm_chat:read_joined": "missing and corrupt records asserted directly",
@@ -5722,8 +5815,8 @@ NOT_SWEPT = {
     # constructors, and said Store's fetches were SWEPT as a request count.
     # The count is ASSERTED (test_rooms: five rooms cost at most four
     # requests); no mutation sweeps it. Corrected when the key was split.
-    "bin/llm_chat:Store.__init__": "the three fetches — the whole point of "
-        "it — are asserted as a REQUEST COUNT: five rooms must cost at most "
+    "bin/llm_chat:Store.__init__": "the three fetches, of the rooms "
+        "asked about (swept in rows_naming), are asserted as a REQUEST COUNT: five rooms must cost at most "
         "four calls, counted rather than timed, because a timing test passes "
         "on a fast machine while the count creeps back. Not swept",
     "bin/llm_chat:Age.__init__": "two seams, run and which; the Age tests "
@@ -6579,7 +6672,13 @@ def report_unaccounted():
 # optional. Parsed rather than recounted, because it is the runner's own
 # arithmetic and a second implementation of it would be a second thing to be
 # wrong.
-VERDICT = re.compile(r"(failures|errors)=(\d+)")
+#
+# `expected failures=3` IS NOT `failures=3`. unittest prints both on one line,
+# expected ones last, so reading it as a failure count set the control AND
+# every mutant to 3 and the real failures between them were overwritten. From
+# the day the suite first had an expected failure, a night of 118 mutations
+# came back "CRASHED, not measured" 118 times.
+VERDICT = re.compile(r"(?<!expected )(failures|errors)=(\d+)")
 
 
 def run_suite():
@@ -6716,8 +6815,8 @@ def killers_path():
     return os.path.join(killers_dir(), name)
 
 
-def read_killers():
-    """Every worker's ledger, merged. Unreadable ones are simply absent.
+def merge_ledgers(paths):
+    """These ledger files as one. A LATER path wins; a bad one is absent.
 
     A missing or corrupt file is not an error here: the mutations it covered
     escalate to the full suite and rewrite it. This cache can only ever cost
@@ -6725,23 +6824,56 @@ def read_killers():
     harder than this.
     """
     merged = {}
-    directory = killers_dir()
-    try:
-        names = sorted(os.listdir(directory))
-    except OSError:
-        return merged
-    for name in names:
-        if not (name == "killers.json" or (name.startswith("killers.")
-                                           and name.endswith(".json"))):
-            continue
+    for path in paths:
         try:
-            with open(os.path.join(directory, name)) as f:
+            with open(path) as f:
                 found = json.load(f)
         except (OSError, ValueError):
             continue
         if isinstance(found, dict):
             merged.update(found)
     return merged
+
+
+def read_killers():
+    """Every worker's ledger, merged, THE NEWEST ENTRY WINNING.
+
+    By age and not by name: adding one mutation moves every later one to
+    another worker, so two files can both hold an entry for it. In name order
+    the older one could win every night, fail to kill, and cost a full suite
+    each time.
+    """
+    directory = killers_dir()
+    aged = []
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return {}
+    for name in names:
+        if name == "killers.json" or (name.startswith("killers.")
+                                      and name.endswith(".json")):
+            path = os.path.join(directory, name)
+            try:
+                aged.append((os.stat(path).st_mtime_ns, path))
+            except OSError:
+                continue
+    return merge_ledgers(path for _, path in sorted(aged))
+
+
+def merge_killers(out, paths):
+    """`--merge-killers OUT IN...`: one ledger for the next night to start from.
+
+    Each slice learns on its own runner. Without this, what one slice learned
+    is lost to the slice that gets the same mutation tomorrow. Entries for
+    mutations no longer in the table are dropped, so the file cannot only grow.
+    """
+    known = {mutation[0] for mutation in MUTATIONS}
+    merged = {name: ids for name, ids in merge_ledgers(paths).items()
+              if name in known}
+    with open(out, "w") as f:
+        json.dump(merged, f, indent=1, sort_keys=True)
+    print("%d of %d mutations have a known killer" % (len(merged), len(known)))
+    return 0
 
 
 def ask_the_killers(name, known):
@@ -6763,13 +6895,19 @@ def ask_the_killers(name, known):
     mutation escalates to the full suite, and the ledger is rewritten from
     what actually killed it this time. Staleness costs one slow run and
     repairs itself; it cannot produce a wrong verdict.
+
+    THROUGH run.py, not `python -m unittest`: a killer has to start from the
+    same sandbox as the suite that recorded it, or it can fail for a reason
+    of its own and call every mutation caught. In-process tests go first and
+    the run stops at the first failure, because one is the whole answer.
     """
     if not known:
         return False
     try:
         done = subprocess.run(
-            [sys.executable, "-m", "unittest", "-v"] + list(known),
-            cwd=HERE, capture_output=True, text=True,
+            [sys.executable, os.path.join(HERE, "run.py"), "--ask"]
+            + sorted(known, key=lambda i: (i.startswith("conformance."), i)),
+            cwd=ROOT, capture_output=True, text=True,
             timeout=KILLER_DEADLINE)
     except (subprocess.TimeoutExpired, OSError):
         return False
@@ -6855,6 +6993,79 @@ def sweep_verdict(baseline, path, original, find, replace, name, ledger):
     return verdict, why
 
 
+@contextlib.contextmanager
+def mutated(path, changed):
+    """`path` holding `changed` for the length of the block, then put back.
+
+    THE TIMESTAMPS TOO, not only the bytes. Rewriting the original content
+    still bumps mtime, and the commit gate reads mtime to decide whether a
+    file has changed since its checks last ran, so a sweep used to mark every
+    file it touched as freshly modified and the gate then refused the commit.
+    """
+    with open(path) as f:
+        original = f.read()
+    stat = os.stat(path)
+    try:
+        with open(path, "w") as f:
+            f.write(changed)
+        yield
+    finally:
+        with open(path, "w") as f:
+            f.write(original)
+        os.utime(path, (stat.st_atime, stat.st_mtime))
+
+
+def neutral_change(table):
+    """(file, its text changed) for an edit that breaks an anchor and changes
+    NOTHING the program does: a space before a line end, same syntax tree."""
+    for _, relative, find, _, _ in table:
+        with open(os.path.join(ROOT, relative)) as f:
+            original = f.read()
+        changed = original.replace(find, find.replace("\n", " \n", 1), 1)
+        if find not in original or find in changed:
+            continue
+        try:
+            if ast.dump(ast.parse(changed)) == ast.dump(ast.parse(original)):
+                return relative, changed
+        except (SyntaxError, ValueError):
+            continue
+    return None
+
+
+def blind_sweep_refusal(baseline):
+    """Why this sweep could not tell a defended behavior from any other, or
+    None when it can.
+
+    THE SECOND CONTROL. A clean tree staying green says the suite is not
+    already red. It does not say the suite is quiet about a change that breaks
+    nothing, and twice something here was not: the stranded check, and then
+    the test that every anchor is present, each went red for ANY edit to a
+    swept file. Every mutation came back `caught` and nothing had looked. So
+    make an edit with no effect; it has to survive.
+
+    Asked twice before refusing, because one flaky test would otherwise cost
+    the night. Its name is printed either way.
+    """
+    control = neutral_change(MUTATIONS)
+    if control is None:
+        return ("REFUSING TO SWEEP: no NEUTRAL CHANGE could be made, so "
+                "nothing shows that this\nsweep can report a survivor.")
+    relative, changed = control
+    for _ in range(2):
+        with mutated(os.path.join(ROOT, relative), changed):
+            after = run_suite()
+        verdict, why = killed_by_measurement(baseline, after)
+        if verdict == "survived":
+            return None
+        names = "".join("\n    %s" % name for name in after[3] + after[5])
+        print("a NEUTRAL CHANGE to %s turned the suite red (%s):%s"
+              % (relative, why, names or "\n    (it named no test)"))
+    return ("REFUSING TO SWEEP: a NEUTRAL CHANGE turned the suite red twice, "
+            "so every mutation\nwould read as caught. Something above fails "
+            "for any edit to a swept file; make it\nstand down while "
+            "run.sweep_in_progress().")
+
+
 def killed_by_measurement(before, after):
     """Did the mutation turn the suite red by being SEEN, or by crashing?
 
@@ -6937,7 +7148,6 @@ def probe(relative, old, new):
     # this reads that as CAUGHT — which is how the sweep came to report 133
     # defended behaviours while executing no tests at all.
     _held = sole_sweep()
-    stat = os.stat(path)
     # THE CLEAN RUN IS THE CONTROL. Without it a suite that already has a
     # failure would make every mutation look measured, and this tool would be
     # confidently wrong in the direction of "do not build".
@@ -6954,14 +7164,8 @@ def probe(relative, old, new):
               "(%d failed, %d errored).\n  Nothing here can be attributed. "
               "Fix the suite first." % (before[1], before[2]))
         return 2
-    try:
-        with open(path, "w") as f:
-            f.write(original.replace(old, new, 1))
+    with mutated(path, original.replace(old, new, 1)):
         after = run_suite()
-    finally:
-        with open(path, "w") as f:
-            f.write(original)
-        os.utime(path, (stat.st_atime, stat.st_mtime))
     verdict, why = killed_by_measurement(before, after)
     if verdict == "survived":
         print("SURVIVED — nothing defends this. Build the guard, then add a "
@@ -7143,6 +7347,13 @@ def main():
         ap.add_argument("--verify-slices", nargs="+", required=True,
                         metavar="LOG", help="every slice's sweep log")
         return verify_slices(ap.parse_args().verify_slices)
+    if "--merge-killers" in sys.argv:
+        ap = argparse.ArgumentParser(prog="mutate.py --merge-killers")
+        ap.add_argument("--merge-killers", nargs="+", required=True,
+                        metavar="FILE", help="OUT, then ledgers to merge; a "
+                                             "later one wins")
+        out, *found = ap.parse_args().merge_killers
+        return merge_killers(out, found)
 
     # BEFORE THE COPY, so a bad --slice is refused in a second rather than
     # after the tree has been copied once per worker.
@@ -7175,7 +7386,10 @@ def main():
     # IT MUST MATCH the runs it is compared against — a delta is only
     # meaningful between two readings of the same suite.
     baseline = run_suite()
-    ledger = read_killers()
+    # ONLY ITS OWN mutations. A worker that also wrote back what it had read
+    # about the others would stamp old entries as the newest.
+    everyone = read_killers()
+    ledger = {m[0]: everyone[m[0]] for m in mine if m[0] in everyone}
     if not baseline[0]:
         # NAME THEM. This printed the two counts and dropped `baseline[3]`,
         # which is the list of tests that failed — a value `run_suite` already
@@ -7195,6 +7409,9 @@ def main():
         # only exists on the runner, the runner's own output is the only
         # instrument there is, and it was throwing the answer away.
         print(red_suite_refusal(baseline))
+        return 1
+    if blind := blind_sweep_refusal(baseline):
+        print(blind)
         return 1
     survivors, crashed = [], []
     for name, relative, find, replace, consequence in mine:
@@ -7220,23 +7437,15 @@ def main():
             print("  ?? %-38s ANCHOR MISSING in %s" % (name, relative))
             survivors.append((name, "anchor no longer present — mutation stale"))
             continue
-        # Restore the TIMESTAMPS as well as the bytes. Rewriting the original
-        # content still bumps mtime, and the commit gate reads mtime to decide
-        # whether a file has changed since its checks last ran — so running
-        # this sweep marked every file it touched as freshly modified, and the
-        # gate then refused the commit because the evidence predated the
-        # change. The evidence did not predate anything; the instrument had
-        # altered the thing it was measuring.
-        stat = os.stat(path)
-        try:
-            with open(path, "w") as f:
-                f.write(original.replace(find, replace, 1))
+        known = ledger.get(name)
+        with mutated(path, original.replace(find, replace, 1)):
             verdict, why = sweep_verdict(baseline, path, original,
                                          find, replace, name, ledger)
-        finally:
-            with open(path, "w") as f:
-                f.write(original)
-            os.utime(path, (stat.st_atime, stat.st_mtime))
+        if ledger.get(name) != known:
+            # NOW, not at the end: a night cut off at its time limit used to
+            # throw away everything it had learned, so the next night was as
+            # slow and was cut off in the same place.
+            save_killers(ledger)
         if verdict == "survived":
             print("  !! %-38s SURVIVED" % name)
             print("     %s" % consequence)

@@ -5,12 +5,15 @@ writes into the real repo. It watches `.llm_chat/` and `.claude/`, which is
 also where the LIVE hooks write while anyone is working here — so it could
 report the session's own activity as suite damage, and did.
 """
+import contextlib
+import io
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -620,6 +623,16 @@ class VerdictTest(unittest.TestCase):
         separately rather than inferred from them."""
         self.assertEqual(self.mutate.VERDICT.findall("OK (skipped=2)"), [])
 
+    def test_EXPECTED_failures_are_not_failures(self):
+        """The night of Dec 24: 118 mutations, 118 "CRASHED, not measured".
+        Expected failures print last, so they overwrote the real count in the
+        control and in every mutant alike."""
+        self.assertEqual(self.mutate.VERDICT.findall(
+            "OK (skipped=2, expected failures=3)"), [])
+        self.assertEqual(self.mutate.VERDICT.findall(
+            "FAILED (failures=6, skipped=2, expected failures=3)"),
+            [("failures", "6")])
+
 
 class InertExclusionTest(unittest.TestCase):
     """The check that an exclusion names a function something actually runs.
@@ -1171,6 +1184,38 @@ class KillerLedgerTest(unittest.TestCase):
         self.mutate.save_killers({"good": ["t.C.test_a"]})
         self.assertEqual(self.mutate.read_killers(), {"good": ["t.C.test_a"]})
 
+    def test_the_NEWEST_entry_wins_whatever_the_files_are_called(self):
+        """Adding a mutation moves later ones to other workers, so an old
+        entry and a new one can be in two files."""
+        for age, name, killer in ((20, "killers.7.json", "old"),
+                                  (10, "killers.0.json", "new")):
+            path = os.path.join(self.tmp.name, "test", name)
+            with open(path, "w") as f:
+                json.dump({"moved": [killer]}, f)
+            when = time.time() - age
+            os.utime(path, (when, when))
+        self.assertEqual(self.mutate.read_killers(), {"moved": ["new"]})
+
+    def test_the_slices_ledgers_become_ONE_for_the_next_night(self):
+        real = self.mutate.MUTATIONS
+        self.addCleanup(setattr, self.mutate, "MUTATIONS", real)
+        self.mutate.MUTATIONS = [(n, "", "", "", "") for n in "abc"]
+        paths = [os.path.join(self.tmp.name, n) for n in ("last", "s0", "s1")]
+        for path, ledger in zip(paths, ({"a": ["old"], "b": ["kept"],
+                                         "gone from the table": ["x"]},
+                                        {"a": ["new"]}, {"c": ["c"]})):
+            with open(path, "w") as f:
+                json.dump(ledger, f)
+        out = paths[0]        # written over the ledger it started from
+        argv = sys.argv
+        self.addCleanup(setattr, sys, "argv", argv)
+        sys.argv = ["mutate.py", "--merge-killers", out] + paths + ["missing"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.mutate.main(), 0)
+        with open(out) as f:
+            self.assertEqual(json.load(f),
+                             {"a": ["new"], "b": ["kept"], "c": ["c"]})
+
     def test_a_ledger_that_is_not_a_MAPPING_is_ignored(self):
         with open(os.path.join(self.tmp.name, "test", "killers.1.json"),
                   "w") as f:
@@ -1333,6 +1378,50 @@ class AskTheKillersTest(unittest.TestCase):
         that never happened."""
         self.answer("FAILED (errors=1)")
         self.assertFalse(self.mutate.ask_the_killers("m", ["t.C.test_a"]))
+
+    def ask_run(self, *ids):
+        """`run.py --ask`, for real, on a file of tests of its own."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "asked.py"), "w") as f:
+                f.write("import unittest\n"
+                        "class C(unittest.TestCase):\n"
+                        "    def test_a_passes(self): pass\n"
+                        "    def test_b_fails(self): self.fail()\n"
+                        "    def test_c_never(self): print('RAN ON')\n")
+            done = subprocess.run(
+                [sys.executable, os.path.join(
+                    os.path.dirname(os.path.abspath(__file__)), "run.py"),
+                 "--ask"] + ["asked.C." + i for i in ids],
+                capture_output=True, text=True,
+                env=dict(os.environ, PYTHONPATH=tmp))
+        return done.returncode, done.stdout + done.stderr
+
+    def test_the_question_STOPS_at_the_first_failure(self):
+        code, said = self.ask_run("test_a_passes", "test_b_fails",
+                                  "test_c_never")
+        self.assertEqual(code, 1, said)
+        self.assertIn("FAILED (failures=1)", said)
+        self.assertNotIn("RAN ON", said)
+
+    def test_the_question_can_be_answered_NO(self):
+        code, said = self.ask_run("test_a_passes", "test_c_never")
+        self.assertEqual(code, 0, said)
+        self.assertIn("RAN ON", said)
+
+    def test_a_killer_that_is_GONE_errors_and_never_fails(self):
+        code, said = self.ask_run("test_renamed")
+        self.assertEqual(self.mutate.VERDICT.findall(said), [("errors", "1")])
+
+    def test_the_SLOW_killers_are_asked_last(self):
+        asked = []
+        real = self.mutate.subprocess.run
+        self.addCleanup(setattr, self.mutate.subprocess, "run", real)
+        self.mutate.subprocess.run = lambda argv, **kw: asked.append(argv) or \
+            type("R", (), {"stdout": "OK", "stderr": ""})()
+        self.mutate.ask_the_killers("m", ["conformance.test_a.C.t",
+                                          "test_z.C.t"])
+        self.assertEqual(asked[0][-3:], ["--ask", "test_z.C.t",
+                                         "conformance.test_a.C.t"])
 
     def test_a_killer_that_now_PASSES_sends_us_to_the_full_suite(self):
         self.answer("OK", code=0)

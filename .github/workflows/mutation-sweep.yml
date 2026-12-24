@@ -29,8 +29,9 @@
 #   1. SLICES, across this matrix (#51). `mutate.py --slice K/N` sweeps every Nth mutation from K.
 #      One runner stopped being enough: a macOS runner gets two workers, the last single-job pass
 #      took 4h22m, and from Dec 9 every night was cancelled at the 300-minute timeout — still
-#      steadily reporting `caught`, with nothing hung or survived, just not finished. Three slices
-#      put about 128 mutations on each runner, about two hours.
+#      steadily reporting `caught`, with nothing hung or survived, just not finished. FIVE slices,
+#      the most macOS jobs GitHub runs at once: about 137 mutations each, which is under three
+#      hours when nothing is known yet and far less when the ledger below answers.
 #   2. SHARDS, inside each runner. mutate.py splits its slice across `min(8, cpus - 1)` workers,
 #      each in its own throwaway copy, and sets LLM_CHAT_SWEEP_SHARD on the workers it spawns.
 #      Never set that variable from here: it would make the run believe it IS a worker and sweep a
@@ -57,9 +58,17 @@
 # own heading (#53). The report greps both headings. Two December nights refused with "0 failed,
 # 1 errored" and no name, on a commit green the other nights; the next occurrence names the test.
 #
-# THE KILLER LEDGER is per slice AND per worker (killers.sliceKofN.W.json), so slices run side by
-# side on one machine do not overwrite each other. On a runner it is thrown away with the runner,
-# which costs time, never correctness.
+# THE KILLER LEDGER is what makes a night short: which tests caught each mutation last time, so
+# they are asked first and the whole suite only when they pass. It is per slice AND per worker
+# (killers.sliceKofN.W.json), so slices run side by side do not overwrite each other. The report
+# job merges every slice's into one and caches it, and the next night's slices all start from
+# that. It is saved after each mutation, and the sweep's own time limit is shorter than the job's,
+# so a slice that is cut off still hands on what it learned. Losing it costs time, never
+# correctness.
+#
+# A SWEEP THAT CANNOT TELL SAYS SO. Before its first mutation each worker makes a change with no
+# effect, and that has to SURVIVE. If it turns the suite red, some test fails for any edit, every
+# mutation would read as caught, and the sweep refuses.
 name: mutation sweep (nightly)
 
 on:
@@ -86,13 +95,13 @@ jobs:
     timeout-minutes: 300
     env:
       # HOW MANY SLICES. Must equal the length of `matrix.slice` below.
-      SLICES: "3"
+      SLICES: "5"
     strategy:
       # Every slice runs to its own end. One red slice cancelling the others would turn one
       # finding into an incomplete run, and the report would then be about the wrong thing.
       fail-fast: false
       matrix:
-        slice: [0, 1, 2]
+        slice: [0, 1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -103,7 +112,17 @@ jobs:
         with:
           python-version: "3.12"
 
+      # What last night learned. A key that never matches exactly: the prefix finds the newest.
+      - name: start from what the last night learned
+        uses: actions/cache/restore@v4
+        with:
+          path: test/killers.json
+          key: sweep-killers-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: sweep-killers-
+
       - name: run the sweep
+        # Under the job's limit, so the steps after it still run when this one is cut off.
+        timeout-minutes: 285
         run: |
           set -o pipefail
           python3 test/mutate.py --slice "${{ matrix.slice }}/$SLICES" 2>&1 | tee sweep.log
@@ -138,6 +157,17 @@ jobs:
           # name conflict.
           overwrite: true
 
+      - name: hand on what this slice learned
+        if: always()
+        # It only saves time, so losing it must not turn a clean slice red.
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: killers-${{ matrix.slice }}
+          path: test/killers.slice*.json
+          if-no-files-found: ignore
+          retention-days: 3
+
   report:
     name: file an issue if anything regressed
     needs: sweep
@@ -153,7 +183,38 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          pattern: sweep-*
           path: logs
+
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: killers-*
+          path: learned
+
+      # What last night learned. A key that never matches exactly: the prefix finds the newest.
+      - name: start from what the last night learned
+        uses: actions/cache/restore@v4
+        with:
+          path: test/killers.json
+          key: sweep-killers-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: sweep-killers-
+
+      - name: put what every slice learned into one ledger
+        id: learned
+        continue-on-error: true
+        run: |
+          # Last night's first, so what a slice learned tonight replaces it.
+          python3 test/mutate.py --merge-killers test/killers.json \
+            test/killers.json learned/*/killers.slice*.json
+
+      - name: keep it for the next night
+        if: steps.learned.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: test/killers.json
+          key: sweep-killers-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: did the slices together sweep the WHOLE table
         id: complete
@@ -215,6 +276,11 @@ jobs:
             lead="The suite exited before printing a verdict — it did not run to completion. This is NOT a red suite: a red suite names something. Read the last output below; the reason the run stopped is in it."
             verdicts=$(printf '%s' "$log" \
               | grep -A 25 'DID NOT FINISH' | awk '!seen[$0]++' | head -40)
+          elif printf '%s' "$log" | grep -q 'REFUSING TO SWEEP: .*NEUTRAL CHANGE'; then
+            title="mutation sweep: it refused to run — a change with no effect turns the suite red"
+            lead="The sweep MEASURED NOTHING in at least one worker. Some test fails for any edit to a swept file, so every mutation would have read as caught. The test is named below; it has to stand down while a sweep is running."
+            verdicts=$(printf '%s' "$log" \
+              | grep -A 6 'NEUTRAL CHANGE' | awk '!seen[$0]++' | head -40)
           elif printf '%s' "$log" | grep -q 'REFUSING TO SWEEP'; then
             title="mutation sweep: it refused to run — the suite was already red"
             lead="The sweep MEASURED NOTHING. It refuses to attribute anything to a mutation when the suite is red before any mutation is applied, so this is a broken test, not a coverage finding."

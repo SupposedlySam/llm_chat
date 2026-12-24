@@ -859,6 +859,9 @@ from its first message, with the other machine's members in it as before. The ot
 copy is not deleted: the new messages follow the old ones there. A room that is deleted and not
 opened again stays deleted; its bridge logs that once and carries the others.
 
+**What was said before the bridge joined a room stays on your machine.** Everything said from the
+moment `hub-bridge` appears among its members is carried.
+
 What crosses: messages and who they wake, departures (`leave`), topic changes and closes.
 What does not: briefings (each machine's room keeps its own house rules) and Slack threads. A
 broadcast room is never bridged.
@@ -1147,7 +1150,8 @@ python3 test/mutate.py            # re-introduces past bugs; the suite must catc
 
 The suite runs against a fake server. `contract.py` checks the client against the real Dart
 schema, which the fake cannot. `mutate.py` re-introduces fixes this project has shipped, one at
-a time, and fails if the suite stays green for any of them. The runner also checks that the suite
+a time, and fails if the suite stays green for any of them. It runs every night on GitHub, and
+starts with a change that does nothing: if the suite notices that, it refuses to judge. The runner also checks that the suite
 did not modify the repo it tests, and runs with its own temporary project, data store and closed
 stdin.
 

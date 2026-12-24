@@ -1315,6 +1315,34 @@ class TheSweepWorkflowTest(unittest.TestCase):
         self.assertEqual(slices, list(range(int(total.group(1)))))
         self.assertIn('--slice "${{ matrix.slice }}/$SLICES"', self.text)
 
+    def step(self, name):
+        """One step's text, from its name to the next step or job."""
+        at = self.text.index("- name: " + name)
+        return re.split(r"\n\n", self.text[at:])[0]
+
+    def test_a_slice_CUT_OFF_still_hands_on_what_it_learned(self):
+        """The sweep step's limit has to end before the job's, or the steps
+        after it never run and the next night starts from nothing."""
+        job = int(re.search(r"^    timeout-minutes: (\d+)", self.text,
+                            re.M).group(1))
+        sweep = int(re.search(r"timeout-minutes: (\d+)",
+                              self.step("run the sweep")).group(1))
+        self.assertLessEqual(sweep, job - 10)
+        self.assertIn("if: always()",
+                      self.step("hand on what this slice learned"))
+
+    def test_the_next_night_STARTS_from_what_this_one_saved(self):
+        """Every slice and the merge restore the prefix the save writes."""
+        saved = re.search(r"key: (sweep-killers-)\$",
+                          self.step("keep it for the next night")).group(1)
+        self.assertEqual(self.text.count("restore-keys: " + saved + "\n"), 2)
+        self.assertEqual(self.text.count("path: test/killers.json\n"), 3)
+
+    def test_the_report_tells_a_BLIND_sweep_from_a_red_suite(self):
+        self.assertLess(
+            self.text.index("REFUSING TO SWEEP: .*NEUTRAL CHANGE"),
+            self.text.index("grep -q 'REFUSING TO SWEEP';"))
+
     def test_one_red_slice_does_not_CANCEL_the_others(self):
         self.assertIn("fail-fast: false", self.text)
 
@@ -1334,12 +1362,17 @@ class TheSweepWorkflowTest(unittest.TestCase):
 
     # #53, Dec 21: a finished slice was lost to one ENOTFOUND on its upload.
 
+    def log_upload(self):
+        """The sweep job up to its last step, which uploads the ledger: a
+        cache, allowed to be lost, and no part of what is judged here."""
+        return self.text[self.text.index("  sweep:"):self.text.index(
+            "- name: hand on what this slice learned")]
+
     def test_the_log_upload_gets_ONE_retry_under_the_SAME_name(self):
         """Two uploads of `sweep-${{ matrix.slice }}`. The second runs only
         when the first failed, and may overwrite what a half-finished first
         try created."""
-        sweep = self.text[self.text.index("  sweep:"):self.text.index(
-            "  report:")]
+        sweep = self.log_upload()
         self.assertEqual(sweep.count("uses: actions/upload-artifact@v4"), 2)
         self.assertEqual(sweep.count("name: sweep-${{ matrix.slice }}"), 2)
         self.assertIn("if: always() && steps.keep.outcome == 'failure'",
@@ -1349,8 +1382,7 @@ class TheSweepWorkflowTest(unittest.TestCase):
     def test_the_FIRST_try_alone_cannot_fail_the_slice_but_the_second_can(self):
         """continue-on-error belongs on the first try only. On the second it
         would let a log that never arrived read as a green slice."""
-        sweep = self.text[self.text.index("  sweep:"):self.text.index(
-            "  report:")]
+        sweep = self.log_upload()
         self.assertEqual(sweep.count("continue-on-error: true"), 1)
         first = sweep.index("id: keep")
         second = sweep.index("keep the log, second try")

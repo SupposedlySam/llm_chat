@@ -892,11 +892,11 @@ class OwedTest(RoomTest):
         rows = []
         for seq in mine:
             rows.append({"id": "s%d" % seq, "channel": "room", "seq": seq,
-                         "from_identity": "me", "body": "mine",
+                         "from_identity": "me", "text": "mine",
                          "audience": None, "created_at": seq})
         for seq in theirs:
             rows.append({"id": "t%d" % seq, "channel": "room", "seq": seq,
-                         "from_identity": "asker", "body": "a question",
+                         "from_identity": "asker", "text": "a question",
                          "audience": audience, "created_at": seq})
         self.fake.tables.setdefault("messages", []).extend(rows)
         cli.remember("room", "me", self.SERVER)
@@ -946,7 +946,7 @@ class OwedTest(RoomTest):
     def answer(self, seq, sender, audience):
         self.fake.tables["messages"].append(
             {"id": "a%d" % seq, "channel": "room", "seq": seq,
-             "from_identity": sender, "body": "", "text": "the answer",
+             "from_identity": sender, "text": "the answer",
              "audience": audience, "created_at": seq})
 
     def test_a_ROOM_QUESTION_ANOTHER_MEMBER_ANSWERED_is_not_mine(self):
@@ -1148,6 +1148,9 @@ class OwedTest(RoomTest):
         self.assertEqual(code, 1)
         self.assertIn("room", text)
         self.assertNotIn("#quiet", text)
+        # Each debt shows the start of what was asked, not an empty line: it
+        # read a column messages do not have.
+        self.assertIn("    " + self.fake.tables["messages"][-1]["text"], text)
         # And the single-room path, with no store, agrees.
         alone = cli.owed_in(self.SERVER, "room", {}, "me")
         self.assertIsNotNone(alone)
@@ -1186,7 +1189,7 @@ class OwedTest(RoomTest):
         self.arrange(mine=[1], theirs=[2])
         real = cli.Store
 
-        def unreachable(server):
+        def unreachable(server, names):
             raise SystemExit("no llm_chat server at %s" % server)
         cli.Store = unreachable
         try:
@@ -1237,7 +1240,7 @@ class OwedTest(RoomTest):
         self.arrange(mine=[1], theirs=[2])
         real = cli.Store
 
-        def throttled(server):
+        def throttled(server, names):
             raise SystemExit("HTTP 429  Rate limit exceeded")
         cli.Store = throttled
         try:
@@ -1259,8 +1262,8 @@ class OwedTest(RoomTest):
         self.arrange(mine=[1], theirs=[2])
         cli.remember("other", "me", "http://127.0.0.1:9")
         real = cli.Store
-        cli.Store = lambda server: (
-            real(server) if server == self.SERVER else
+        cli.Store = lambda server, names: (
+            real(server, names) if server == self.SERVER else
             (_ for _ in ()).throw(SystemExit("no llm_chat server at " + server)))
         try:
             code, text = self.owed()
@@ -1347,7 +1350,7 @@ class DeleteTest(RoomTest):
             {"id": "m1", "channel": name, "identity": "me", "done": 0})
         self.fake.tables.setdefault("messages", []).extend(
             [{"id": "x%d" % i, "channel": name, "from_identity": "me",
-              "body": "hi", "seq": i} for i in range(messages)])
+              "text": "hi", "seq": i} for i in range(messages)])
         return name
 
     def not_found_on(self, table):
@@ -1428,7 +1431,9 @@ class DeleteTest(RoomTest):
         """The whole point of the flag. A dry run that deleted anything would
         be the worst possible reading of 'preview'."""
         name = self.room()
-        _, text = self.quiet(cli.do_delete, self.SERVER, name, "me")
+        with self.assertRaises(SystemExit) as stop:
+            cli.do_delete(self.SERVER, name, "me")
+        text = str(stop.exception)
         self.assertIn("NOT DELETED", text)
         self.assertIn("3 message(s)", text)
         self.assertEqual(len(self.fake.tables["messages"]), 3)
@@ -1450,7 +1455,7 @@ class DeleteTest(RoomTest):
         self.fake.channel("keeper")
         self.fake.tables["messages"].append(
             {"id": "k1", "channel": "keeper", "from_identity": "you",
-             "body": "still here", "seq": 1})
+             "text": "still here", "seq": 1})
         self.quiet(cli.do_delete, self.SERVER, "doomed", "me", yes=True)
         left = self.fake.tables["messages"]
         self.assertEqual([m["id"] for m in left], ["k1"])
@@ -1474,14 +1479,18 @@ class DeleteTest(RoomTest):
         """Every identified project is auto-joined to one, so nobody chose to
         be there and nobody expects it to vanish."""
         name = self.room("notices", broadcast=1)
-        _, text = self.quiet(cli.do_delete, self.SERVER, name, "me")
+        with self.assertRaises(SystemExit) as stop:
+            cli.do_delete(self.SERVER, name, "me")
+        text = str(stop.exception)
         self.assertIn("BROADCAST ROOM", text)
 
     def test_the_preview_NAMES_members_who_have_not_left(self):
         name = self.room()
         self.fake.tables["memberships"].append(
             {"id": "m2", "channel": name, "identity": "busy", "done": 0})
-        _, text = self.quiet(cli.do_delete, self.SERVER, name, "me")
+        with self.assertRaises(SystemExit) as stop:
+            cli.do_delete(self.SERVER, name, "me")
+        text = str(stop.exception)
         self.assertIn("STILL TALKING", text)
         self.assertIn("busy", text)
 

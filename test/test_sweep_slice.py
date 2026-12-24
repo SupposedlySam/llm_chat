@@ -8,6 +8,7 @@ sweeps a fraction and reports clean. So the slices are only half of this;
 `--verify-slices` refusing an incomplete set is the other half, and the half
 these tests lean on hardest.
 """
+import ast
 import contextlib
 import io
 import json
@@ -239,6 +240,9 @@ class VerifySlicesTest(unittest.TestCase):
         self.assertEqual(quietly(mutate.verify_slices, [path])[0], 0)
 
 
+REAL_ROOT, REAL_TABLE = mutate.ROOT, mutate.MUTATIONS
+
+
 class SliceReachesTheWorkerTest(unittest.TestCase):
     """The flag has to arrive where the sweeping happens, and the worker has
     to say what it swept — both through main(), the path the nightly runs."""
@@ -282,6 +286,72 @@ class SliceReachesTheWorkerTest(unittest.TestCase):
                    if line.startswith(mutate.SWEPT_MARK)]
         self.assertEqual(records, [{"names": expected, "shard": "1/2",
                                     "slice": "2/3"}])
+
+    def test_a_sweep_that_goes_red_for_ANYTHING_refuses(self):
+        """An edit with no effect turned the suite red, so `caught` would mean
+        nothing. It used to be printed beside every mutation."""
+        def reds(path=os.path.join(self.tmp.name, "f.py")):
+            with open(path) as f:
+                same = f.read() == clean
+            return (same, 0 if same else 1, 0,
+                    [] if same else ["t.C.test_notices_any_edit"], None, [])
+        with open(os.path.join(self.tmp.name, "f.py")) as f:
+            clean = f.read()
+        mutate.run_suite = reds
+        sys.argv = ["mutate.py", "--slice", "0/3"]
+        code, said = quietly(mutate.main)
+        self.assertEqual(code, 1)
+        self.assertIn("REFUSING TO SWEEP: a NEUTRAL CHANGE", said)
+        self.assertIn("    t.C.test_notices_any_edit", said)
+        self.assertNotIn("caught\n", said)
+        self.assertNotIn(mutate.SWEPT_MARK, said)
+        with open(os.path.join(self.tmp.name, "f.py")) as f:
+            self.assertEqual(f.read(), clean, "the edit was left in the tree")
+
+    def test_ONE_flaky_test_does_not_cost_the_night(self):
+        runs = iter([(True, 0, 0, [], None, []),
+                     (False, 0, 1, [], None, ["t.C.test_flaky"])])
+        mutate.run_suite = lambda: next(runs, (True, 0, 0, [], None, []))
+        sys.argv = ["mutate.py", "--slice", "0/3"]
+        code, said = quietly(mutate.main)
+        self.assertEqual(code, 0, said)
+        self.assertIn("    t.C.test_flaky", said)
+
+    def test_the_neutral_change_is_REAL_on_the_real_table(self):
+        with mock.patch.object(mutate, "ROOT", REAL_ROOT):
+            relative, changed = mutate.neutral_change(REAL_TABLE)
+        with open(os.path.join(REAL_ROOT, relative)) as f:
+            original = f.read()
+        self.assertNotEqual(changed, original)
+        self.assertEqual(ast.dump(ast.parse(changed)),
+                         ast.dump(ast.parse(original)))
+        self.assertTrue(any(m[1] == relative and m[2] in original
+                            and m[2] not in changed for m in REAL_TABLE),
+                        "no anchor is broken, so the control proves nothing "
+                        "about a check that reads anchors")
+
+    def test_what_a_mutation_taught_is_saved_BEFORE_the_next_one(self):
+        """A night cut off at its limit keeps what it had learned, and a
+        worker writes back only its own mutations."""
+        with open(os.path.join(self.tmp.name, "test", "killers.json"),
+                  "w") as f:
+            json.dump({"m00": ["someone else's"]}, f)
+        seen = []
+
+        def verdict(base, path, original, find, replace, name, ledger):
+            try:
+                with open(mutate.killers_path()) as f:
+                    seen.append(sorted(json.load(f)))
+            except OSError:
+                seen.append(None)
+            mutate.note_killers(name, ["t.C." + name], ledger)
+            return "measured", "1 assertion(s) disagreed"
+        mutate.sweep_verdict = verdict
+        sys.argv = ["mutate.py", "--slice", "0/3"]
+        code, said = quietly(mutate.main)
+        self.assertEqual(code, 0, said)
+        mine = [m[0] for m in self.table[0::3][1::2]]
+        self.assertEqual(seen, [None, mine[:1]])
 
     def test_a_REFUSED_sweep_records_nothing(self):
         """A red baseline measures nothing, so it must not count as swept."""

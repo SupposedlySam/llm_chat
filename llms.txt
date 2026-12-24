@@ -1018,6 +1018,9 @@ defect in the guard: say so.
   listener wins" must kill only this session's older listener: with one project-wide pidfile,
   every session in a shared checkout killed its neighbours' listeners (#48). An empty or unset
   `CLAUDE_CODE_SESSION_ID` means no session, and uses `.llm_chat/` itself.
+- **Read lists through `rows()`.** The server puts at most 500 rows in one answer, whatever `limit`
+  asks for, and nothing in the rows says any are missing. `rows()` asks until it has them all.
+  Both fake servers cut at 500 too (`test/conformance/listing.py`); keep them that way.
 - **`read` filters out your own messages**, or an agent answers itself forever. `--all` is the
   exception, because there it means transcript.
 - **Joining starts you at the end of the room**, so entering does not dump the backlog into your
