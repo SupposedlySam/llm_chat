@@ -13,6 +13,12 @@ original order, on the calling thread. The runner's output and its verdict are
 the same as a serial run's; only the wall time changes.
 
 `LLM_CHAT_CONFORMANCE_JOBS=1` runs them one at a time, for debugging.
+
+A case that runs bridges (its class sets `pool = "bridges"`) spends its time
+waiting on a bridge's poll, not on a CPU, so it runs in a pool of its own:
+at most LLM_CHAT_CONFORMANCE_BRIDGES (default 8) at once, started first,
+beside the CPU-sized pool rather than taking turns in it. The two settings
+are the bound on how much runs at once.
 """
 import os
 import sys
@@ -20,6 +26,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 
 JOBS_SETTING = "LLM_CHAT_CONFORMANCE_JOBS"
+BRIDGES_SETTING = "LLM_CHAT_CONFORMANCE_BRIDGES"
 
 
 def jobs():
@@ -27,6 +34,13 @@ def jobs():
         return max(1, int(os.environ.get(JOBS_SETTING, "")))
     except ValueError:
         return max(1, min(8, (os.cpu_count() or 2)))
+
+
+def bridge_slots():
+    try:
+        return max(1, int(os.environ.get(BRIDGES_SETTING, "")))
+    except ValueError:
+        return 8
 
 
 class _Recorder(unittest.TestResult):
@@ -80,8 +94,16 @@ class ParallelSuite(unittest.TestSuite):
             test(recorder)
             return recorder.events
 
-        with ThreadPoolExecutor(max_workers=jobs()) as pool:
-            outcomes = list(pool.map(one, tests))
+        if jobs() == 1:
+            outcomes = [one(test) for test in tests]
+        else:
+            with ThreadPoolExecutor(max_workers=bridge_slots()) as waiting, \
+                    ThreadPoolExecutor(max_workers=jobs()) as working:
+                futures = {}
+                for test in sorted(tests, key=lambda t: getattr(t, "pool", "") != "bridges"):
+                    pool = waiting if getattr(test, "pool", "") == "bridges" else working
+                    futures[id(test)] = pool.submit(one, test)
+                outcomes = [futures[id(test)].result() for test in tests]
         for test, events in zip(tests, outcomes):
             if result.shouldStop:
                 break

@@ -9,12 +9,15 @@ The delivery section at the end holds gaps that were fixed in the product; its
 cases assert the promise, all but one that still pins a gap.
 """
 import json
+import os
 import signal
+import stat
 import sys
 import time
 import unittest
 
 from .harness import Case, proves
+from .bridges import HUB_ROOM, BridgeCase, HubCase
 from .host import HostCase, cursor_update, wait_until
 
 
@@ -333,3 +336,113 @@ class DeliveryGapTest(HostCase):
         self.assertNotIn("too slow", bob.tool_call())         # ...and only once
         self.assertEqual(bob.ok("pending", room).json.get("pending"), 0)
         self.assertEqual(bob.ok("read", room, "--json").json, [])
+
+
+# ── the bridges ─────────────────────────────────────────────────────────────
+
+class BridgeGapTest(BridgeCase):
+    """Gaps between the bridges' docs and what they do. Each case pins what
+    happens, by the order of recorded events, so it fails the day it is fixed
+    and the row is then settled (docs/behaviors.md, "Bridge gaps")."""
+
+    @proves("SLACK-005b")
+    def test_a_reopened_rooms_first_message_is_taken_for_the_old_rooms_post(self):
+        # README "Reaching a human": a Slack outage does not lose what an agent
+        # said, and a room deleted and opened again is read anew. The look a
+        # restarted bridge makes before posting takes the new room's #1 for
+        # the old room's post stamped with the same room and seq, so it is
+        # never posted. #2 has no such post and goes through.
+        fake = self.slack()
+        room = self.human_room(fake)
+        self.ok("say", room, "old one")
+        leash = self.start_slack()
+        self.wait_posts(fake, 1)
+        leash.release()
+        self.ok("delete", room, "--yes")
+        self.human_room(fake)
+        self.ok("say", room, "new one")
+        self.ok("say", room, "new two")
+        second = self.start_slack()
+        self.wait(lambda: any("new two" in t for t in fake.texts()),
+                  "the new room's #2 in Slack")
+        self.assertEqual([t for t in fake.texts() if "new one" in t], [],
+                         "fixed: the new room's #1 reached Slack; settle "
+                         "SLACK-005b")
+        self.assertIn("ALREADY IN SLACK", second.log())
+
+    @proves("SAY-013b")
+    def test_a_checkout_with_no_bridge_config_reports_cannot_tell(self):
+        # llms.txt §5 lists what `say` and `doctor` report for a room named
+        # for a person, and its first line is NO BRIDGE CONFIGURED. With no
+        # slack.json in the checkout they say neither that nor any other
+        # listed verdict: they say CANNOT TELL, since a bridge may run from
+        # another checkout. The docs name no such verdict for a bridge.
+        room = self.opened(room="acme_human")
+        said = self.ok("say", room, "hello").both.lower()
+        doctor = self.ok("doctor").both.lower()
+        line = [l for l in doctor.splitlines()
+                if l.strip().startswith("#" + room)]
+        self.assertTrue(line, doctor)
+        for text in (said, line[0]):
+            self.assertNotIn("no bridge configured", text,
+                             "fixed: the docs' verdict is printed; settle "
+                             "SAY-013b")
+            self.assertIn("cannot tell", text)
+
+    @proves("SLACK-007b")
+    def test_a_checkout_that_cannot_be_written_ends_the_bridge_at_its_first_post(self):
+        # README "Reaching a human": if the lock cannot be taken because the
+        # directory cannot be written, "the bridge starts anyway". It starts,
+        # posts #1, then exits on a PermissionError saving the thread it
+        # posted (slack-threads.json), before claiming #1; #2 is never posted.
+        if os.geteuid() == 0:
+            raise unittest.SkipTest("root writes a read-only directory")
+        fake = self.slack()
+        room = self.human_room(fake)
+        self.ok("say", room, "one")
+        mode = stat.S_IMODE(os.stat(self.a.state).st_mode)
+        os.chmod(self.a.state, 0o555)
+        self.addCleanup(os.chmod, self.a.state, mode)
+        leash = self.start_slack()
+        self.wait_posts(fake, 1)
+        self.ok("say", room, "two")
+        self.wait(lambda: leash.exit_code() is not None
+                  or len(fake.bot_posts()) >= 2,
+                  "the bridge to exit or to post #2")
+        self.assertIsNotNone(leash.exit_code(), "fixed: the bridge kept "
+                             "running and posted #2; settle SLACK-007b")
+        self.assertNotEqual(leash.exit_code(), 0, leash.log())
+        self.assertIn("starting anyway", leash.log())
+
+
+class HubBridgeGapTest(HubCase):
+    """The hub bridge's gaps (docs/behaviors.md, "Bridge gaps")."""
+
+    @proves("HUB-001d")
+    def test_a_room_deleted_and_opened_again_does_not_reach_the_hub(self):
+        # README "Sharing a room with another machine": the rooms in the
+        # config are copied to the hub. A room deleted and opened again under
+        # the same name, while the bridge runs, never is: the bridge keeps its
+        # marks by room name, so it never joins the new room as its reader,
+        # and logs "cannot read #<room>: hub-bridge has not joined" on every
+        # cycle. A restarted bridge does the same.
+        hub = self.hub()
+        leash = self.bridged(hub)
+        for text in ("old one", "old two"):
+            self.a.ok("say", HUB_ROOM, text)
+        def said():
+            return [m["text"] for m in hub.messages(HUB_ROOM)
+                    if m["kind"] == "say"]
+        self.wait(lambda: len(said()) >= 2, "two on the hub")
+        self.a.ok("delete", HUB_ROOM, "--yes")
+        self.a.ok("open", HUB_ROOM)
+        for text in ("new one", "new two"):
+            self.a.ok("say", HUB_ROOM, text)
+        stuck = "cannot read #%s" % HUB_ROOM
+        seen = leash.log().count(stuck)
+        leash.wait_log(stuck, count=seen + 2)
+        leash.release()
+        again = self.start_hub(self.a)
+        again.wait_log(stuck, count=2)
+        self.assertEqual(said(), ["old one", "old two"],
+                         "fixed: the new room reached the hub; settle HUB-001d")

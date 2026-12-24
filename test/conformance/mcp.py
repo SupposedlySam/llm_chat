@@ -1,14 +1,13 @@
 """An MCP client: what a program that uses the tools sees, and no more.
 
-The server it runs is the executable's sibling, `llm-chat-mcp`.
+The server it runs is the executable's sibling, `llm-chat-mcp`, in the copy the
+case runs.
 """
 import json
 import os
 import signal
 import subprocess
 import threading
-
-from .harness import exe
 
 # How long to wait for one answer. Only a server that never gives one, or
 # ignores a scaled limit, meets it.
@@ -21,7 +20,7 @@ class McpClient:
     def __init__(self, case, agent="acme", env=None):
         self.case, self.last_id = case, 0
         self.process = subprocess.Popen(
-            [os.path.join(os.path.dirname(exe()), "llm-chat-mcp")],
+            [os.path.join(os.path.dirname(case.program), "llm-chat-mcp")],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, text=True,
             cwd=case.project(agent),
