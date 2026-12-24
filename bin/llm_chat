@@ -1914,9 +1914,11 @@ EXIT_CODE_HELP = """exit codes — for a caller deciding whether to retry:
      room (`read <room> --since <n> --peek`) and say it again only if it is
      not there. A `say --once KEY` is safe to repeat as is, with the same
      key. Updates set absolute values and are safe to repeat. An `open`
-     that exits 4 has made the room with the topic and briefing you passed:
-     join it. A second `open` would join it too, but changes nothing the
-     room already has: it fills only a missing topic or briefing, and says
+     that exits 4 may have made the room (`WAS CREATED` means it did), and
+     then the room has the topic and briefing you passed: join it. If the
+     room turns out to have no topic, it was not made before: set them with
+     `topic` and `briefing`. A second `open` changes nothing the room
+     already has: it fills only a missing topic or briefing, and says
      `NOT applied` for the rest.
   5  UNREACHABLE. Nothing is listening on that address, so nothing was sent.
      Start the server and retry. Distinct from 3: a throttle means the server
