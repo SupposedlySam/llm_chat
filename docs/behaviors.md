@@ -19,6 +19,12 @@ Each row has four parts:
     by the in-process tests under `test/`.
   - `questionable`: the docs and the behavior disagree. Each is listed under
     [Findings](#findings) with a reproduction.
+  - `implementation`: how this llm_chat does something, which another llm_chat may do
+    otherwise. A row has this status only if another llm_chat could do otherwise and no user,
+    agent or other copy on the machine would notice. The row names the in-process test
+    (`test/test_*.py`) that guards it here, and the conformance suite never judges it. A row
+    that binds every llm_chat but cannot be reached from outside stays `not yet covered`, and
+    its text says why.
 
 "README" means `README.md` and "llms.txt" means `llms.txt`, both at the repo root. A § number
 refers to an llms.txt section.
@@ -34,15 +40,18 @@ refers to an llms.txt section.
 
 | ID | behavior | source | status |
 |---|---|---|---|
-| SETUP-001 | `setup <room> --as <name>` starts the server if none runs, wires the calling repo, creates the room if it is the first, and joins it. | README "Your first conversation" | not yet covered |
-| SETUP-002 | Wiring adds the hooks to `.claude/settings.local.json` and adds `.llm_chat/` and that file to the repo's `.gitignore`. `install.sh <repo> --no-gitignore` skips the `.gitignore`. | README "Your first conversation" | not yet covered |
-| SETUP-003 | When `claude` is on PATH, setup registers the MCP server for the repo with `claude mcp add --scope local`; otherwise it prints the command to run. | README "Your first conversation" | not yet covered |
-| SETUP-004 | Setup inside the llm_chat checkout is refused unless `--in-checkout` is passed. | llms.txt §1, §8 "Workspaces and data"; `setup --help` | not yet covered |
-| SETUP-005 | `setup`, `join` and `doctor` print `THIS SESSION CANNOT BE WOKEN HERE` when the session was started outside the repo. | README "Your first conversation"; llms.txt §1 | not yet covered |
-| SETUP-006 | Setup needs a Dart SDK of exactly 3.13.2. It looks in `$DART_SDK`, then `~/.dvm/darts/3.13.2`, then every Flutter SDK under `~/fvm/versions/`, and refuses any other version. It checks that the workers were really built, because `zonai compile` can print errors and still exit 0. | README "Requirements", "Install", "When something is wrong" | not yet covered |
-| SETUP-007 | The installer merges: it backs up the repo's settings under the temp directory, adds hooks beside existing ones, matches on command path, and updates them in place when re-run. A repo is wired to one copy only, so earlier llm_chat wiring is removed. | README "Design notes", "Workspaces, ports and where data lives"; llms.txt §9 "Invariants" | not yet covered |
-| SETUP-008 | `install.sh` installs the skill `~/.claude/skills/llm-chat/SKILL.md` once per machine. | llms.txt §1; README "Security" | not yet covered |
-| SETUP-009 | `setup` and `doctor` print `SERVER IS OLDER` when the running server needs a restart. | README "Updating llm_chat" | not yet covered |
+| SETUP-001 | `setup <room> --as <name>` wires the calling repo, creates the room if it is the first, and joins it. | README "Your first conversation" | covered |
+| SETUP-001b | `setup` starts the server if none runs. Split from SETUP-001: the suite replaces the server with a fake on a free port and never starts one, so this binding promise is not judged from outside. SETUP-006b judges a setup that cannot start one. | README "Your first conversation" | not yet covered |
+| SETUP-002 | Wiring adds the hooks to `.claude/settings.local.json` and adds `.llm_chat/` and that file to the repo's `.gitignore`. `install.sh <repo> --no-gitignore` skips the `.gitignore`. | README "Your first conversation" | covered |
+| SETUP-003 | When `claude` is on PATH, setup registers the MCP server for the repo with `claude mcp add --scope local`. When it is not, `install.sh` prints the command to run. | README "Your first conversation" | covered |
+| SETUP-003b | When `claude` is not on PATH, `setup` itself prints the `claude mcp add` command to run. Split from SETUP-003: setup prints only the installer's first line, so the command is lost. See [Findings](#setup-and-upkeep). | README "Your first conversation" | questionable |
+| SETUP-004 | Setup inside the llm_chat checkout is refused unless `--in-checkout` is passed. | llms.txt §1, §8 "Workspaces and data"; `setup --help` | covered |
+| SETUP-005 | `setup`, `join` and `doctor` print `THIS SESSION CANNOT BE WOKEN HERE` when the session was started outside the repo. | README "Your first conversation"; llms.txt §1 | covered |
+| SETUP-006 | Setup needs a Dart SDK of exactly 3.13.2. It looks in `$DART_SDK`, then `~/.dvm/darts/3.13.2`, then every Flutter SDK under `~/fvm/versions/`, and refuses any other version. It checks that the workers were really built, because `zonai compile` can print errors and still exit 0. This server's toolchain: judged by the in-process tests (`test/test_dart_sdk.py`, `test/test_setup.py`). | README "Requirements", "Install", "When something is wrong" | implementation |
+| SETUP-006b | A setup that cannot start a server refuses with a nonzero exit and writes nothing: no wiring, no join. Split from SETUP-006. It starts the server before it wires the repo. | `do_setup` | covered |
+| SETUP-007 | The installer merges: it backs up the repo's settings under the temp directory, adds hooks beside existing ones, matches on command path, and updates them in place when re-run. A repo is wired to one copy only, so earlier llm_chat wiring is removed. | README "Design notes", "Workspaces, ports and where data lives"; llms.txt §9 "Invariants" | covered |
+| SETUP-008 | `install.sh` installs the skill `~/.claude/skills/llm-chat/SKILL.md` once per machine. | llms.txt §1; README "Security" | covered |
+| SETUP-009 | `setup` and `doctor` print `SERVER IS OLDER` when the running server needs a restart. Binding, but not judged from outside: telling an older server needs the real server's own files and listener, and the suite runs a fake. The 429 symptom is EXIT-003b. | README "Updating llm_chat" | not yet covered |
 
 ## Identity
 
@@ -228,16 +237,18 @@ refers to an llms.txt section.
 | WAKE-006d | `doctor` says how many times a wake that never landed was posted, whether a listener is up, and that the program running the session may be holding the message for approval. It does not say the message was dropped. | README "How messages arrive" | covered |
 | WAKE-006e | After a post that fails, the next one waits 5 s, and nothing is claimed unless its text was saved. | README "How messages arrive" | covered |
 | WAKE-006f | Failed posts in a row wait 5, 15, 45, 135 and then 300 s before the next post. Split from WAKE-006e: past the first wait, judging it takes minutes. | README "How messages arrive" | not yet covered |
-| RELOAD-001 | `reload --force` reloads the VS Code window on macOS. It refuses with more than one live session in the window, outside VS Code, or when SessionStart was never seen firing (unless `--i-know`). `reload --auto on\|off` sets automatic reload per project, off by default. | README "Reloading the window"; llms.txt §8; `reload --help` | not yet covered |
+| RELOAD-001 | `reload` refuses with more than one live session in the window, outside VS Code, or when SessionStart was never seen firing (unless `--i-know`). `reload --auto on\|off` sets automatic reload per project, off by default. | README "Reloading the window"; llms.txt §8; `reload --help` | covered |
+| RELOAD-001b | `reload --force` reloads the VS Code window on macOS. Split from RELOAD-001: the reload itself moves a real window, so the suite judges refusals only (behind an `osascript` tripwire on PATH). | README "Reloading the window"; `reload --help` | not yet covered |
 
 ## Diagnosis and versions
 
 | ID | behavior | source | status |
 |---|---|---|---|
-| DOC-001 | `doctor` reports who the session posts as per room, the hooks, whether the session can be woken, the server (answers, columns, workers current, loopback bind, store), the listener and rooms with no doorbell, wakes, and bridges. It warns when run from a copy other than the one the hooks use. | README "When something is wrong"; llms.txt §6 | not yet covered |
-| VER-001 | `version` reports the commit the repo runs, whether it needs a re-wire, and whether the server needs a restart. `--json` gives one record, where `null` means it could not tell. It works with no server running. | README "Updating llm_chat"; llms.txt §8 | not yet covered |
-| SELF-001 | `self --to <sha\|stable\|stable-<sha8>>` fetches origin with tags and moves the clone llm_chat runs from, fast-forwarding the branch. It refuses with exit 1 on local changes, an unknown target, or a move that would leave commits behind; `--detach` checks out detached instead. `--json` adds `from`, `to` and `how`, or `refused`. | README "Updating llm_chat"; llms.txt §8 | not yet covered |
-| FP-001 | `fingerprint` prints the hash of this copy's hook scripts. `--of <path>` hashes another copy. | llms.txt §8; `fingerprint --help` | not yet covered |
+| DOC-001 | `doctor` reports who the session posts as per room, the hooks, whether the session can be woken, the server, and bridges. It warns when run from a copy other than the one the hooks use. | README "When something is wrong"; llms.txt §6 | covered |
+| DOC-001b | `doctor`'s server checks (columns, workers current, loopback bind, store), the listener and rooms with no doorbell, and wakes. Split from DOC-001: binding, but they read the real server's process and files, and the suite runs a fake. | README "When something is wrong"; llms.txt §6 | not yet covered |
+| VER-001 | `version` reports the commit the repo runs, whether it needs a re-wire, and whether the server needs a restart. `--json` gives one record, where `null` means it could not tell. It works with no server running. | README "Updating llm_chat"; llms.txt §8 | covered |
+| SELF-001 | `self --to <sha\|stable\|stable-<sha8>>` fetches origin with tags and moves the clone llm_chat runs from, fast-forwarding the branch. It refuses with exit 1 on local changes, an unknown target, or a move that would leave commits behind; `--detach` checks out detached instead. `--json` adds `from`, `to` and `how`, or `refused`. | README "Updating llm_chat"; llms.txt §8 | covered |
+| FP-001 | `fingerprint` prints the hash of this copy's hook scripts. `--of <path>` hashes another copy. | llms.txt §8; `fingerprint --help` | covered |
 
 ## The server, the store and the wire
 
@@ -245,14 +256,16 @@ refers to an llms.txt section.
 |---|---|---|---|
 | SERVER-001 | `LLM_CHAT_SERVER`, or `--server <url>` before the command, names the server, and `--server` wins over the variable. | README "Workspaces, ports and where data lives"; llms.txt §8 | covered |
 | SERVER-001b | With neither `LLM_CHAT_SERVER` nor `--server`, the server is `http://localhost:7717`. Split from SERVER-001: judging it from outside means reaching the live port, which the suite never touches. | README "Workspaces, ports and where data lives"; llms.txt §8 | not yet covered |
-| SERVER-002 | `restart-server` rebuilds the workers and checks the store can be written before stopping anything, refusing otherwise. After a failed swap it tries to restart on what is on disk and prints the manual command. | README "Updating llm_chat" | not yet covered |
-| SERVER-003 | Every start llm_chat runs uses `--host=::1`, so the server listens on IPv6 loopback only. `127.0.0.1` is refused. | README "Security", "When something is wrong" | not yet covered |
-| STORE-001 | A port is a workspace: its store is `~/.local/share/llm_chat/port-<port>`, or under `LLM_CHAT_STORE`. Every copy links `.zonai/data` to it. A copy's older data is set aside as `.zonai/data.set-aside-<time>` and never deleted. | README "Workspaces, ports and where data lives"; llms.txt §8 | not yet covered |
-| STORE-002 | Server secrets come from `LLM_CHAT_JWT_SECRET` and `LLM_CHAT_PASSWORD_SECRET`, or are generated into the store's `secrets.json`. | llms.txt §8 "Environment variables" | not yet covered |
-| STORE-003 | Outside the calling repo llm_chat writes only the paths README "Security" lists: the store, `restrictions.json`, `room-locks/` and `room-state/`, Keychain items and `age.json`/`known-keys.json` for secrets, the skill, the MCP registration, settings backups and doorbells under the temp directory, and the unpacked server under `~/.cache/zonai/fat/`. | README "Security" | not yet covered |
+| SERVER-002 | `restart-server` checks the store can be written before stopping anything, refusing otherwise. After a failed swap it tries to restart on what is on disk and prints the manual command. Binding, but not judged from outside: it stops and starts the real server, and the suite never runs one. | README "Updating llm_chat" | not yet covered |
+| SERVER-002b | `restart-server` rebuilds the workers while the old server still serves. This server's build: judged by the in-process tests (`test/test_restart.py`). | `restart_server` | implementation |
+| SERVER-003 | Every server llm_chat starts listens on loopback only. Binding (a security promise), but not judged from outside: the suite never starts a server. The flag that does it (`--host=::1`, with `127.0.0.1` refused) is this implementation's spelling. | README "Security", "When something is wrong" | not yet covered |
+| STORE-001 | A port is a workspace: its store is `~/.local/share/llm_chat/port-<port>`, or under `LLM_CHAT_STORE`. | README "Workspaces, ports and where data lives"; llms.txt §8 | covered |
+| STORE-001b | Every copy links `.zonai/data` to the port's store. A copy's older data is set aside as `.zonai/data.set-aside-<time>` and never deleted. Split from STORE-001: the server's data directory layout, judged by the in-process tests (`test/test_edges.py`). | README "Workspaces, ports and where data lives" | implementation |
+| STORE-002 | Server secrets come from `LLM_CHAT_JWT_SECRET` and `LLM_CHAT_PASSWORD_SECRET`, or are generated into the store's `secrets.json`. Not judged from outside: the secrets are read by the server llm_chat starts, and the suite runs a fake in its place, so a test would judge only the fake. | llms.txt §8 "Environment variables" | not yet covered |
+| STORE-003 | Outside the calling repo llm_chat writes only the paths README "Security" lists: the store, `restrictions.json`, `room-locks/` and `room-state/`, Keychain items and `age.json`/`known-keys.json` for secrets, the skill, the MCP registration, settings backups and doorbells under the temp directory, and the unpacked server under `~/.cache/zonai/fat/`. | README "Security" | covered |
 | STORE-004 | A room's lock is `room-locks/port-<port>/<room>.lock` beside the data stores (under `LLM_CHAT_STORE` when set) for a loopback server, whatever `TMPDIR` each caller has. `say` takes it; `open` and `join` take it only to create a room, never for one that exists. Held by another write for 8 seconds, `say` exits 3 and stores nothing. If the lock cannot be made, `say` sends anyway and prints `could not take the lock` on stderr. | README "Security", "Design notes" | covered |
 | WIRE-001 | The client talks to the zonai `/db` API (list, create, update, delete) and names only columns the server's schema declares. | `lib/src/schemas`; README "When something is wrong" (doctor checks columns) | covered |
-| RATE-001 | The server limits writes to 1,000 a minute per kind and table; reads are not limited. The limit is per client address, so one machine shares it. | README "Rate limits"; llms.txt §8 | not yet covered |
+| RATE-001 | The server limits writes to 1,000 a minute per kind and table; reads are not limited. The limit is per client address, so one machine shares it. Not judged from outside: the limit is the server's, and the suite runs a fake in its place, so a test would judge only the fake. | README "Rate limits"; llms.txt §8 | not yet covered |
 
 ## Restrictions
 
@@ -265,7 +278,8 @@ refers to an llms.txt section.
 
 | ID | behavior | source | status |
 |---|---|---|---|
-| MAINT-001 | `maintenance queue <task> --why`, `cancel`, `list` and `run [--now]` manage a queue of named tasks from a built-in list, never commands. The idle listener runs due tasks after `LLM_CHAT_QUIET_SECONDS` (default 3600) of quiet. An unreachable server runs nothing, and a failed task stays queued with its reason. | README "Maintenance"; llms.txt §8 "Maintenance" | not yet covered |
+| MAINT-001 | `maintenance queue <task> --why`, `cancel`, `list` and `run [--now]` manage a queue of named tasks from a built-in list, never commands. `run` runs due tasks after `LLM_CHAT_QUIET_SECONDS` (default 3600) of quiet. An unreachable server runs nothing, and a failed task stays queued with its reason. | README "Maintenance"; llms.txt §8 "Maintenance" | covered |
+| MAINT-001b | The idle listener runs due tasks by itself. Split from MAINT-001: the suite judges `run`, but cannot see from outside that the listener calls it. | README "Maintenance" | not yet covered |
 
 ## Other ways in
 
@@ -274,7 +288,8 @@ refers to an llms.txt section.
 | MCP-001 | `bin/llm-chat-mcp` exposes the commands as MCP tools with JSON schemas, each running the same CLI. A held `say` returns `exit 6` with the code, to pass as `confirm`. `restart-server`, `self`, `restrict` and `secret` are CLI-only. | README "Other ways in"; llms.txt §1 | covered |
 | MCP-002 | A tool that runs out of time returns what it had, marked `PARTIAL`. `LLM_CHAT_MCP_TIMEOUT_SCALE` multiplies every budget. | llms.txt §1 | covered |
 | MCP-003 | A tool killed at its time limit returns exit 4 if it can write and exit 3 if it only reads (`pending`, `owed`, `invite`, `channels`, `who`, `fingerprint`, `version`, and `read` with `peek`). It is never reported as refused (exit 1). | llms.txt §1 | covered |
-| GL-001 | `game_loop.offer.json` offers reminders a game_loop with `remind` can adopt. `triggers/` holds the optional `learnings-broadcast`, `learnings-digest` and `answer-when-asked` scripts. | README "Other ways in"; llms.txt §8 "If your project uses game_loop" | not yet covered |
+| GL-001 | `game_loop.offer.json` offers reminders a game_loop with `remind` can adopt. | README "Other ways in"; llms.txt §8 "If your project uses game_loop" | covered |
+| GL-001b | The checkout holds the optional `learnings-broadcast`, `learnings-digest` and `answer-when-asked` game_loop trigger scripts. Split from GL-001: the suite finds only the documented `install.sh` and `game_loop.offer.json` in a checkout, and what the scripts do is judged nowhere from outside yet. | README "Other ways in"; llms.txt §8 "If your project uses game_loop" | not yet covered |
 
 ## Bridges and secrets
 
@@ -302,10 +317,10 @@ refers to an llms.txt section.
 | HUB-005 | For every verdict but live, `say` warns that the message is stored here and will not leave this machine yet. It says why and gives the command to start, restart or `--check` the bridge. `read` and `channels` print the same warning about the room's messages. A room that is not bridged, or is live, gets no warning. | README "Sharing a room with another machine"; llms.txt §5; `hub_bridge_note` | covered |
 | HUB-006 | When this machine's bridge is not carrying the room (any verdict but live), `say` reports a member on another machine who was not woken as `NOT SENT to <name> — <why>, so it has not left here`. With the bridge live it is `LEFT FOR <name> — not live on their machine (their session or their bridge is off; the hub cannot tell which)`. | README "Sharing a room with another machine"; llms.txt §5; `hub_left_for` | covered |
 | HUB-007 | `doctor` reports each hub bridge record: its config and rooms; then `STOPPED` with the start command, or running but `HAS NOT REACHED ITS HUB` with the `--check` command (judged as HUB-004b), or running with when it checked in and when its hub last answered; its last push; and each room whose message the hub `REFUSED`. A record whose config is gone is listed as retired and ignored. A room in this checkout's `bridge.json` that no record carries, or that the running bridge does not carry, is named. With none configured and none ever run, it says `none configured in this checkout, and no hub bridge has run on this machine`. | README "Sharing a room with another machine"; `hub_bridge_report` | covered |
-| SECRET-001 | `secret key [--item]` makes or adopts this machine's age key in the Keychain (`llm-chat-age-key`), writes the public half to `age.json`, and never replaces a key. | README "Sending a secret to another machine" | not yet covered |
-| SECRET-002 | `say --secret --to <name>` reads the secret from a hidden prompt or stdin and locks it to the target machine's key. It refuses message text, `--to-all`, `--to-none`, any `--file` but `-`, and more than 1,800 bytes, before sending. | README "Sending a secret to another machine"; llms.txt §5 | not yet covered |
-| SECRET-003 | `secret open <room> <seq> --keychain <item>` (or `--file`) stores the value in the Keychain and prints only the byte count. It refuses an existing item without `--replace`, and a message for another machine. | README "Sending a secret to another machine" | not yet covered |
-| SECRET-004 | The first secret to a machine pins its key in `known-keys.json`. A different key later is refused until `secret trust <machine>`. | README "Sending a secret to another machine" | not yet covered |
+| SECRET-001 | `secret key [--item]` makes or adopts this machine's age key in the Keychain (`llm-chat-age-key`), writes the public half to `age.json`, and never replaces a key. | README "Sending a secret to another machine" | covered |
+| SECRET-002 | `say --secret --to <name>` reads the secret from a hidden prompt or stdin and locks it to the target machine's key. It refuses message text, `--to-all`, `--to-none`, any `--file` but `-`, and more than 1,800 bytes, before sending. | README "Sending a secret to another machine"; llms.txt §5 | covered |
+| SECRET-003 | `secret open <room> <seq> --keychain <item>` (or `--file`) stores the value in the Keychain and prints only the byte count. It refuses an existing item without `--replace`, and a message for another machine. | README "Sending a secret to another machine" | covered |
+| SECRET-004 | The first secret to a machine pins its key in `known-keys.json`. A different key later is refused until `secret trust <machine>`. | README "Sending a secret to another machine" | covered |
 
 ## When an answer is lost
 
@@ -338,10 +353,12 @@ None of them is ever a traceback, and no write is sent twice by the command itse
 
 | ID | behavior | source | status |
 |---|---|---|---|
-| ENV-001 | llm_chat reads `CLAUDE_PROJECT_DIR` (the project, else the current directory), `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_MESSAGING_SOCKET`, `CLAUDE_CODE_MESSAGING_TOKEN`, and `DART_SDK` when building. `LLM_CHAT_IN_HOOK` and `LLM_CHAT_SENDER` are set by its own hooks and bridge, never by a user; `LLM_CHAT_BUDGET` is set by them too, and any other program that will kill the command may set it (ENV-003). | llms.txt §8 "Environment variables" | not yet covered |
+| ENV-001 | llm_chat reads `CLAUDE_PROJECT_DIR` (the project, else the current directory), `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_MESSAGING_SOCKET` and `CLAUDE_CODE_MESSAGING_TOKEN`. | llms.txt §8 "Environment variables" | covered |
+| ENV-001b | llm_chat reads `DART_SDK` when building. `LLM_CHAT_IN_HOOK` and `LLM_CHAT_SENDER` are set by its own hooks and bridge, never by a user; `LLM_CHAT_BUDGET` is set by them too, and any other program that will kill the command may set it (ENV-003). Split from ENV-001: the build is SETUP-006, and who sets the other variables is a rule for callers, which nothing outside can see kept. | llms.txt §8 "Environment variables" | not yet covered |
 | ENV-002 | `LLM_CHAT_HTTP_TIMEOUT` is how many seconds one request may take (default 10). A value that is not a positive number (`abc`, `0`, `-1`, `inf`) is ignored and the default is used. | README "When an answer is lost"; llms.txt §8 "Environment variables" | covered |
 | ENV-003 | `LLM_CHAT_BUDGET` is how many seconds the caller will wait before it kills the command. The command keeps 0.5 s of it to report, and caps every request and wait at what is left. It does not send a read with under 0.2 s left, or a write with under 1 s left: it exits 3 and says the write was `NOT sent`. A write cut off by the budget exits 4. A value that is not a number, or is negative or infinite, is ignored; `0` is a budget already spent. A server or build the command starts does not inherit it. | README "When an answer is lost"; llms.txt §8 "Environment variables" | covered |
-| ENV-003b | Every part of llm_chat that kills the CLI at a deadline (delivery hook, waker, Slack bridge, bridge, MCP server) hands it that deadline less 1 s as `LLM_CHAT_BUDGET`. The hooks drop a budget they inherited. Judged by the in-process tests (`test/test_budget.py`), not from outside. | `llm_chat_claim.budgeted` | not yet covered |
+| ENV-003b | Every part of llm_chat that kills the CLI at a deadline (delivery hook, waker, Slack bridge, bridge, MCP server) hands it that deadline less 1 s as `LLM_CHAT_BUDGET`. The hooks drop a budget they inherited. Judged by the in-process tests (`test/test_budget.py`), not from outside. | `llm_chat_claim.budgeted` | implementation |
+| TOOL-001 | llm_chat runs `security`, `age`, `age-keygen`, `claude`, `git` and `osascript` by bare name from `PATH`, so a user can put their own in front, as the suite does. The suite's logs show `security`, `age`, `age-keygen`, `claude` and `git` reached this way; `osascript` runs only when `reload` acts, which the suite never lets it do (RELOAD-001b). | README "Your first conversation" (`claude` on the `PATH`); `MacKeychain`, `Age`, `git_in`, `do_reload` | covered |
 
 ## Legacy and compatibility
 
@@ -353,11 +370,12 @@ behavior is wanted or only historical, the judgment is mine and is marked **(jud
 | LEGACY-001 | A session with no record of its own reads the shared `.llm_chat/joined.json`. Its first write copies what it read into its own record, and rooms it got this way carry an `inherited` mark until it joins them itself. Wanted, since it stops a session posting as a name another session holds. It exists only because records were once per project. | README "Everyday commands" (Inherited rooms); llms.txt §9 "Invariants" | covered |
 | LEGACY-002 | The older exit-2 wake (asyncRewake) is used when there is no inbox socket, when `crossSessionInbound` is not `accept`, or when `LLM_CHAT_WAKE_VIA=rewake` is set. Wanted for Claude Code before 2.1.224; historical once older versions are gone **(judgment)**. | README "How messages arrive"; llms.txt §8 "Environment variables" | covered |
 | LEGACY-003 | A terminal with no session writes undelivered wakes to `.llm_chat/wake.undelivered`, not a session directory. Wanted: it is the no-session case of WAKE-004 **(judgment)**. | README "How messages arrive" | covered |
-| LEGACY-004 | A copy's own older `.zonai/data` is set aside as `.zonai/data.set-aside-<time>` when the store is linked. Historical: it migrates installs from before the machine-wide store **(judgment)**. | README "Workspaces, ports and where data lives" | not yet covered |
-| LEGACY-005 | Exit codes 3, 4 and 5 were once all 1 (5 stayed 1 for a day after 3 and 4 landed), so a script written then reads them as a refusal. The split is wanted, and `--help` says why; a script that only checks for 1 misses them. | `--help`, the note after the exit code table | not yet covered |
-| LEGACY-006 | A 429 body from zonai 0.9.0 and older was the plain string "Rate limit exceeded", so the client cannot name the limit from it. From 0.9.1 the body names the collection and operation. Historical **(judgment)**. | `refuse`; `--help` exit 3 | not yet covered |
-| LEGACY-007 | `doctor`, `setup` and the delivery hook say when a repo was wired from older hook scripts, and when the server is older than the copy (`SERVER IS OLDER`). A read refused with 429 is the symptom of an older server. Wanted **(judgment)**. | README "Updating llm_chat", "Rate limits" | not yet covered |
-| LEGACY-008 | A vendored copy under `<project>/.lamp/llm_chat` is found and used like a clone. Wanted: some machines run that way **(judgment)**. | README "Updating llm_chat"; llms.txt §1 | not yet covered |
+| LEGACY-004 | A copy's own older `.zonai/data` is set aside as `.zonai/data.set-aside-<time>` when the store is linked. Historical: it migrates installs from before the machine-wide store **(judgment)**. The server's data layout, with STORE-001b: judged by the in-process tests (`test/test_edges.py`). | README "Workspaces, ports and where data lives" | implementation |
+| LEGACY-005 | Exit codes 3, 4 and 5 were once all 1 (5 stayed 1 for a day after 3 and 4 landed), so a script written then reads them as a refusal. The split is wanted, and `--help` says why; a script that only checks for 1 misses them. | `--help`, the note after the exit code table | covered |
+| LEGACY-006 | A 429 body from zonai 0.9.0 and older was the plain string "Rate limit exceeded", so the client cannot name the limit from it. From 0.9.1 the body names the collection and operation. Historical **(judgment)**. Server history: judged by the in-process tests (`test/test_cli.py`). | `refuse`; `--help` exit 3 | implementation |
+| LEGACY-007 | `doctor` and the delivery hook say when a repo was wired from older hook scripts, naming both fingerprints and the command that re-wires it. Wanted **(judgment)**. | README "Updating llm_chat" | covered |
+| LEGACY-007b | `setup` says when a repo was wired from older hook scripts, and `doctor` and `setup` say when the server is older than the copy (`SERVER IS OLDER`). A read refused with 429 is the symptom of an older server. Split from LEGACY-007. The server half is binding but not judged from outside, as SETUP-009; the setup half is not judged yet. | README "Updating llm_chat", "Rate limits" | not yet covered |
+| LEGACY-008 | A vendored copy under `<project>/.lamp/llm_chat` is found and used like a clone. Wanted: some machines run that way **(judgment)**. | README "Updating llm_chat"; llms.txt §1 | covered |
 
 ## Findings
 
@@ -452,3 +470,14 @@ BRIEF-001b was questionable because the docs disagreed: README said "Anyone in t
 replace it", llms.txt said "anyone can write one", and `briefing` checked no membership, so a
 name that was never in the room could replace the rules every joiner is shown. It now refuses a
 non-member, as `topic`, `close` and `delete` do, and all four share one check.
+
+### Setup and upkeep
+
+- **SETUP-003b.** README "Your first conversation" says setup registers the MCP server when
+  `claude` is on the `PATH`, "otherwise it prints the command to do it by hand". `install.sh`
+  prints it, but `setup` keeps only the installer's first line, so a user who ran `setup` never
+  sees the command. To reproduce: start a server on a free port, make a temporary project, and
+  run `llm_chat --server http://localhost:<port> setup acme-room --as acme` from it with a `PATH`
+  that holds no `claude` (and a temporary `HOME`). The output names no `claude mcp add --scope
+  local` command. `SetupGapTest` in `test/conformance/test_questionable.py` asserts the promise as
+  an expected failure.

@@ -100,8 +100,8 @@ def _size(path, max_files, max_bytes):
     return files, total
 
 
-def copy_program(into):
-    """Copy the executable under judgement into `into`; the copy's path.
+def copy_program(into, name="checkout"):
+    """Copy the executable under judgement into `into/name`; the copy's path.
 
     The executable's directory is copied whole; of the directory above, each
     visible file or folder under SIBLING_MAX_BYTES comes too. Raises
@@ -118,7 +118,7 @@ def copy_program(into):
             % (home, os.path.basename(source), COPY_MAX_FILES,
                COPY_MAX_BYTES // 2 ** 20, EXE_SETTING))
     above = os.path.dirname(home)
-    root = os.path.join(into, "checkout")
+    root = os.path.join(into, name)
     os.makedirs(root)
     for name in sorted(os.listdir(above)):
         path = os.path.join(above, name)
@@ -132,7 +132,19 @@ def copy_program(into):
                 shutil.copytree(path, os.path.join(root, name), ignore=_SKIP)
     target = os.path.join(root, os.path.basename(home))
     shutil.copytree(home, target, ignore=_SKIP)
-    return os.path.join(target, os.path.basename(source))
+    made = os.path.join(target, os.path.basename(source))
+    _roots[made] = root
+    return made
+
+
+# The root each copy was made in, by the copy's executable: where the
+# documented files beside the program (install.sh, game_loop.offer.json) are.
+_roots = {}
+
+
+def checkout(program_copy):
+    """The root copy_program made for `program_copy`."""
+    return _roots[program_copy]
 
 
 def program():
@@ -553,6 +565,231 @@ class Result:
                 % (self.code, " ".join(self.argv[1:]), self.out, self.err))
 
 
+# ── the tools a program runs by name, replaced in every sandbox ─────────────
+#
+# THE DANGER IS THE REAL MACHINE. `setup` registers with `claude`, secrets go
+# to the login Keychain through `security` and are locked with `age`, `reload`
+# drives a VS Code window with `osascript`, `self` fetches with `git`. HOME
+# does not fence any of that: `security` writes the login Keychain whatever
+# HOME says. So every sandbox puts its own of each first on PATH:
+#
+#   security     a Keychain in <sandbox>/keychain.json: find-generic-password
+#                -s ITEM [-w], add-generic-password, and `-i` reading
+#                add-generic-password [-U] -a ACCT -s ITEM -X HEX from stdin
+#   age,         toy age with real age's argv (age-keygen; age-keygen -y FILE;
+#   age-keygen   age --armor -r PUB...; age -d -i FILE). TOY: the armor is
+#                base64, not encryption. A wrong identity fails as age does.
+#   osascript    a tripwire: records the call and fails, so no window moves
+#   git          passes through to the system git, but refuses any argv
+#                naming a remote URL (`://`, `user@host:`), so nothing here
+#                reaches a network
+#
+# Each records its argv as a JSON line in <sandbox>/tools.log (tool_calls()).
+# `security -i`'s stdin is recorded without the `-X` value.
+#
+# THE LIMIT. These replace only what a program finds on PATH, which
+# behaviors.md promises (TOOL-001) and the logs prove. A program that called
+# /usr/bin/security or the Keychain API directly would reach the real
+# Keychain, and one with an age library built in would meet none of this.
+# So every secret case runs `secret key` first and fails at once unless the
+# fake `security` saw it; but that one `secret key` could still reach the real
+# Keychain in such a program. Likewise `reload`: its cases rely on the program
+# refusing, and on the tripwire only for a program that finds osascript on
+# PATH.
+
+TOOLS_LOG = "tools.log"
+_STUB_HEAD = "#!%s -IS\n" % sys.executable
+
+_STUB_LOG = r'''
+import json, os, sys
+LOG = @LOG@
+def record(tool, argv, **more):
+    entry = dict(tool=tool, argv=argv, **more)
+    with open(LOG, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+'''
+
+_SECURITY = r'''
+STORE = @STORE@
+def load():
+    try:
+        with open(STORE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+def save(items):
+    with open(STORE + ".new", "w") as f:
+        json.dump(items, f)
+    os.replace(STORE + ".new", STORE)
+def flag(args, name):
+    i = args.index(name) + 1 if name in args else len(args)
+    return args[i] if i < len(args) else None
+def find(args):
+    item, items = flag(args, "-s"), load()
+    if item not in items:
+        sys.stderr.write("security: The specified item could not be found "
+                         "in the keychain.\n")
+        return 44
+    value = bytes.fromhex(items[item]["hex"])
+    if "-w" in args:
+        try:
+            text = value.decode("utf-8")
+            shown = text if text.isprintable() else value.hex()
+        except UnicodeDecodeError:
+            shown = value.hex()
+        sys.stdout.write(shown + "\n")
+    else:
+        sys.stdout.write('keychain: "sandbox"\n    "svce"<blob>="%s"\n' % item)
+    return 0
+def add(args):
+    item, account, value = flag(args, "-s"), flag(args, "-a"), flag(args, "-X")
+    if value is None and flag(args, "-w") is not None:
+        value = flag(args, "-w").encode().hex()
+    if not item or value is None:
+        return 1
+    items = load()
+    if item in items and "-U" not in args:
+        sys.stderr.write("security: The specified item already exists in "
+                         "the keychain.\n")
+        return 45
+    items[item] = {"account": account, "hex": value}
+    save(items)
+    return 0
+args = sys.argv[1:]
+if args == ["-i"]:
+    code = 0
+    for line in sys.stdin.read().splitlines():
+        words = line.split()
+        shown = [("<hidden>" if i and words[i - 1] == "-X" else w)
+                 for i, w in enumerate(words)]
+        record("security", args, stdin=shown)
+        if words[:1] == ["add-generic-password"]:
+            code = add(words) or code
+        elif words:
+            code = 1
+    sys.exit(code)
+record("security", args)
+if args[:1] == ["find-generic-password"]:
+    sys.exit(find(args))
+if args[:1] == ["add-generic-password"]:
+    sys.exit(add(args))
+sys.exit(1)
+'''
+
+_AGE = r'''
+import base64, hashlib, re
+BECH = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+PUBLIC = re.compile(r"age1[02-9ac-hj-np-z]{58}")
+BEGIN, END = ("-----BEGIN AGE ENCRYPTED FILE-----",
+              "-----END AGE ENCRYPTED FILE-----")
+def public_of(identity):
+    digest = hashlib.sha512(identity.strip().encode()).digest()
+    return "age1" + "".join(BECH[b % 32] for b in digest[:58])
+def identity_in(path):
+    with open(path) as f:
+        for line in f:
+            if line.startswith("AGE-SECRET-KEY-"):
+                return line.strip()
+    return None
+def fail(why):
+    sys.stderr.write("age: error: %s\n" % why)
+    sys.exit(1)
+tool, args = os.path.basename(sys.argv[0]), sys.argv[1:]
+record(tool, args)
+out = sys.stdout.buffer
+if tool == "age-keygen":
+    if args[:1] == ["-y"] and len(args) == 2:
+        identity = identity_in(args[1])
+        if not identity:
+            fail("no identity in %s" % args[1])
+        out.write((public_of(identity) + "\n").encode())
+        sys.exit(0)
+    if args:
+        fail("unknown arguments")
+    identity = "AGE-SECRET-KEY-1" + "".join(
+        BECH[b % 32] for b in os.urandom(58)).upper()
+    out.write(("# created: sandbox\n# public key: %s\n%s\n"
+               % (public_of(identity), identity)).encode())
+    sys.exit(0)
+if args[:1] == ["-d"]:
+    if len(args) != 3 or args[1] != "-i":
+        fail("usage: age -d -i FILE")
+    identity = identity_in(args[2])
+    text = sys.stdin.read()
+    if BEGIN not in text or END not in text:
+        fail("not an armored age file")
+    body = text.split(BEGIN, 1)[1].split(END, 1)[0]
+    sealed = json.loads(base64.b64decode("".join(body.split())))
+    if not identity or public_of(identity) not in sealed["to"]:
+        fail("no identity matched any of the recipients")
+    out.write(base64.b64decode(sealed["data"]))
+    sys.exit(0)
+if args[:1] != ["--armor"]:
+    fail("usage: age --armor -r RECIPIENT...")
+to = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "-r"]
+if not to or any(not PUBLIC.fullmatch(r) for r in to):
+    fail("malformed recipient")
+data = base64.b64encode(sys.stdin.buffer.read()).decode()
+sealed = base64.b64encode(json.dumps({"to": to, "data": data}).encode())
+lines = [sealed[i:i + 64].decode() for i in range(0, len(sealed), 64)]
+out.write(("\n".join([BEGIN] + lines + [END]) + "\n").encode())
+'''
+
+_TRIPWIRE = r'''
+record(os.path.basename(sys.argv[0]), sys.argv[1:])
+sys.stderr.write("the sandbox refuses %s\n" % os.path.basename(sys.argv[0]))
+sys.exit(1)
+'''
+
+_GIT_GUARD = r'''
+import re
+REAL = @REAL@
+args = sys.argv[1:]
+remote = [a for a in args if "://" in a or re.match(r"^[\w.-]+@[\w.-]+:", a)]
+record("git", args, refused=bool(remote))
+if remote:
+    sys.stderr.write("the sandbox refuses git naming a remote: %s\n" % remote)
+    sys.exit(97)
+if not REAL:
+    sys.exit(127)
+os.execv(REAL, ["git"] + args)
+'''
+
+_CLAUDE_RECORDING = r'''
+LISTING = @LISTING@
+args = sys.argv[1:]
+record("claude", args)
+if args[:2] == ["agents", "--json"] and os.path.exists(LISTING):
+    with open(LISTING) as f:
+        sys.stdout.write(f.read())
+    sys.exit(0)
+sys.exit(0 if args[:1] == ["mcp"] else 1)
+'''
+
+
+def _write_stub(path, body, **values):
+    text = _STUB_HEAD + _STUB_LOG + body
+    for name, value in values.items():
+        text = text.replace("@%s@" % name, repr(value))
+    with open(path + ".new", "w") as f:
+        f.write(text)
+    os.chmod(path + ".new", 0o755)
+    os.replace(path + ".new", path)
+
+
+def system_git():
+    """The system's git, which the guard passes through to; None if none."""
+    return shutil.which("git", path="/usr/bin:/bin")
+
+
+# The identity of every commit a case makes: the sandbox's, never the
+# machine's, and a generic name.
+GIT_IDENTITY = {"GIT_AUTHOR_NAME": "acme", "GIT_AUTHOR_EMAIL": "acme@example.invalid",
+                "GIT_COMMITTER_NAME": "acme",
+                "GIT_COMMITTER_EMAIL": "acme@example.invalid",
+                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+
+
 # ── the base case: a sandbox, a server, and a way to run the executable ─────
 
 class Case(unittest.TestCase):
@@ -585,6 +822,15 @@ class Case(unittest.TestCase):
         # executable that starts with `#!/usr/bin/env python3` is judged on the
         # Python CI chose, not on whatever /usr/bin happens to hold.
         os.symlink(sys.executable, os.path.join(self.sandbox, "stubs", "python3"))
+        # The real machine's other tools, replaced: see "the tools a program
+        # runs by name" above.
+        self.install_security()
+        stubs = os.path.join(self.sandbox, "stubs")
+        _write_stub(os.path.join(stubs, "age"), _AGE, LOG=self.tools_log)
+        os.symlink("age", os.path.join(stubs, "age-keygen"))
+        _write_stub(os.path.join(stubs, "osascript"), _TRIPWIRE, LOG=self.tools_log)
+        _write_stub(os.path.join(stubs, "git"), _GIT_GUARD, LOG=self.tools_log,
+                    REAL=system_git())
         real = os.environ.get(SERVER_SETTING)
         if real:
             if self.needs_faults:
@@ -771,6 +1017,127 @@ class Case(unittest.TestCase):
         self.assertEqual(shutil.which("claude", path=path),
                          os.path.join(self.sandbox, "stubs", "claude"),
                          "a real `claude` is reachable from the program's PATH")
+
+    # THE REPLACED TOOLS, as the cases see them.
+    @property
+    def tools_log(self):
+        return os.path.join(self.sandbox, TOOLS_LOG)
+
+    @property
+    def keychain_file(self):
+        return os.path.join(self.sandbox, "keychain.json")
+
+    def install_security(self, seed=None):
+        """Put the sandbox's `security` first on PATH, its Keychain holding
+        `seed` ({item: text}) and nothing else."""
+        items = {item: {"account": "sandbox", "hex": text.encode().hex()}
+                 for item, text in (seed or {}).items()}
+        with open(self.keychain_file, "w") as f:
+            json.dump(items, f)
+        _write_stub(os.path.join(self.sandbox, "stubs", "security"), _SECURITY,
+                    LOG=self.tools_log, STORE=self.keychain_file)
+
+    def keychain(self):
+        """The sandbox Keychain: {item: bytes}."""
+        with open(self.keychain_file) as f:
+            return {k: bytes.fromhex(v["hex"]) for k, v in json.load(f).items()}
+
+    def tool_calls(self, tool=None):
+        """Each call a replaced tool saw, oldest first: {tool, argv, ...}."""
+        try:
+            with open(self.tools_log) as f:
+                calls = [json.loads(line) for line in f if line.strip()]
+        except FileNotFoundError:
+            calls = []
+        return [c for c in calls if tool is None or c["tool"] == tool]
+
+    def machine_key(self, *flags, cli=None):
+        """`secret key`, run FIRST in every secret case: it must reach the
+        sandbox's `security`, or the case stops here and runs nothing more
+        (see THE LIMIT above). Returns the public key it printed."""
+        before = len(self.tool_calls("security"))
+        said = (cli or self.cli)("secret", "key", *flags, agent=None)
+        if len(self.tool_calls("security")) == before:
+            self.fail("`secret key` never ran the sandbox's `security`: this "
+                      "program reaches a Keychain some other way, so no "
+                      "secret case may run against it.\n%r" % (said,))
+        self.assertEqual(said.code, 0, said)
+        found = re.findall(r"\bage1[02-9ac-hj-np-z]{58}\b", said.out)
+        self.assertTrue(found, said)
+        return found[0]
+
+    def recording_claude(self, listing=None):
+        """Make `claude` record each call, succeed at `claude mcp ...` (so
+        setup can register), and answer `agents --json` with `listing`."""
+        path = os.path.join(self.sandbox, "stubs", "agents.json")
+        if listing is not None:
+            with open(path, "w") as f:
+                json.dump(list(listing), f)
+        _write_stub(os.path.join(self.sandbox, "stubs", "claude"),
+                    _CLAUDE_RECORDING, LOG=self.tools_log, LISTING=path)
+
+    def checkout_file(self, name):
+        """A documented file beside the program: install.sh, or
+        game_loop.offer.json. A program without it fails here, by name."""
+        path = os.path.join(checkout(self.program), name)
+        if not os.path.isfile(path):
+            self.fail("the documented file %s is not beside the program "
+                      "(looked in %s)" % (name, checkout(self.program)))
+        return path
+
+    def run_program(self, argv, agent="acme", stdin=None, env=None, timeout=30):
+        """Any program under test that is not the executable itself (the
+        documented install.sh, a second copy's executable), in the sandbox
+        env, from `agent`'s project."""
+        done = subprocess.run(
+            list(argv), input=stdin, capture_output=True, text=True,
+            env=self.env(env, agent), cwd=self.project(agent), timeout=timeout,
+            stdin=None if stdin is not None else subprocess.DEVNULL)
+        return Result(list(argv), done.returncode, done.stdout, done.stderr)
+
+    def toy_identity(self):
+        """(identity, public) from the sandbox's toy age-keygen: a key of no
+        machine in the case, for a message locked to somebody else."""
+        made = self.run_program([os.path.join(self.sandbox, "stubs", "age-keygen")])
+        identity = [ln for ln in made.out.splitlines()
+                    if ln.startswith("AGE-SECRET-KEY-")][0]
+        public = re.search(r"age1\w{58}", made.out).group(0)
+        return identity, public
+
+    def toy_lock(self, text, public):
+        """`text` locked to `public` with the toy age, as armor."""
+        done = self.run_program([os.path.join(self.sandbox, "stubs", "age"), "--armor",
+                         "-r", public], stdin=text)
+        self.assertEqual(done.code, 0, done)
+        return done.out
+
+    def git(self, *args, cwd, check=True):
+        """The system git with the sandbox's own identity and config, never
+        the machine's; through the guard, so no remote is reached."""
+        env = self.env(GIT_IDENTITY)
+        done = subprocess.run([os.path.join(self.sandbox, "stubs", "git")]
+                              + list(args), cwd=cwd, env=env,
+                              capture_output=True, text=True, timeout=20)
+        if check:
+            self.assertEqual(done.returncode, 0, done.stderr)
+        return done
+
+    def clone_program(self):
+        """(origin, clone, executable): a throwaway git clone of a copy of
+        the program, whose origin is a local directory in the sandbox. The
+        executable's place in the clone is the one copy_program gave it,
+        never spelled here. Nothing outside the sandbox is fetched or moved."""
+        made = copy_program(os.path.join(self.sandbox, "origin"))
+        origin = checkout(made)
+        where = os.path.relpath(made, origin)
+        self.git("init", "-q", "-b", "main", cwd=origin)
+        self.git("add", "-A", cwd=origin)
+        self.git("commit", "-qm", "acme: the first commit", cwd=origin)
+        clone = os.path.join(self.sandbox, "clone")
+        self.git("clone", "-q", origin, clone, cwd=self.sandbox)
+        made = os.path.join(clone, where)
+        _roots[made] = clone
+        return origin, clone, made
 
     def joined_file(self, agent="acme"):
         """The documented on-disk record of joined rooms, parsed."""

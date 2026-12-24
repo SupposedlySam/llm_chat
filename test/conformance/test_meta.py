@@ -6,7 +6,9 @@
    default in harness.py, and only harness.py starts a process.
 2. THE IDS. Every test names the behavior IDs it proves; every named ID exists
    in docs/behaviors.md; every ID marked covered there has a test, and an ID a
-   test proves is not marked "not yet covered".
+   test proves is not marked "not yet covered" or "implementation". An
+   implementation row (one another llm_chat may do otherwise unnoticed) names
+   the in-process test/test_*.py that guards it, and that file exists.
 3. THE SETTING. LLM_CHAT_CONFORMANCE_EXE is what the harness runs.
 """
 import ast
@@ -142,18 +144,40 @@ def names_implementation(text):
 # ── behavior IDs ────────────────────────────────────────────────────────────
 
 ROW = re.compile(r"^\|\s*`?([A-Z]+-\d+[a-z]?)`?\s*\|.*\|\s*([a-z ]+?)\s*\|\s*$")
-STATUSES = {"covered", "not yet covered", "questionable"}
+STATUSES = {"covered", "not yet covered", "questionable", "implementation"}
+# An implementation row names the in-process test that guards it, by path.
+IN_PROCESS_TEST = re.compile(r"\btest/test_\w+\.py\b")
 
 
 def documented():
     """{id: status} from the tables in docs/behaviors.md."""
+    return {i: [s for s, _ in rows] for i, rows in documented_rows().items()}
+
+
+def documented_rows():
+    """{id: [(status, whole row)]} from the tables in docs/behaviors.md."""
     table = {}
     with open(BEHAVIORS) as f:
         for line in f:
             match = ROW.match(line.rstrip("\n"))
             if match:
-                table.setdefault(match.group(1), []).append(match.group(2))
+                table.setdefault(match.group(1), []).append(
+                    (match.group(2), line.rstrip("\n")))
     return table
+
+
+def unguarded_implementation_rows(table):
+    """The implementation rows whose text names no test/test_*.py that exists:
+    such a row is judged by nobody, here or in-process."""
+    bad = []
+    for i, rows in table.items():
+        status, text = rows[0]
+        if status != "implementation":
+            continue
+        named = IN_PROCESS_TEST.findall(text)
+        if not named or not all(os.path.exists(os.path.join(ROOT, n)) for n in named):
+            bad.append(i)
+    return sorted(bad)
 
 
 def proved():
@@ -252,6 +276,24 @@ class IdTest(unittest.TestCase):
         table = documented()
         stale = sorted(i for i in ids if table.get(i, [""])[0] == "not yet covered")
         self.assertEqual(stale, [])
+
+    def test_an_id_with_a_test_is_not_marked_implementation(self):
+        # A row another llm_chat may do otherwise cannot also be one this
+        # suite holds every implementation to.
+        ids, _ = proved()
+        table = documented()
+        both = sorted(i for i in ids if table.get(i, [""])[0] == "implementation")
+        self.assertEqual(both, [])
+
+    def test_every_implementation_row_names_its_in_process_test(self):
+        self.assertEqual(unguarded_implementation_rows(documented_rows()), [])
+        # The check itself can fail: a row naming no file, and one naming a
+        # file that is not there.
+        fake = {"ACME-001": [("implementation", "| ACME-001 | bob | | implementation |")],
+                "ACME-002": [("implementation",
+                              "| ACME-002 | test/test_acme_bob.py | | implementation |")],
+                "ACME-003": [("covered", "| ACME-003 | bob | | covered |")]}
+        self.assertEqual(unguarded_implementation_rows(fake), ["ACME-001", "ACME-002"])
 
 
 class NotJudgedTest(unittest.TestCase):
