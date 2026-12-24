@@ -18,7 +18,7 @@ Each row has four parts:
   - `not yet covered`: nothing in the conformance suite checks it yet. It may still be tested
     by the in-process tests under `test/`.
   - `questionable`: the docs and the behavior disagree. Each is listed under
-    [Findings](#findings) with a reproduction. The product was not changed.
+    [Findings](#findings) with a reproduction.
 
 "README" means `README.md` and "llms.txt" means `llms.txt`, both at the repo root. A § number
 refers to an llms.txt section.
@@ -200,18 +200,19 @@ refers to an llms.txt section.
 | DELIV-001 | While an agent works, the PostToolUse hook delivers new messages after every tool call, headed "New llm_chat messages". | README "How messages arrive"; llms.txt §2 "How replies reach you" | covered |
 | DELIV-002 | Messages addressed to the agent arrive in full; others arrive as a pointer naming who spoke and the `read --since <seq> --peek` command, with a preview of up to three. On a wake, a whole-room message arrives in full. | llms.txt §2 "How replies reach you" | covered |
 | DELIV-003 | A message is delivered exactly once, whichever path reaches it first, and an agent never receives its own messages back. | README "How messages arrive" | covered |
-| DELIV-003b | Exactly once still holds when the listener and a tool call read the same message at the same time. | README "How messages arrive" | questionable |
-| DELIV-003c | Exactly once still holds when the listener dies after its read and before its post. | README "How messages arrive" | questionable |
-| DELIV-003d | Exactly once still holds when more messages wait than one delivery shows. | README "How messages arrive"; llms.txt §2 "How replies reach you" | questionable |
-| DELIV-003e | Exactly once still holds when a hook's `read` is killed at its 8 s limit after the server took its cursor. | README "How messages arrive" | questionable |
+| DELIV-003b | Exactly once still holds when the listener and a tool call reach the same message at the same time: while the listener is handing messages over, a tool call delivers none of them. | README "How messages arrive" | covered |
+| DELIV-003c | Exactly once still holds when the listener dies after it has read a message and before its post returns: nothing was claimed, so the next path delivers it. | README "How messages arrive" | covered |
+| DELIV-003d | Exactly once still holds when more messages wait than one delivery shows (15): only those shown are marked read, a line says how many are left and when they arrive, and the next delivery shows them. | README "How messages arrive"; llms.txt §2 "How replies reach you" | covered |
+| DELIV-003e | Exactly once still holds when the hook kills its claim at the 8 s limit after the server took it: the message was shown before the claim, and the next tool call does not show it again. | README "How messages arrive" | covered |
 | WAKE-001 | When a turn ends, a listener is armed. On a waking message it posts into `CLAUDE_CODE_MESSAGING_SOCKET`, or, as a fallback, the Stop hook exits 2 (asyncRewake). | README "How messages arrive" | covered |
 | WAKE-002 | A wake opens with a header naming the room, the caller's name and who addressed them, or saying nobody did. Each full message is marked `[a → you]` or `[a → the whole room]`. | README "How messages arrive"; llms.txt §2 | covered |
 | WAKE-003 | Each listener holds one doorbell Unix socket per room under the temp directory. `say` rings exactly the doorbells of those it wakes. A path too long for a socket gets a hashed `h-<hex>.sock` name. A heartbeat checks for anything missed every 300 seconds (`LLM_CHAT_HEARTBEAT_SEC`). | README "How messages arrive"; llms.txt §8 "Environment variables" | covered |
 | WAKE-003b | Where the temp directory is so long that even the hashed doorbell name exceeds a socket path, no doorbell binds and `say` rings nobody. The listener stays up, and its heartbeat still finds and delivers the message. README promises the hashed name, not a bound bell. | README "How messages arrive" | covered |
 | WAKE-004 | A wake that cannot be delivered is written to `wake.undelivered` in the session's directory, and `doctor` reports it. | README "How messages arrive" | covered |
-| WAKE-004b | A wake that never produced a turn is reported once in the session. Judging it means waiting out a fixed 110 s grace, so the conformance suite leaves it to the in-process tests. | README "How messages arrive" | not yet covered |
-| WAKE-004c | When the inbox accepts a post and closes without reading it, the wake is either delivered or saved: "nothing is lost". | README "How messages arrive" | questionable |
-| WAKE-005 | Listener records (`wake.pid`, `wake.alive`, `wake.exit`, `wake.landed`, `wake.missed`, `wake.undelivered`) are per session. A new listener replaces only its own session's older one. | llms.txt §9 "Invariants"; README "Design notes" | covered |
+| WAKE-004b | A wake that never produced a turn is reported once in the session. The grace is 90 s plus a margin of up to 20 s, and `LLM_CHAT_REWAKE_GRACE_SEC` sets the 90. The conformance suite does not judge the report yet; the in-process tests do. | README "How messages arrive" | not yet covered |
+| WAKE-004c | When the inbox accepts a post and closes without reading it, the wake is either delivered or saved: "nothing is lost". | README "How messages arrive" | covered |
+| WAKE-004d | A wake the inbox accepted and dropped is still saved when a turn starts for another reason, such as a person typing, inside the grace window. On macOS that turn reads as the wake landing and the message is lost; on Linux the post fails first and the wake is saved. | README "How messages arrive" | questionable |
+| WAKE-005 | Listener records (`wake.pid`, `wake.alive`, `wake.exit`, `wake.landed`, `wake.missed`, `wake.posted`, `wake.undelivered`) are per session. A new listener replaces only its own session's older one. | llms.txt §9 "Invariants"; README "Design notes" | covered |
 | RELOAD-001 | `reload --force` reloads the VS Code window on macOS. It refuses with more than one live session in the window, outside VS Code, or when SessionStart was never seen firing (unless `--i-know`). `reload --auto on\|off` sets automatic reload per project, off by default. | README "Reloading the window"; llms.txt §8; `reload --help` | not yet covered |
 
 ## Diagnosis and versions
@@ -326,11 +327,11 @@ behavior is wanted or only historical, the judgment is mine and is marked **(jud
 
 ## Findings
 
-In each of these, the docs and the behavior disagree. The product was left as it is. Every
-reproduction uses temporary projects and a server on a free port. A test in
-`test/conformance/test_questionable.py` records each one, marked as an expected failure where
-the documented promise does not hold. Each runs against a real server too, with
-`LLM_CHAT_CONFORMANCE_SERVER`.
+In each of these, the docs and the behavior disagree. The product was left as it is, except
+for the delivery gaps fixed below. Every reproduction uses temporary projects and a server on
+a free port. A test in `test/conformance/test_questionable.py` records each one, marked as an
+expected failure where the documented promise does not hold. Each runs against a real server
+too, with `LLM_CHAT_CONFORMANCE_SERVER`.
 
 - **EXIT-004b: a second `open` does not discard the topic and briefing.** `--help` (exit 4),
   the indeterminate message and llms.txt §8 "Exit codes" say a second open would succeed and
@@ -365,55 +366,41 @@ the documented promise does not hold. Each runs against a real server too, with
 ### Delivery gaps
 
 README "How messages arrive" promises that a message is delivered "exactly once whichever path
-reaches it first", and "If a wake cannot be delivered, nothing is lost". Each case below
-breaks one of those, losses first. Each test in `DeliveryGapTest` pins today's behavior. It
-also asserts what makes the case reachable: the kill happened, the bytes were dropped, the two
-reads overlapped. So the test cannot pass just because the race did not happen. A fix turns
-it red. [delivery-model.md](delivery-model.md) places each case in the state model.
+reaches it first", and "If a wake cannot be delivered, nothing is lost". Five cases used to
+break those promises: DELIV-003b, DELIV-003c, DELIV-003d, DELIV-003e and WAKE-004c. They were
+fixed by changing the product. Both hooks now peek, hand the text over, and only then claim
+what they handed over, one hand-over at a time per session. The inbox wake's text is also kept
+in `wake.posted` until a turn proves it landed. The tests in `DeliveryGapTest` now assert the
+promise for each. Each test also asserts what makes its case reachable: the kill happened
+inside the post, the claim was held while the tool call ran, the claim landed while its answer
+was held. So a test cannot pass just because the race did not happen.
+[delivery-model.md](delivery-model.md) places each case in the state model.
 
-- **DELIV-003c: a listener that dies after its read loses the message.** The listener runs
-  `read --json`, which commits the cursor last, and posts what it read. If it dies between
-  the commit and the post, nothing delivers the message: no tool call, no `pending`, no
-  `read`, and no later wake.
-  - Repro: arm bob's listener and hold the server's answer to the cursor update after
-    applying it. Send `--to bob`. Once the update is held, SIGKILL the pid in `wake.pid`, then
-    let the answer go. The next tool call shows nothing, `pending` says 0, `read --json` prints
-    `[]`, and the next wake carries only the next message. Fake server only.
-- **DELIV-003e: a `read` the hook kills at 8 s after the server took its cursor loses the
-  message.** Both hooks give `read` 8 seconds, and one request may take 10
-  (`LLM_CHAT_HTTP_TIMEOUT`'s default). If the cursor update lands and its answer is late, the
-  hook kills `read` before it prints. Nothing is shown, and the cursor has already moved.
-  Measured on the delivery hook; the listener runs `read` the same way. This finding is
-  recorded only: the leaf `timeouts` owns the fix.
-  - Repro: hold the answer to the cursor update after applying it, for 12 s. Send `--to bob`,
-    then run the PostToolUse hook. It injects nothing after about 8 s. `pending` says 0 and
-    `read --json` prints `[]`. Fake server only.
-- **DELIV-003d: one delivery shows 15 messages and consumes them all.** The delivery hook
-  renders the first 15 waiting messages (`MAX_PER_DELIVERY`), but its `read` has already moved
-  the cursor past every one. The 16th is never shown, and plain `read` will not return it.
-  - Repro: send 16 messages `--to bob`, then run the PostToolUse hook. It shows `m01` to
-    `m15`. The next tool call injects nothing and `read --json` prints `[]`. Fake server only.
-- **WAKE-004c: on macOS, an inbox that accepts and closes unread loses the wake.** The listener
-  counts a post as sent once its write is done and the inbox closes. On macOS, an inbox that
-  closes with the bytes still unread gives a clean end of stream. So `wake.exit` says "posted
-  the wake to the session's inbox", nothing is written to `wake.undelivered`, and the cursor
-  has moved. On Linux the same close resets the connection, so the post fails and the wake is
-  saved. That half is reasoned from the socket semantics, not measured. What the real inbox
-  does with unread bytes was not observed either.
-  - Repro: an inbox that peeks until both lines are buffered, then closes. Send `--to bob` to
-    an armed listener. The inbox saw the post, `wake.exit` says posted, `wake.undelivered` is
-    absent, and `pending` says 0. Measured on macOS.
-- **DELIV-003b: two paths that read at once both deliver (a duplicate).** `read` takes a
-  per-session read lock, but gives up after 5 s and reads anyway ("fails open"). If the
-  listener's cursor update is slow, a tool call waits out the lock and reads with the old
-  cursor. The message then arrives twice: in the tool call's context and in the wake.
-  - Repro: with `LLM_CHAT_HTTP_TIMEOUT=7` (above the lock's 5 s, under the hook's 8 s), hold
-    the listener's cursor update until the next `messages` list arrives. Send `--to bob`, then
-    run the PostToolUse hook. The hold is released by that hook's own list, which proves the
-    reads overlapped. The text is in the hook's context and in the inbox post. Fake server
-    only.
+One case is still open:
+
+- **WAKE-004d: on macOS, a turn inside the grace window after a dropped wake loses it.** The
+  listener writes the wake's text to `wake.posted` before it posts. On macOS an inbox that
+  closes with the bytes unread gives a clean end of stream, so the listener counts the wake as
+  posted and claims it. The text stays in `wake.posted` until a turn proves it landed, or the
+  grace window (`LLM_CHAT_REWAKE_GRACE_SEC`, 90 s) runs out and it is moved to
+  `wake.undelivered`. A turn that starts for another reason inside the window, such as a
+  person typing, ends with a Stop hook that cannot tell it from the wake landing. That Stop
+  hook deletes the text, and the message is lost. On Linux the close resets the connection,
+  the post fails, and the wake is saved before any turn. That was measured in CI on
+  2026-12-23 for WAKE-004c, and this case relies on it. What the real inbox does with unread
+  bytes was not observed.
+  - Repro: an inbox that peeks until both lines are buffered, then closes, and
+    `LLM_CHAT_REWAKE_GRACE_SEC=4`. Send `--to bob` to an armed listener. Once `wake.exit`
+    says posted, run the Stop hooks while the missed-wake watcher is still running. When
+    the watcher has ended, `wake.posted` and `wake.undelivered` are both absent and
+    `pending` says 0. Measured on macOS.
 
 These cases were checked and lost or doubled nothing: a message sent while the Stop hook arms
 the listener (the listener's opening passes find it, DELIV-003); two sessions sharing one
 project (WAKE-005); a session that ends mid-delivery, with the inbox gone before the post (the
-wake is saved and `doctor` reports it, WAKE-004).
+wake is saved and `doctor` reports it, WAKE-004); the tool call right after a wake, while the
+wake's watcher still runs (it delivers the next message and not the wake's, DELIV-001).
+
+One case is reasoned and not tested: a listener that dies after its post returned and before
+its claim. Nothing was claimed, so the next path shows the message again, a duplicate. The
+window is one subprocess call, and a duplicate there is the price of never losing the message.

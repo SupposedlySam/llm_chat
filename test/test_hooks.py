@@ -186,21 +186,26 @@ class DeliverTest(HookTestCase):
         notice.
         """
         self.joined(room="me")
-        stub = Stub("[other] hello")
+        stub = Stub(json.dumps([{"seq": 1, "from": "other", "text": "hello",
+                                 "created_at": 5}]), channels="[]")
         self.mod.subprocess = FakeSubprocess()
         self.mod.subprocess.run = stub
         self.run_hook()
-        # THE READ CALL, SELECTED BY NAME. This was `argv, = stub.calls`, an
+        # THE READ CALLS, SELECTED BY NAME. This was `argv, = stub.calls`, an
         # unwritten assertion that delivery spawns exactly one child and that
         # it is the read — which stopped being true the moment a cheap
         # `channels` pre-check went in front of the fan-out.
-        argv, = [a for a in stub.calls if "read" in a]
-        self.assertNotIn("--all", argv,
-                         "--all disables the self-filter; the hook must never "
-                         "ask for the transcript")
-        self.assertNotIn("--peek", argv,
-                         "--peek would deliver the same message on every tool "
-                         "call, forever")
+        peek, claim = [a for a in stub.calls if "read" in a]
+        for argv in (peek, claim):
+            self.assertNotIn("--all", argv,
+                             "--all disables the self-filter; the hook must "
+                             "never ask for the transcript")
+        # A PEEK ALONE would deliver the same message on every tool call,
+        # forever: what it handed over has to be claimed, after the hand-over
+        # and through exactly the last seq shown (DELIV-003c/d/e).
+        self.assertIn("--peek", peek)
+        self.assertNotIn("--peek", claim)
+        self.assertEqual(claim[claim.index("--through") + 1], "1")
 
     def test_the_hook_reads_as_the_identity_that_joined_that_room(self):
         """The filter can only exclude your own words if it is told who you
@@ -1151,6 +1156,267 @@ class WakeTest(HookTestCase):
         self.assertIn("while you were idle", text)
         self.assertIn("hello", text)
         self.assertIn("ANOTHER AGENT", text)
+
+
+def record(seq, text=None, at=None, audience=None):
+    """One `read --json` record from someone else."""
+    return {"seq": seq, "from": "other", "text": text or "m%02d" % seq,
+            "created_at": at if at is not None else 1000 + seq,
+            "audience": audience, "mine": False}
+
+
+class Scripted:
+    """subprocess.run for the claim path: answers `channels`, `read --peek`
+    and `read --through` by what they are, and records each call with what
+    the hook had printed when it was made."""
+
+    def __init__(self, peek, claims=(), channels="[]"):
+        self.peek, self.claims, self.channels = peek, list(claims), channels
+        self.calls, self.printed = [], []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append(argv)
+        self.printed.append(sys.stdout.getvalue()
+                            if hasattr(sys.stdout, "getvalue") else "")
+        code, out = 0, ""
+        if "channels" in argv:
+            out = self.channels
+        elif "--peek" in argv:
+            out = json.dumps(self.peek)
+        elif "--through" in argv:
+            code = self.claims.pop(0) if self.claims else 0
+
+        class Result:
+            stdout, stderr, returncode = out, "", code
+        return Result()
+
+    def through(self):
+        """The seq of each claim, in order."""
+        return [a[a.index("--through") + 1] for a in self.calls
+                if "--through" in a]
+
+    def peeks(self):
+        return [a for a in self.calls if "--peek" in a]
+
+
+class ClaimAfterHandOverTest(HookTestCase):
+    """The delivery hook peeks, prints, and only then claims through the last
+    message it printed (DELIV-003c/d/e, and the lock for DELIV-003b)."""
+
+    script = "llm-chat-deliver"
+
+    def setUp(self):
+        super().setUp()
+        self.joined(room="me")
+        self.state = os.path.join(self.project, ".llm_chat")
+
+    def hook(self, scripted, started=None):
+        self.mod.subprocess = FakeSubprocess()
+        self.mod.subprocess.run = scripted
+        out = io.StringIO()
+        stdin = sys.stdin
+        sys.stdin = io.StringIO("{}")
+        try:
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                self.mod.main(started=started)
+        finally:
+            sys.stdin = stdin
+        return out.getvalue()
+
+    def handed(self):
+        path = os.path.join(self.state, "handed.json")
+        if not os.path.exists(path):
+            return {}
+        with open(path) as f:
+            return json.load(f)
+
+    def test_it_claims_through_the_last_shown_and_only_after_printing_it(self):
+        scripted = Scripted([record(1, "hello"), record(2, "again")])
+        out = self.hook(scripted)
+        self.assertIn("hello", out)
+        self.assertEqual(scripted.through(), ["2"])
+        claim_at = next(i for i, a in enumerate(scripted.calls)
+                        if "--through" in a)
+        self.assertIn("again", scripted.printed[claim_at],
+                      "the claim was made before the text was printed")
+
+    def test_the_cap_claims_what_it_showed_and_says_what_it_left(self):
+        scripted = Scripted([record(n, audience="me") for n in range(1, 17)])
+        out = self.hook(scripted)
+        self.assertIn("m15", out)
+        self.assertNotIn("m16", out)
+        self.assertEqual(scripted.through(), ["15"])
+        self.assertIn("1 more waiting in #room, not shown and not marked read",
+                      out)
+        # Addressed to nobody in an ordinary room: it wakes, so a wake can
+        # hand it over too.
+        self.assertIn("or when this turn ends", out)
+
+    def test_the_left_out_line_does_not_promise_a_wake_for_passive_ones(self):
+        path = os.path.join(self.state, "joined.json")
+        with open(path, "w") as f:
+            json.dump({"room": {"identity": "me", "broadcast": True,
+                                "server": "http://127.0.0.1:1"}}, f)
+        scripted = Scripted([record(n) for n in range(1, 17)])
+        out = self.hook(scripted)
+        self.assertIn("1 more waiting", out)
+        self.assertIn("none of them would wake you", out)
+        self.assertNotIn("or when this turn ends", out)
+
+    def test_a_capped_delivery_writes_no_watermark(self):
+        listing = json.dumps([{"name": "room", "message_count": 16}])
+        scripted = Scripted([record(n) for n in range(1, 17)],
+                            channels=listing)
+        self.hook(scripted)
+        self.hook(scripted)
+        self.assertEqual(len(scripted.peeks()), 2,
+                         "the second tool call skipped a room the cap had "
+                         "left a message in")
+
+    def test_a_complete_delivery_does_write_one(self):
+        listing = json.dumps([{"name": "room", "message_count": 2}])
+        scripted = Scripted([record(1), record(2)], channels=listing)
+        self.hook(scripted)
+        self.hook(scripted)
+        self.assertEqual(len(scripted.peeks()), 1)
+
+    def test_it_skips_while_the_listener_holds_the_hand_over(self):
+        scripted = Scripted([record(1, "hello")])
+        claim = self.mod.claim
+        with claim.handover(self.state, 0) as held:
+            self.assertEqual(held, claim.HELD)
+            out = self.hook(scripted)
+        self.assertEqual(scripted.peeks(), [])
+        self.assertNotIn("hello", out)
+        self.assertEqual(self.hook(scripted).count("hello"), 1)
+
+    def test_a_shown_message_whose_claim_failed_is_not_shown_again(self):
+        scripted = Scripted([record(1, "hello")], claims=[1])
+        self.assertIn("hello", self.hook(scripted))
+        self.assertEqual(self.handed(), {"room": {"seq": 1, "at": 1001}})
+        again = self.hook(scripted)
+        self.assertNotIn("hello", again)
+        self.assertEqual(scripted.through(), ["1", "1"], "no retry")
+        self.assertEqual(self.handed(), {})
+
+    def test_a_room_opened_again_is_not_hidden_by_the_old_ones_entry(self):
+        with open(os.path.join(self.state, "handed.json"), "w") as f:
+            json.dump({"room": {"seq": 5, "at": 1005}}, f)
+        fresh = [record(n, "new%d" % n, at=2000 + n, audience="me")
+                 for n in range(1, 6)]
+        out = self.hook(Scripted(fresh))
+        for n in range(1, 6):
+            self.assertIn("new%d" % n, out)
+
+    def test_with_no_time_left_it_does_not_start_a_claim(self):
+        scripted = Scripted([record(1, "hello")])
+        out = self.hook(scripted, started=time.monotonic() - 20)
+        self.assertIn("hello", out)
+        self.assertEqual(scripted.through(), [])
+        self.assertEqual(self.handed(), {"room": {"seq": 1, "at": 1001}})
+
+
+class ClaimModuleTest(unittest.TestCase):
+    """llm_chat_claim directly, for what the hooks cannot reach cheaply."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))), "bin"))
+        import llm_chat_claim
+        self.claim = llm_chat_claim
+
+    def test_a_claim_with_no_budget_is_not_run(self):
+        calls = []
+        ok = self.claim.settle(lambda a, t: calls.append(a) or (0, "", ""),
+                               self.tmp.name, "room", "me", [record(3)],
+                               timeout=0)
+        self.assertFalse(ok)
+        self.assertEqual(calls, [])
+        self.assertEqual(self.claim.read_handed(self.tmp.name),
+                         {"room": {"seq": 3, "at": 1003}})
+
+    def test_a_held_lock_is_busy_to_a_second_holder(self):
+        with self.claim.handover(self.tmp.name, 0) as first:
+            with self.claim.handover(self.tmp.name, 0.1) as second:
+                self.assertEqual((first, second),
+                                 (self.claim.HELD, self.claim.BUSY))
+        with self.claim.handover(self.tmp.name, 0) as after:
+            self.assertEqual(after, self.claim.HELD)
+
+
+class PostedWakeTest(HookTestCase):
+    """wake.posted: the inbox wake's text, kept until a turn proves it landed
+    (WAKE-004c)."""
+
+    script = "llm-chat-wake"
+
+    def posted(self, at, text):
+        self.mod.note_rewake()
+        with open(self.mod.REWAKE_PATH, "w") as f:
+            json.dump({"at": at}, f)
+        self.mod.keep_posted(text)
+
+    def read(self, path):
+        try:
+            with open(path) as f:
+                return f.read()
+        except OSError:
+            return ""        # absent: a string, so an assertion fails rather than raises
+
+    def mode(self, path):
+        try:
+            return os.stat(path).st_mode & 0o777
+        except OSError:
+            return None
+
+    def test_the_grace_window_is_set_by_its_variable_and_a_bad_one_is_ignored(self):
+        # A value that is not a whole number must not stop the listener
+        # starting: it would never arm, and nothing would say why.
+        for value, grace, margin in (("3", 3, 3), ("abc", 90, 20),
+                                     ("1.5", 90, 20), ("", 90, 20)):
+            with self.subTest(value=value):
+                os.environ["LLM_CHAT_REWAKE_GRACE_SEC"] = value
+                try:
+                    mod = load(self.script)
+                finally:
+                    os.environ.pop("LLM_CHAT_REWAKE_GRACE_SEC", None)
+                self.assertEqual((mod.REWAKE_GRACE, mod.WATCH_MARGIN),
+                                 (grace, margin))
+
+    def test_a_landing_deletes_the_text_and_parks_nothing(self):
+        self.posted(100.0, "first")
+        self.assertFalse(self.mod.resolve_posted(landed=True, at=100.0))
+        self.assertFalse(os.path.exists(self.mod.POSTED_PATH))
+        self.assertEqual(self.read(self.mod.UNDELIVERED_PATH), "")
+
+    def test_a_miss_parks_the_text(self):
+        self.posted(100.0, "first")
+        self.assertTrue(self.mod.resolve_posted(landed=False, at=100.0))
+        self.assertFalse(os.path.exists(self.mod.POSTED_PATH))
+        self.assertIn("first", self.read(self.mod.UNDELIVERED_PATH))
+
+    def test_a_landing_of_another_request_leaves_it(self):
+        self.posted(100.0, "first")
+        self.mod.resolve_posted(landed=True, at=500.0)
+        self.assertIn("first", self.read(self.mod.POSTED_PATH))
+
+    def test_a_second_wake_parks_the_first_and_parked_ones_accumulate(self):
+        self.posted(100.0, "first")
+        self.posted(200.0, "second")
+        self.assertIn("first", self.read(self.mod.UNDELIVERED_PATH))
+        self.assertIn("second", self.read(self.mod.POSTED_PATH))
+        self.mod.resolve_posted(landed=False, at=200.0)
+        parked = self.read(self.mod.UNDELIVERED_PATH)
+        self.assertIn("first", parked)
+        self.assertIn("second", parked)
+
+    def test_the_files_holding_message_text_are_private(self):
+        self.posted(100.0, "first")
+        self.assertEqual(self.mode(self.mod.POSTED_PATH), 0o600)
+        self.mod.resolve_posted(landed=False, at=100.0)
+        self.assertEqual(self.mode(self.mod.UNDELIVERED_PATH), 0o600)
 
 
 if __name__ == "__main__":

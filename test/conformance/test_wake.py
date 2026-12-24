@@ -13,7 +13,7 @@ import tempfile
 import threading
 
 from .harness import proves
-from .host import DEADLINE, HostCase, cursor_update, wait_until
+from .host import DEADLINE, HostCase, wait_until
 
 
 class InboxWakeTest(HostCase):
@@ -174,12 +174,18 @@ class UndeliveredTest(HostCase):
         room = self.opened()
         bob = self.host("bob", room)
         bob.armed()
-        # The listener has read the message (its cursor moved) when the
-        # session goes away: hold the cursor's answer, close the inbox, go.
-        hold = self.server.hold("memberships", "update", match=cursor_update,
-                                after_apply=True)
+        # The listener has looked at the message when the session goes away:
+        # hold its first look, close the inbox, go. Its post is what fails,
+        # and the message is claimed only after the post. A look is a list
+        # filtered by room and seq; `say` lists the table unfiltered after
+        # storing, and is not held.
+        def look(request):
+            return bool(request.get("where")) and any(
+                r.get("text") == "nowhere to go"
+                for r in self.server.rows("messages"))
+        hold = self.server.hold("messages", "list", match=look)
         self.say(room, "nowhere to go", "--to", "bob")
-        self.assertTrue(hold.wait(), "the listener never read the message")
+        self.assertTrue(hold.wait(), "the listener never looked")
         bob.inbox.close()
         hold.release()
         saved = wait_until(lambda: bob.record("wake.undelivered"))

@@ -703,15 +703,11 @@ MUTATIONS = [
      "the pointer says plain `read`, which this wake already consumed, so "
      "it answers nothing new"),
 
-    ("a wake reads records, not the transcript", "bin/llm-chat-wake",
-     '             "--as", identity, "--json"],\n'
-     '            capture_output=True, text=True, timeout=8,\n'
-     '        ).stdout.strip()\n    except Exception:\n'
-     '        # A chat outage must never break the session. The message',
-     '             "--as", identity],\n'
-     '            capture_output=True, text=True, timeout=8,\n'
-     '        ).stdout.strip()\n    except Exception:\n'
-     '        # A chat outage must never break the session. The message',
+    # Anchor moved into llm_chat_claim.py when the hooks and the bridge began
+    # sharing one peek (claim-after): the waker's `read` is built there now.
+    ("a wake reads records, not the transcript", "bin/llm_chat_claim.py",
+     '            + ["read", room, "--as", identity, "--json"])',
+     '            + ["read", room, "--as", identity])',
      "the read returns prose, which does not parse, and every wake is "
      "dropped as nothing waiting"),
 
@@ -1587,8 +1583,8 @@ MUTATIONS = [
      "three hours in #llm_chat_owner for exactly this reason"),
 
     ("an unchanged room costs no subprocess", "bin/llm-chat-deliver",
-     "        if channel in quiet:\n            continue",
-     "        if False:\n            continue",
+     '            if e.get("identity") and e.get("server") and c not in quiet}',
+     '            if e.get("identity") and e.get("server")}',
      "delivery goes back to spawning one full `read` — a fresh Python "
      "interpreter and three requests — per joined room after EVERY tool call, "
      "whether or not the room has anything. With R rooms and N live sessions "
@@ -2385,8 +2381,10 @@ MUTATIONS = [
      "agent land in one arbitrary thread"),
 
     ("a STALE rewake is not evidence it landed", "bin/llm-chat-wake",
-     "    if time.time() - float(pending.get(\"at\") or 0) > REWAKE_GRACE:\n        return",
-     "    if False:\n        return",
+     '    if event != "Stop" or time.time() - at > REWAKE_GRACE:\n'
+     '        # The request is consumed',
+     '    if event != "Stop":\n'
+     '        # The request is consumed',
      "a turn beginning an hour after the rewake was requested is recorded as "
      "proof the host wakes, restoring the false green this marker exists to "
      "remove — doctor would say 'listening' on a host that never wakes"),
@@ -2423,7 +2421,9 @@ MUTATIONS = [
      "worse than no threading, because it works until the next message and "
      "reads as intermittent rather than absent"),
 
-    ("a failed read is not an empty room", "bin/llm-chat-slack",
+    # The bridge's peek and claim live in llm_chat_claim.py since the hooks
+    # began sharing them (claim-after); these three anchors moved with them.
+    ("a failed read is not an empty room", "bin/llm_chat_claim.py",
      "    if code != 0:\n        return None\n    try:\n        records",
      "    if False:\n        return None\n    try:\n        records",
      "'I could not look' becomes 'nobody has said anything' — a bridge whose "
@@ -2451,17 +2451,20 @@ MUTATIONS = [
 
     # SLACK-003/004/005: what an agent said is not lost to a Slack outage.
     ("the bridge PEEKS at what waits, it does not claim it",
-     "bin/llm-chat-slack",
-     '    code, out, _ = run_cli(["read", room, "--as", identity, "--json",\n'
-     '                            "--peek"])',
-     '    code, out, _ = run_cli(["read", room, "--as", identity, "--json"])',
+     "bin/llm_chat_claim.py",
+     '    code, out, _ = run(_base(room, identity, server) + ["--peek"], '
+     'timeout)',
+     '    code, out, _ = run(_base(room, identity, server), timeout)',
      "looking claims everything waiting before a single post is tried, so a "
      "Slack outage loses it all again — the bug SLACK-003 exists to end, and "
-     "`--check` goes back to eating messages while saying the wiring is live"),
+     "`--check` goes back to eating messages while saying the wiring is live; "
+     "and both hooks go back to claiming before they hand over "
+     "(DELIV-003c/d/e)"),
 
-    ("a claim stops at the seq that was settled", "bin/llm-chat-slack",
-     '                          "--through", str(seq)])',
-     "                          ])",
+    ("a claim stops at the seq that was settled", "bin/llm_chat_claim.py",
+     '    code, _, _ = run(_base(room, identity, server) + ["--through", '
+     'str(seq)],',
+     '    code, _, _ = run(_base(room, identity, server),',
      "the claim for one delivered message also claims everything that arrived "
      "after the peek, none of which has been posted — lost without a word"),
 
@@ -2712,8 +2715,10 @@ MUTATIONS = [
      "human who already delegated the decision has to type 'yes'"),
 
     ("the waker PEEKS before it claims", "bin/llm-chat-wake",
-     '            info = addressed(channel, entry)\n            if info is None:\n                continue',
-     '            info = {"wakes_me": True, "messages": []}',
+     '            info = addressed(channel, entry)\n'
+     '            if info is not None:\n                woken.append(',
+     '            info = {"wakes_me": True, "messages": []}\n'
+     '            if info is not None:\n                woken.append(',
      "every poll consumes the room, so a message meant to be passive is "
      "claimed and dropped and the wallflower never sees it at all"),
 
@@ -3042,8 +3047,8 @@ MUTATIONS = [
     # exit-2 contract. A stale anchor is reported as ANCHOR MISSING rather
     # than passing quietly, which is the only reason this was noticed.
     ("a missed wake is NOTICED at all", "bin/llm-chat-wake",
-     "    note_rewake()\n    watch_for_a_missed_wake()\n    if box is None:",
-     "    note_rewake()\n    if box is None:",
+     "        watch_for_a_missed_wake()\n        wake(blocks, settle)",
+     "        wake(blocks, settle)",
      "nothing outlives the exit, so a wake the harness ignores is never seen "
      "by anything: no turn means no Stop, no Stop means no waker, no waker "
      "means nobody looks — the circularity that lets an idle session go deaf "
@@ -3057,8 +3062,8 @@ MUTATIONS = [
      "on machines whose owner never asked for it"),
 
     ("a SESSION START is not a wake landing", "bin/llm-chat-wake",
-     '    if event != "Stop":',
-     "    if False:",
+     '    if event != "Stop" or time.time() - at > REWAKE_GRACE:',
+     "    if time.time() - at > REWAKE_GRACE:",
      "a window reload inside the grace window writes a receipt for a wake "
      "that never happened — and a reload is exactly what tends to happen near "
      "an unanswered wake, so doctor reported the path healthy for 90 minutes "
@@ -4255,6 +4260,145 @@ MUTATIONS = [
      '            once = [] and ["--once", "hub:%s:%s" % (message.get("origin"),',
      "a delivery whose say exited 4 or was killed is delivered again on the "
      "next poll, and stored twice"),
+
+    # ── claim-after: the hooks claim only what they handed over, afterwards ──
+    ("a delivery claims only after it has printed", "bin/llm-chat-deliver",
+     "        if blocks or notice or missed:\n            print(json.dumps({",
+     "        for channel, identity, server, shown, retry, complete in "
+     "handed_over:\n"
+     "            claim.settle(run, state, channel, identity, shown, retry,\n"
+     "                         server, READ_TIMEOUT_SEC)\n"
+     "        if blocks or notice or missed:\n            print(json.dumps({",
+     "the messages are marked read while their text is still in this "
+     "process, so a hook killed before its output leaves loses them "
+     "(DELIV-003e)"),
+
+    ("a delivery claims what it SHOWED, not what it peeked",
+     "bin/llm-chat-deliver",
+     "            claimed = claim.settle(run, state, channel, identity, shown,",
+     "            claimed = claim.settle(run, state, channel, identity, records,",
+     "the sixteenth message is claimed with the fifteen shown, and is never "
+     "delivered (DELIV-003d)"),
+
+    ("a capped delivery writes no watermark", "bin/llm-chat-deliver",
+     "            if claimed and complete and channel in counts:",
+     "            if claimed and channel in counts:",
+     "the room's count matches the watermark after a capped delivery, so the "
+     "next tool call skips the room and what the cap left out waits for the "
+     "next message to arrive"),
+
+    ("a capped delivery says what it left out", "bin/llm-chat-deliver",
+     "    if rest:\n        lines.append(more_waiting(",
+     "    if False:\n        lines.append(more_waiting(",
+     "fifteen messages are shown as if they were everything, and the agent "
+     "acts on a room it has only partly read"),
+
+    ("the left-out line says when they come, per message",
+     "bin/llm-chat-deliver",
+     "    if any(wakes(m, identity, broadcast) for m in rest):",
+     "    if True:",
+     "a backlog of passive messages is promised 'when this turn ends', and "
+     "no wake ever comes for it"),
+
+    ("the hook's wake rule keeps a broadcast room quiet",
+     "bin/llm-chat-deliver",
+     "    if audience is None:\n        return not broadcast",
+     "    if audience is None:\n        return True",
+     "a room-wide message in a broadcast room is said to wake the session, "
+     "which it never does"),
+
+    ("a delivery skips while the listener hands over", "bin/llm-chat-deliver",
+     "        if lock == claim.BUSY:\n            live = {}",
+     "        if False:\n            live = {}",
+     "a tool call during a wake hands the same messages over again "
+     "(DELIV-003b)"),
+
+    ("a hand-over whose claim failed is not shown again",
+     "bin/llm-chat-deliver",
+     "            records, retry = claim.unhanded(state, channel, records)",
+     "            retry = None",
+     "a claim that timed out after the print shows the same messages on "
+     "every tool call until one lands"),
+
+    ("no claim is started with no time left", "bin/llm-chat-deliver",
+     "                      else 0)",
+     "                      else READ_TIMEOUT_SEC)",
+     "a claim begun near the host's 10 s limit is killed with the hook, and "
+     "nothing records that the messages were shown"),
+
+    ("handed.json is trusted only at the record it names",
+     "bin/llm_chat_claim.py",
+     '            r.get("seq") == seq and r.get("created_at") == at',
+     '            r.get("seq") == seq',
+     "a room deleted and opened again under the same name hides its first "
+     "messages behind a seq from the old room"),
+
+    ("handed.json names the record's time", "bin/llm_chat_claim.py",
+     '    handed[room] = {"seq": record.get("seq"), "at": '
+     'record.get("created_at")}',
+     '    handed[room] = {"seq": record.get("seq"), "at": None}',
+     "the entry never matches, so a failed claim's messages are shown again"),
+
+    ("a claim with no budget is not tried", "bin/llm_chat_claim.py",
+     "    if timeout is not None and timeout <= 0:",
+     "    if False:",
+     "a claim is started with no time to finish, and is killed before "
+     "anything records the hand-over"),
+
+    ("a busy hand-over lock is reported busy", "bin/llm_chat_claim.py",
+     "        yield state\n    finally:",
+     "        yield HELD\n    finally:",
+     "the delivery hook believes it holds the lock the listener holds, and "
+     "both hand the same messages over (DELIV-003b)"),
+
+    ("the waker claims what it handed over", "bin/llm-chat-wake",
+     "    for channel, entry, waiting, retry in handed:",
+     "    for channel, entry, waiting, retry in []:",
+     "every wake's messages stay unread, so the next tool call delivers them "
+     "a second time"),
+
+    ("the waker claims only after the post", "bin/llm-chat-wake",
+     "    text = wake_text(blocks)\n    keep_posted(text)",
+     "    text = wake_text(blocks)\n    settle()\n    keep_posted(text)",
+     "a listener killed while posting has already claimed what it never "
+     "delivered (DELIV-003c)"),
+
+    ("an inbox wake is watched too", "bin/llm-chat-wake",
+     "    keep_posted(text)\n    watch_for_a_missed_wake()\n",
+     "    keep_posted(text)\n",
+     "an inbox that accepts a post and drops it leaves no record and no "
+     "copy: nothing outlives the listener to notice (WAKE-004c)"),
+
+    ("a missed inbox wake's text is parked", "bin/llm-chat-wake",
+     "    if not landed and text and not park(text):",
+     "    if False:",
+     "a post the host accepted and dropped is deleted with the only copy of "
+     "messages already marked read (WAKE-004c)"),
+
+    ("a landing settles only its own wake's text", "bin/llm-chat-wake",
+     "    if at is not None and abs(when - at) > 0.5:\n        return False",
+     "    if False:\n        return False",
+     "a later wake's landing deletes the text of an earlier one that never "
+     "landed"),
+
+    ("an earlier unproved wake is parked, not overwritten",
+     "bin/llm-chat-wake",
+     "    resolve_posted(landed=False, unless_at=at)\n    try:",
+     "    try:",
+     "a second wake before the first is settled overwrites wake.posted, and "
+     "the first wake's messages are gone"),
+
+    ("parked wakes accumulate", "bin/llm-chat-wake",
+     "        with private_file(UNDELIVERED_PATH, os.O_APPEND) as f:",
+     "        with private_file(UNDELIVERED_PATH, os.O_TRUNC) as f:",
+     "each parked wake erases the one parked before it"),
+
+    ("message text on disk is private", "bin/llm-chat-wake",
+     '    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | mode, '
+     '0o600),',
+     '    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | mode, '
+     '0o644),',
+     "every user on the machine can read the messages a wake carried"),
 ]
 
 
@@ -5336,6 +5480,34 @@ NOT_SWEPT = {
     "bin/llm-chat-wake:still_worth_listening": "all outcomes asserted directly",
     "bin/llm-chat-wake:claim_pidfile": "SHOULD BE SWEPT — newest-wins is the "
                                        "property that stops N wake-ups per message",
+    # claim-after: thin seams around the shared claim module.
+    "bin/llm-chat-deliver:run": "the CLI runner the claim module calls; every "
+        "delivery test that stands in for subprocess sees its calls through "
+        "it, and the peek and --through arguments are swept in "
+        "llm_chat_claim.py",
+    "bin/llm-chat-wake:run": "the same runner as the delivery hook's, for the "
+        "waker; its peek and claim are swept in llm_chat_claim.py and through "
+        "`the waker claims what it handed over`",
+    "bin/llm-chat-deliver:session_state": "one dirname of wake_paths, which "
+        "is swept; a wrong directory puts handover.lock where the waker does "
+        "not look, and `a delivery skips while the listener hands over` "
+        "fails",
+    "bin/llm-chat-deliver:context": "the header text moved out of main "
+        "unchanged; DeliverTest asserts 'ANOTHER AGENT' in it, and the "
+        "missed-wake note is asserted by the missed-wake tests",
+    "bin/llm-chat-slack:peek_records": "one call into llm_chat_claim.peek, "
+        "whose three behaviours are swept there",
+    "bin/llm-chat-slack:commit": "one call into llm_chat_claim.claim_through, "
+        "whose --through is swept there",
+    "bin/llm_chat_claim.py:read_handed": "read by every handed.json test; its "
+        "guards turn an unreadable file into {}, which costs one duplicate "
+        "and is not asserted",
+    "bin/llm_chat_claim.py:_write_handed": "written and read back by every "
+        "handed.json test; removing the file when it empties is not "
+        "asserted, and an empty {} left behind suppresses nothing",
+    "bin/llm_chat_claim.py:forget_handed": "not observable from outside: "
+        "`unhanded` drops any entry whose record is no longer waiting, which "
+        "is every entry a landed claim leaves",
 }
 
 

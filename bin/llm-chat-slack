@@ -60,6 +60,9 @@ import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import llm_chat_claim as claim  # noqa: E402  peek, hand over, claim --through
 CLI = os.path.join(HERE, "llm_chat")
 ROOT = os.path.dirname(HERE)
 STATE = os.path.join(ROOT, ".llm_chat")
@@ -578,18 +581,11 @@ def run_cli(args, timeout=15):
 
 def peek_records(room, identity):
     """Everything waiting for the bridge identity, as `read --json` records,
-    WITHOUT claiming any of it. None when it could not look."""
-    code, out, _ = run_cli(["read", room, "--as", identity, "--json",
-                            "--peek"])
-    if code != 0:
-        return None
-    try:
-        records = json.loads(out.strip() or "[]")
-    except ValueError:
-        return None
-    if not isinstance(records, list):
-        return None
-    return [r for r in records if isinstance(r, dict)]
+    WITHOUT claiming any of it. None when it could not look.
+
+    The mechanism lives in bin/llm_chat_claim.py and both hooks share it; this
+    goes through `run_cli` so a test can still put the CLI behind it."""
+    return claim.peek(run_cli, room, identity)
 
 
 def commit(room, identity, seq):
@@ -598,9 +594,7 @@ def commit(room, identity, seq):
     `--through` and not a plain read, because a plain read would also claim
     whatever arrived after the peek, which nobody has posted yet. True only
     when the CLI said so."""
-    code, _, _ = run_cli(["read", room, "--as", identity, "--json",
-                          "--through", str(seq)])
-    return code == 0
+    return claim.claim_through(run_cli, room, identity, seq)
 
 
 # A question for the BRIDGE, not for the room. `@llm_chat list` is answered in

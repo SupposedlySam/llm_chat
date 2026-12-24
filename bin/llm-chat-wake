@@ -39,6 +39,9 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import llm_chat_claim as claim  # noqa: E402  peek, hand over, claim --through
 CLI = os.path.join(HERE, "llm_chat")
 
 # MIRRORED from bin/llm_chat, and it must stay the same expression: it is the
@@ -127,7 +130,28 @@ LANDED_PATH = os.path.join(WAKE_DIR, "wake.landed")
 # that unrelated human activity is unlikely to be mistaken for a landing —
 # and the cost of guessing wrong in that direction is the false green this
 # whole marker exists to remove, so it errs short.
-REWAKE_GRACE = 90
+#
+# LLM_CHAT_REWAKE_GRACE_SEC overrides it, for a slow host and for tests that
+# cannot wait the full window to see what a miss does. A value that is not a
+# whole number of seconds is ignored: it must not stop the listener starting.
+try:
+    REWAKE_GRACE = max(0, int(os.environ.get("LLM_CHAT_REWAKE_GRACE_SEC") or 90))
+except ValueError:
+    REWAKE_GRACE = 90
+
+# THE TEXT OF A WAKE POSTED TO THE INBOX, kept until a turn proves it landed.
+# The inbox has no acknowledgement: on macOS an inbox that takes the bytes and
+# closes unread looks, from here, exactly like one that read them (WAKE-004c).
+# The messages are claimed once the post is out, so until a turn follows, this
+# file is the only copy of them. A landing deletes it; a miss moves the text to
+# wake.undelivered, where `doctor` and the next tool call point at it.
+POSTED_PATH = os.path.join(WAKE_DIR, "wake.posted")
+
+# How long the listener waits for the hand-over lock before going ahead. The
+# delivery hook holds it for at most one tool call's hand-over (under 10 s);
+# going ahead after that risks a duplicate, never a loss.
+HANDOVER_WAIT_SEC = 15
+READ_TIMEOUT_SEC = 8
 
 # No longer a poll interval — nothing is polled. This is how long the waker
 # blocks before waking to recheck whether it has been superseded or orphaned,
@@ -985,40 +1009,34 @@ def render_waiting(channel, identity, info, waiting):
 
 
 def poll(channel, entry):
-    """Return the messages waiting here, as records, or None. Advances the
-    cursor. Records rather than the rendered transcript, so the wake can
-    split what woke you from what merely went past."""
+    """Return the messages waiting here, as records, or None. CLAIMS NOTHING.
+    Records rather than the rendered transcript, so the wake can split what
+    woke you from what merely went past.
+
+    A PEEK, because this used to be a consuming read and that lost messages:
+    claimed here, then the listener was killed before it posted (DELIV-003c),
+    or its `read` was killed after the cursor landed (DELIV-003e), and nothing
+    later could deliver them. `settle` claims them after the hand-over, through
+    the last one handed over.
+
+    A chat outage must never break the session: None, and nothing was
+    claimed, so the next pass or tool call hands it over."""
     identity, server = entry.get("identity"), entry.get("server")
     if not identity or not server:
         return None
+    return claim.peek(run, channel, identity, server, READ_TIMEOUT_SEC) or None
+
+
+def run(args, timeout=READ_TIMEOUT_SEC):
+    """The CLI, as `llm_chat_claim` calls it: (exit code, or None if it never
+    finished; stdout; stderr). Through THIS module's `subprocess`, so a test
+    that stands in for it sees every call."""
     try:
-        out = subprocess.run(
-            [sys.executable, CLI, "--server", server, "read", channel,
-             "--as", identity, "--json"],
-            capture_output=True, text=True, timeout=8,
-        ).stdout.strip()
-    except Exception:
-        # A chat outage must never break the session. The message stays queued
-        # and the next poll picks it up.
-        #
-        # THAT SENTENCE WAS FALSE FOR AS LONG AS IT HAS BEEN HERE, and it is
-        # true now only because of where `do_read` commits its cursor. `read`
-        # advanced `seen_seq` before printing, so a read that reached the
-        # server and then blew this 8-second timeout marked the message read
-        # and returned None — delivered to nobody, unreachable forever,
-        # reported as `pending: 0` beside `owed: [{"seq": 41}]`.
-        #
-        # The cursor is committed last now, after the flush, so a timeout
-        # leaves it where it was. This comment depends on that and is wrong
-        # the moment it changes.
-        return None
-    try:
-        waiting = json.loads(out or "[]")
-    except ValueError:
-        return None
-    if not isinstance(waiting, list) or not waiting:
-        return None
-    return waiting
+        done = subprocess.run([sys.executable, CLI] + list(args),
+                              capture_output=True, text=True, timeout=timeout)
+    except Exception as problem:
+        return None, "", str(problem)
+    return done.returncode, done.stdout or "", done.stderr or ""
 
 
 def run_maintenance():
@@ -1129,8 +1147,14 @@ def still_worth_listening(rooms) -> bool:
     return False
 
 
-def wake(blocks):
+def wake(blocks, settle=None):
+    """Hand the text to the host on stderr, claim it, exit 2. The host reads
+    stderr when this exits, so the flush comes before the claim: a claim for
+    words still in a buffer would mark them read for nobody."""
     print(wake_text(blocks), file=sys.stderr)
+    sys.stderr.flush()
+    if settle:
+        settle()
     sys.exit(2)
 
 
@@ -1163,12 +1187,14 @@ AUTO_RELOAD_PATH = os.path.join(STATE, "wake-by-reload")
 
 # How long after the request to give up on it. The grace window is what
 # `wake_landing` already uses to decide a turn is attributable, plus enough
-# margin that a slow host is not called a failure.
-WATCH_MARGIN = 20
+# margin that a slow host is not called a failure. A grace shortened through
+# LLM_CHAT_REWAKE_GRACE_SEC shortens the margin with it, never lengthens it.
+WATCH_MARGIN = max(0, min(20, REWAKE_GRACE))
 
 
-def announce(blocks, box=None):
-    """Claim the rewake, arm the watcher, then wake. In that order.
+def announce(blocks, box=None, settle=None):
+    """Claim the rewake, arm the watcher, then wake, then `settle`: claim
+    what was handed over. In that order.
 
     A FUNCTION SO THE ORDER CAN BE ASSERTED. These three lines used to sit
     inline in main()'s loop, where the only way to exercise them was to run
@@ -1180,17 +1206,22 @@ def announce(blocks, box=None):
     that note to know which request it is waiting on, and `wake` never
     returns.
     """
+    settle = settle or (lambda: None)
     note_rewake()
-    watch_for_a_missed_wake()
     if box is None:
-        wake(blocks)          # exits 2
+        watch_for_a_missed_wake()
+        wake(blocks, settle)  # exits 2
         return 2              # never reached unless `wake` stops exiting
-    # THROUGH THE INBOX. The messages are already claimed, so a failed post
-    # must not lose them: the text goes to a file `doctor` can point at, and
-    # the exit record says so. The watcher armed above still records the
-    # miss if no turn follows, exactly as for an exit 2 the host ignored.
+    # THROUGH THE INBOX, and the inbox has no acknowledgement. So the text is
+    # written to wake.posted BEFORE the post and the watcher armed after it:
+    # the watcher reads the note to know which request it is waiting on, and
+    # if no turn follows it moves this text to wake.undelivered (WAKE-004c).
+    # The claim after the post is what makes that file the only copy.
     text = wake_text(blocks)
+    keep_posted(text)
+    watch_for_a_missed_wake()
     if post_to_inbox(box[0], box[1], text):
+        settle()
         # ACCEPTED, NOT LANDED. The host taking the post says nothing about a
         # turn starting; this said "(healthy)" and was read as proof while the
         # watcher had already recorded that no turn followed.
@@ -1198,15 +1229,96 @@ def announce(blocks, box=None):
                     "followed is checked %ds later" % (REWAKE_GRACE
                                                        + WATCH_MARGIN))
         return 0
-    try:
-        os.makedirs(os.path.dirname(UNDELIVERED_PATH), exist_ok=True)
-        with open(UNDELIVERED_PATH, "a") as f:
-            f.write("--- %s\n%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), text))
-    except OSError:
-        pass
-    record_exit("COULD NOT POST to the session's inbox; the claimed messages "
+    # A POST THAT FAILED is a hand-over to a file instead: the text goes where
+    # `doctor` points, and THEN the messages are claimed, so a later pass does
+    # not hand them over a second time. Nothing is left in wake.posted; the
+    # watcher armed above still records the miss if no turn follows.
+    resolve_posted(landed=False)
+    settle()
+    record_exit("COULD NOT POST to the session's inbox; the messages "
                 "are in %s" % UNDELIVERED_PATH)
     return 0
+
+
+def private_file(path, mode):
+    """Open `path` for writing as 0600 when it is created: these files hold
+    message text, and the rest of this machine's users have no business with
+    it."""
+    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | mode, 0o600),
+                     "w")
+
+
+def park(text):
+    """Append a wake's text to wake.undelivered. True if it was written."""
+    try:
+        os.makedirs(os.path.dirname(UNDELIVERED_PATH), exist_ok=True)
+        with private_file(UNDELIVERED_PATH, os.O_APPEND) as f:
+            f.write("--- %s\n%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), text))
+        return True
+    except OSError:
+        return False
+
+
+def keep_posted(text):
+    """Write wake.posted for the rewake note just written. A wake.posted left
+    by an EARLIER request is parked first: nothing ever proved it landed, and
+    replacing it would delete the only copy of its messages."""
+    try:
+        with open(REWAKE_PATH) as f:
+            at = float((json.load(f) or {}).get("at") or 0)
+    except (OSError, ValueError, TypeError):
+        at = time.time()
+    resolve_posted(landed=False, unless_at=at)
+    try:
+        os.makedirs(os.path.dirname(POSTED_PATH), exist_ok=True)
+        tmp = own_tmp(POSTED_PATH)
+        with private_file(tmp, os.O_TRUNC) as f:
+            json.dump({"at": at, "text": text}, f)
+        os.replace(tmp, POSTED_PATH)
+    except OSError:
+        pass
+
+
+def resolve_posted(landed, at=None, unless_at=None):
+    """Settle wake.posted: deleted when its wake LANDED, its text moved to
+    wake.undelivered when it did not. True when text was parked.
+
+    `at` acts only on the wake posted for that request; `unless_at` acts on
+    any other. TAKEN BY RENAME, so a watcher and a Stop hook settling the same
+    file at once cannot both park it: the loser finds nothing to rename.
+    """
+    taken = own_tmp(POSTED_PATH) + ".taken"
+    try:
+        with open(POSTED_PATH) as f:
+            posted = json.load(f) or {}
+    except (OSError, ValueError):
+        posted = None
+    if posted is None:
+        if not os.path.exists(POSTED_PATH):
+            return False
+        posted = {}           # unreadable: remove it, it can say nothing
+    when = float(posted.get("at") or 0) if isinstance(posted, dict) else 0
+    if at is not None and abs(when - at) > 0.5:
+        return False
+    if unless_at is not None and abs(when - unless_at) <= 0.5:
+        return False
+    try:
+        os.rename(POSTED_PATH, taken)
+    except OSError:
+        return False          # somebody else settled it first
+    text = posted.get("text") if isinstance(posted, dict) else None
+    if not landed and text and not park(text):
+        # Could not park it: put it back rather than delete the only copy.
+        try:
+            os.rename(taken, POSTED_PATH)
+        except OSError:
+            pass
+        return False
+    try:
+        os.remove(taken)
+    except OSError:
+        pass
+    return bool(not landed and text)
 
 
 def watch_for_a_missed_wake():
@@ -1291,13 +1403,18 @@ def watch(at):
     # and doctor said the wake path was NOT working.
     if tool_ran_since(at):
         record_landing("turn-started")
+        resolve_posted(landed=True, at=at)
         try:
             os.remove(REWAKE_PATH)
         except OSError:
             pass
         return 0
+    # NO TURN FOLLOWED, so a wake posted to the inbox did not land, and its
+    # messages are already claimed. Its text goes to wake.undelivered, and the
+    # record says so, so the next tool call names the file (WAKE-004c).
     record = {"at": int(time.time()), "requested_at": int(at),
-              "acted": False}
+              "acted": False,
+              "parked": resolve_posted(landed=False, at=at)}
     if os.path.isfile(AUTO_RELOAD_PATH):
         # Opt-in, per project, and off unless somebody turned it on. The CLI
         # owns every refusal — not a VSCode host, more than one live session
@@ -1378,13 +1495,23 @@ def wake_landing(event="unknown"):
         os.remove(REWAKE_PATH)
     except OSError:
         pass
-    if event != "Stop":
+    at = float(pending.get("at") or 0)
+    if event != "Stop" or time.time() - at > REWAKE_GRACE:
         # The request is consumed either way — it has been answered, just not
         # by anything that proves the point. Leaving it would let a LATER Stop,
         # arriving long afterwards, claim a landing it did not earn.
+        #
+        # And a wake posted for it is NOT proved to have landed, so its text
+        # is parked rather than deleted: a duplicate in wake.undelivered is
+        # the cheap mistake, a deleted copy of claimed messages the dear one.
+        resolve_posted(landed=False, at=at)
         return
-    if time.time() - float(pending.get("at") or 0) > REWAKE_GRACE:
-        return                      # too late to attribute this turn to it
+    # A STOP INSIDE THE GRACE WINDOW counts as the wake's turn, and deletes
+    # the posted text. It is evidence, not proof: a human typing in that
+    # window after an inbox dropped the post ends a turn here too, and the
+    # text is deleted for messages nobody saw (the questionable row
+    # WAKE-004d in docs/behaviors.md).
+    resolve_posted(landed=True, at=at)
     record_landing(event)
 
 
@@ -1546,6 +1673,14 @@ def main() -> int:
     return listen(rooms, None)
 
 
+def settle(handed):
+    """Claim, per room, through the last record handed over; a claim that
+    fails is remembered in handed.json so the next peek does not repeat it."""
+    for channel, entry, waiting, retry in handed:
+        claim.settle(run, WAKE_DIR, channel, entry["identity"], waiting, retry,
+                     entry["server"], READ_TIMEOUT_SEC)
+
+
 def listen(rooms, box):
     """Block on the doorbell until something addressed to us arrives.
 
@@ -1568,9 +1703,10 @@ def listen(rooms, box):
     synced = False
     checked_once = False
     while True:
-        # BOTH before polling, never after: `poll` advances the server-side
-        # cursor, so once this process has claimed a message it is the only one
-        # that can deliver it. Standing down after claiming would lose it.
+        # BOTH before polling. `poll` only peeks now and the claim follows the
+        # hand-over, so standing down mid-pass no longer loses anything; but a
+        # superseded or orphaned listener handing over at all is a duplicate
+        # or a post into a session that is gone.
         if superseded():
             record_exit("superseded by a newer waker (healthy)")
             return 0
@@ -1587,29 +1723,41 @@ def listen(rooms, box):
             synced = True
             sync_broadcasts()
 
-        blocks = []
+        # Broadcast rooms are no longer skipped wholesale. Their DEFAULT is
+        # still to wake nobody — that is what makes them safe to put every
+        # agent in — but a message addressed to you specifically has to be
+        # able to reach you even there, or the one note that genuinely needs
+        # an answer is the one thing the room cannot deliver.
+        woken = []
         for channel, entry in joined_rooms().items():
-            # Broadcast rooms are no longer skipped wholesale. Their DEFAULT is
-            # still to wake nobody — that is what makes them safe to put every
-            # agent in — but a message addressed to you specifically has to be
-            # able to reach you even there, or the one note that genuinely needs
-            # an answer is the one thing the room cannot deliver.
             info = addressed(channel, entry)
-            if info is None:
-                continue
-            waiting = poll(channel, entry)
-            if waiting:
-                header = wake_header(channel, entry["identity"], info)
-                body = render_waiting(channel, entry["identity"], info,
-                                      waiting)
-                blocks.append(header + "\n"
-                              + "\n".join(f"  {ln}" for ln in body.splitlines()))
-        if blocks:
-            if box is None:
-                record_exit("woke the session (healthy)")
-            # Claims the rewake and arms the watcher, then exits 2 — or, with
-            # an inbox, posts and returns.
-            return announce(blocks, box)
+            if info is not None:
+                woken.append((channel, entry, info))
+        if woken:
+            # THE HAND-OVER LOCK, from the peek to the claim and never across
+            # the wait below: the delivery hook tries it once per tool call and
+            # skips while it is held, so holding it while idle would silence
+            # every tool call. BUSY after the wait goes ahead, like read_lock.
+            with claim.handover(WAKE_DIR, HANDOVER_WAIT_SEC):
+                blocks, handed = [], []
+                for channel, entry, info in woken:
+                    waiting, retry = claim.unhanded(
+                        WAKE_DIR, channel, poll(channel, entry) or [])
+                    handed.append((channel, entry, waiting, retry))
+                    if waiting:
+                        header = wake_header(channel, entry["identity"], info)
+                        body = render_waiting(channel, entry["identity"], info,
+                                              waiting)
+                        blocks.append(header + "\n" + "\n".join(
+                            f"  {ln}" for ln in body.splitlines()))
+                if blocks:
+                    if box is None:
+                        record_exit("woke the session (healthy)")
+                    # Claims the rewake and arms the watcher, then exits 2 —
+                    # or, with an inbox, posts and returns — and claims what
+                    # it handed over only after that.
+                    return announce(blocks, box, lambda: settle(handed))
+                settle(handed)       # only retries of an earlier hand-over
         # THE POLL IS GONE. This blocks on the doorbell at zero cost — no
         # request, no CPU — and returns the instant somebody rings. The
         # timeout is a heartbeat so supersession and orphaning get rechecked;

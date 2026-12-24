@@ -6452,6 +6452,10 @@ def do_reopen(server, name, max_messages=None):
 
 
 EXPECTED_HOOKS = ("llm-chat-deliver", "llm-chat-wake")
+# WHAT THE HOOKS RUN, not only what is registered: both import the claim
+# module, so a tree whose hooks are current but whose module is not runs code
+# nobody hashed. Registration checks keep using EXPECTED_HOOKS.
+HOOK_CODE = EXPECTED_HOOKS + ("llm_chat_claim.py",)
 
 
 def wiring_fingerprint(root=None) -> str:
@@ -6485,7 +6489,7 @@ def wiring_fingerprint(root=None) -> str:
     Kept short: this is a drift signal, not a security boundary.
     """
     h = hashlib.sha256()
-    for name in EXPECTED_HOOKS:
+    for name in HOOK_CODE:
         h.update(name.encode())
         try:
             with open(os.path.join(root or ROOT, "bin", name), "rb") as f:

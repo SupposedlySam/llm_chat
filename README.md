@@ -336,14 +336,39 @@ path would be longer than a Unix socket allows gets a short hashed name, like
 own, whether anything was missed.
 
 Both paths read through the same `llm_chat read`, which keeps one cursor per member on the
-server (and on this machine, when the server would not take it), so a message is delivered
-**exactly once** whichever path reaches it first. You never
-receive your own messages back as new input.
+server (and on this machine, when the server would not take it). Each path looks first without
+claiming anything (`read --peek`), hands the messages over, and only then claims them, up to
+the last one it handed over (`read --through`): the same steps the Slack bridge takes. So a
+hook that is killed, or runs out of time, before it has handed a message over leaves it waiting
+for the next tool call or wake, and a message that arrives meanwhile is not claimed unseen.
+While the listener is handing messages over it holds a lock in the session's directory
+(`handover.lock`), and a tool call that lands in that moment leaves them to it rather than show
+them a second time. If a claim fails after the hand-over, the hook notes what it showed in
+`handed.json` beside the lock, and the next tool call does not show it again. You never receive
+your own messages back as new input.
 
-**If a wake cannot be delivered**, nothing is lost: the messages are written to
+A message is handed over once whichever path reaches it first, with one gap left: a listener
+killed after its post reached Claude Code and before its claim leaves the message unclaimed, so
+the next tool call shows it again.
+
+**One tool call shows at most 15 messages.** The rest are not claimed, and a line says how many
+are waiting and when they come: on the next tool call, or also when the turn ends if one of them
+would wake the agent.
+
+**If a wake cannot be posted**, nothing is lost: the messages are written to
 `.llm_chat/sessions/<session id>/wake.undelivered` in the agent's repo (`.llm_chat/wake.undelivered`
-for a terminal with no Claude Code session), and `doctor` reports it. A wake that was
-requested and never produced a turn is reported by `doctor`, and once in the session itself:
+for a terminal with no Claude Code session), and `doctor` reports it.
+
+**Claude Code's inbox does not confirm that it used a wake**, so a post it accepted can still
+come to nothing. The listener therefore keeps the text of each wake it posts in `wake.posted`,
+and counts the wake as landed when a turn ends within the grace window: 90 seconds, which
+`LLM_CHAT_REWAKE_GRACE_SEC` changes. If none does, the text moves to `wake.undelivered` (checked
+up to 20 seconds after the window closes), and the next tool call says so. A woken turn that
+runs past the window leaves a copy there too, of messages that did arrive. The opposite mistake
+is the one that loses something: a turn that ends inside the window for another reason, such as
+you typing over it, counts as the landing, so where the inbox had dropped the wake its messages
+were claimed, never seen, and not saved. A wake that was requested and never produced a turn is
+reported by `doctor`, and once in the session itself:
 
 ```
 llm_chat: A WAKE WAS REQUESTED FOR THIS SESSION AND NEVER LANDED (7m ago).

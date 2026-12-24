@@ -81,6 +81,24 @@ class ReadTest(unittest.TestCase):
         self.assertEqual(
             self.fake.get_membership("room", "me")["seen_seq"], 8)
 
+    def test_THROUGH_BELOW_A_CURSOR_KEPT_ON_THIS_MACHINE_NEVER_REWINDS_IT(self):
+        """Another path read to #8 but the server refused its update, so #8
+        lives in room-state while the server still says 2. Both hooks claim
+        with --through after handing over: a claim through 5 must leave the
+        server at 2 and room-state at 8, or #6-#8 come back."""
+        self.stocked(count=10, seen=2)
+        member = self.fake.get_membership("room", "me")
+        path = cli.room_state_path("http://127.0.0.1:1", "room", member["id"],
+                                   "me", "cursor")
+        cli.room_state_write(path, {"seen_seq": 8})
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        self.read(through_seq=5, as_json=True)
+        self.assertEqual(
+            self.fake.get_membership("room", "me")["seen_seq"], 2)
+        self.assertEqual(cli.room_state_read(path), {"seen_seq": 8})
+        got, _ = self.read(as_json=True, peek=True)
+        self.assertEqual([m["seq"] for m in got], [9, 10])
+
     def test_THROUGH_with_PEEK_claims_nothing(self):
         self.stocked(count=10, seen=2)
         self.read(through_seq=5, peek=True)

@@ -117,7 +117,8 @@ class ListenerFollowsMembershipTest(RejoinBase):
         m.poll = lambda channel, entry: self.waiting.pop(channel, None)
         m.wake_header = lambda channel, identity, info: "#" + channel
         m.render_waiting = lambda channel, identity, info, waiting: "x"
-        m.announce = lambda blocks, box=None: self.announced.extend(blocks) or 0
+        m.announce = (lambda blocks, box=None, settle=None:
+                      self.announced.extend(blocks) or 0)
         # A generous heartbeat, so the test proves the REFRESH did it: on the
         # old code nothing happens until the heartbeat, long after the waits
         # below have given up.

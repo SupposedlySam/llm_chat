@@ -133,6 +133,11 @@ class FakeInbox:
                close without reading them. The client's sendall has returned
                by then. What the real host does here is unobserved; this is
                the case "the socket accepts and then closes".
+      "stall"  ACCEPT AND HOLD: as "peek", then keep the connection open, unread,
+               until the case calls `unstall()` (or 10 s pass), then close.
+               A listener posting into it is stuck inside its post, which is
+               where a case kills it: after the hand-over began, before it
+               was confirmed.
     """
 
     def __init__(self, token, mode="read"):
@@ -142,6 +147,7 @@ class FakeInbox:
         self.posts = []        # {"auth": {...}, "user": {...}, "token_ok": bool}
         self.dropped = []      # raw bytes a "peek" inbox closed on unread
         self.probes = 0        # connections that sent nothing
+        self.unstalled = threading.Event()
         self.cond = threading.Condition()
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._sock.bind(self.path)
@@ -161,8 +167,10 @@ class FakeInbox:
     def _serve(self, conn):
         conn.settimeout(5)
         try:
-            if self.mode == "peek":
+            if self.mode in ("peek", "stall"):
                 self._peek(conn)
+                if self.mode == "stall":
+                    self.unstalled.wait(10)
                 return
             raw = b""
             while True:
@@ -235,8 +243,13 @@ class FakeInbox:
                 self.cond.wait(left)
             return list(self.dropped)
 
+    def unstall(self):
+        """A "stall" inbox lets go of the connections it holds."""
+        self.unstalled.set()
+
     def close(self):
         """The session is gone: nothing answers at the path any more."""
+        self.unstalled.set()
         if self._open:
             self._open = False
             self._sock.close()
@@ -523,6 +536,19 @@ class FakeHost:
             except OSError:
                 return False
         return False
+
+    def watchers(self):
+        """The missed-wake watchers (`llm-chat-wake --watch AT`) running for
+        this case, by pid: each one passes `ours` too."""
+        listing = subprocess.run(["ps", "-ax", "-ww", "-o", "pid=,command="],
+                                 capture_output=True, text=True).stdout
+        found = []
+        for line in listing.splitlines():
+            pid, _, command = line.strip().partition(" ")
+            if pid.isdigit() and "llm-chat-wake" in command \
+                    and " --watch " in command and self.ours(int(pid)):
+                found.append(int(pid))
+        return found
 
     def reap(self):
         """End every process this case's hooks left behind, and nothing else."""
