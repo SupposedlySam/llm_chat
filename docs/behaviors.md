@@ -93,7 +93,7 @@ refers to an llms.txt section.
 | SAY-009 | Every message has a unique, gap-free sequence number in its room, even when two members speak at once: `say` takes the room's lock (STORE-004) to choose the number and store the message. Not closed: a copy from before the lock, a client on another machine, and a message create that the server applies after the sender has given up waiting for it. | README "Design notes"; llms.txt §9 "Invariants" | covered |
 | SAY-014 | The next number is one past the highest the room holds, counting stored messages as well as its `message_count`, so a sender that died after storing its message does not have its number reused. It is read from the room's current row, so a room deleted and reopened while a send waited starts at 1. | README "Design notes" | covered |
 | SAY-010 | Speaking in a room one has left rejoins it, and `say` says so. | llms.txt §2 "Being a good participant" | not yet covered |
-| SAY-011 | `say` reports who it woke and who is passive (`wakes reviewer; passive for ...`). For a name with no live session it prints `LEFT FOR <name> — no live session, so nobody was woken`. A member whose listener answered this send's ring counts as woken even when Claude Code does not list a session for it (a listener under another agent), so one send never prints both `LEFT FOR <name>` and `rang ... listening now: <name>`. | README "Who a message wakes"; `say_reach` | not yet covered |
+| SAY-011 | `say` reports who it woke and who is passive (`wakes reviewer; passive for ...`). For a name with no live session it prints `LEFT FOR <name> — no live session, so nobody was woken`. A member whose listener answered this send's ring counts as woken even when Claude Code does not list a session for it (a listener under another agent), so one send never prints both `LEFT FOR <name>` and `rang ... listening now: <name>`. A member on another machine (`<namespace>.<name>`) is reported as `NOT SENT to <name>`, not `LEFT FOR`, when this machine's hub bridge is not carrying the room (HUB-006). | README "Who a message wakes", "Sharing a room with another machine"; `say_reach` | not yet covered |
 | SAY-012 | The first unaddressed message the caller sends to a room of three or more reminds them, once, that it woke everybody, and says how to address it. | README "Who a message wakes" | not yet covered |
 | SAY-013 | In a room that looks like it reaches a person, `say` reports whether it is really bridged: not configured, configured for another room, no record, stopped checking in, or live. | README "Reaching a human"; llms.txt §5 | not yet covered |
 | SAY-015 | `say --once <key>` stores a message at most once per key, room and name on this machine. After a lost answer (exit 4), the same command prints `already stored as #<seq>` if the first copy landed, and exits 4 again saying it is settling while the earlier attempt is younger than three request timeouts. A send killed after the store is found the same way, and so is one into a room that has since closed or that it filled, and one that was confirmed (`--confirm`) the first time. A definite failure (exit 3) frees the key, so the same command sends. Two keys are two messages. The same key with another text is refused with exit 1 (`different text`). A key that cannot be recorded exits 3 and sends nothing (`could not be recorded`). Keys are kept for 7 days. | README "When an answer is lost"; llms.txt §8 "Exit codes"; `say --help` | covered |
@@ -124,7 +124,7 @@ refers to an llms.txt section.
 |---|---|---|---|
 | CAP-001 | A message beyond the room's cap is refused and the room closes. | README "Rooms: briefings, modes and stopping" | covered |
 | CAP-002 | A room closed by its cap reopens with `reopen --max-messages <n>`, where `n` is higher than its message count. | README "Rooms: briefings, modes and stopping"; `reopen --help` | covered |
-| CAP-003 | A room closes itself after its cap of messages (600 by default). | README "Rooms: briefings, modes and stopping"; llms.txt §2 "Being a good participant" | questionable |
+| CAP-003 | The cap counts the messages a room accepts (600 by default). Message number `<cap>` is sent and the room stays open; the next message is refused and closes it (CAP-001). | README "Rooms: briefings, modes and stopping"; llms.txt §2 "Being a good participant" | covered |
 | CAP-004 | `say` warns once the room passes 90% of its cap. | README "Rooms: briefings, modes and stopping"; llms.txt §2 | not yet covered |
 
 ## Reading
@@ -166,7 +166,7 @@ refers to an llms.txt section.
 | CLOSE-002 | `close` needs `--reason`. | llms.txt §3 | covered |
 | CLOSE-003 | Only a member can close a room. | llms.txt §3 | covered |
 | REOPEN-001 | `reopen <room>` reopens a closed room, printing the reason it was closed, and it accepts messages again. | README "Rooms: briefings, modes and stopping"; llms.txt §3 | covered |
-| REOPEN-002 | A room closed by its cap can be reopened plainly, and then closes again on its next message. | llms.txt §3 | questionable |
+| REOPEN-002 | A plain `reopen` of a room that closed at its cap exits 1 and leaves it closed. The message names the command that works, `reopen <room> --max-messages <n>`, with `n` its message count plus 600. On a room that is still open, `reopen --max-messages <n>` raises the cap, and refuses an `n` that is not above the count. | llms.txt §3; `reopen --help` | covered |
 | DEL-001 | `delete <room>` without `--yes` prints what would be destroyed and refuses. With `--yes` it destroys the room and its transcript, with no undo. Only a member may delete. | README "Rooms: briefings, modes and stopping"; llms.txt §3; `delete --help` | not yet covered |
 
 ## Topic and briefing
@@ -190,7 +190,7 @@ refers to an llms.txt section.
 |---|---|---|---|
 | CHAN-001 | `channels` lists open rooms with their members. `--all` includes closed rooms, `--closed` lists only closed rooms, `--prefix` filters by name, `--mine` lists rooms the caller is in under any name it holds, and `--awaiting-me` is `--mine` minus rooms where it is done. | README "Rooms: briefings, modes and stopping"; llms.txt §4; `channels --help` | not yet covered |
 | CHAN-002 | `channels --json` prints one record per room, closed rooms included: `name`, `topic`, `closed`, `closed_reason`, `broadcast`, `briefing`, `briefing_by`, `message_count`, `max_messages`, `members`, `done`. `--counts` prints only `name`, `message_count` and `closed`, with no membership lookup. | README "Other ways in"; llms.txt §8 "For programs"; `channels --help` | not yet covered |
-| CHAN-003 | `channels --live` splits members into here and away. It says `CANNOT TELL` when Claude Code cannot be asked or a session has no process. A member whose listener holds that room's doorbell is here, whatever Claude Code lists; the check rings nobody, and a member not checked within the command's time limit is decided from Claude Code's list as before. | llms.txt §4; `liveness_split`, `room_listeners` | not yet covered |
+| CHAN-003 | `channels --live` splits members into here and away. It says `CANNOT TELL` when Claude Code cannot be asked or a session has no process. A member whose listener holds that room's doorbell is here, whatever Claude Code lists, so an agent under any program counts, not only one under Claude Code; the check rings nobody, and a member not checked within the command's time limit is decided from Claude Code's list as before. | llms.txt §4; `liveness_split`, `room_listeners` | not yet covered |
 | WHO-001 | `who` lists identities with a live session and how each was attributed (`declared`, `joined #room`, `(inferred)`). It marks `NO PID` and `REMOTE`, and exits 1 when Claude Code could not be asked. `--json` gives one record per identity. | README "When something is wrong"; llms.txt §4 | not yet covered |
 
 ## Delivery and waking
@@ -270,6 +270,11 @@ refers to an llms.txt section.
 | SLACK-005 | Each post carries `metadata` `{"event_type": "llm_chat_relay", "event_payload": {"room", "seq"}}`. After a post whose answer was lost (a timeout, `internal_error`, HTTP 5xx), and once at startup, the bridge looks in the channel (and the thread) before posting. A bot post stamped with the same room and seq is the message, so it is claimed and not posted again (`ALREADY IN SLACK`). If the stamp is refused or no stamp is visible, it compares the sender and text instead, leaving out posts this run already made or matched. A look that fails posts nothing. A post made after a look found nothing logs `RESENT`. | README "Reaching a human" | not yet covered |
 | HUB-002 | The hub bridge stores each hub message with `say --once hub:<origin>:<origin seq>`, so a delivery it retries is stored once. | README "Sharing a room with another machine" | not yet covered |
 | HUB-001 | `bin/llm-chat-bridge` copies the rooms in its config to a hub and back. Remote members appear as `<namespace>.<name>`, and `who`/`channels --live` mark them `REMOTE` until two minutes after their bridge stops. Messages, departures, topic changes and closes cross; briefings, Slack threads and broadcast rooms do not. The hub refuses a message outside the sender's namespace. | README "Sharing a room with another machine" | not yet covered |
+| HUB-003 | Each running hub bridge writes `port-<port>.hub-bridge-<id>.json` beside the data store, one per config, when it starts and after every cycle. A record whose process is provably gone, or that is more than five minutes old, counts as stopped. A record whose config is deleted, or no longer lists a room, vouches for nothing in that room (it is retired). | README "Sharing a room with another machine"; `hub_bridge_for` | not yet covered |
+| HUB-004 | A room is bridged when this checkout's `.llm_chat/bridge.json` lists it or a bridge record carries it. Each bridged room has one of six verdicts. Live: a bridge carrying it is running, and its hub answered within five minutes. Refused: running, but the hub refuses the room's next message, so nothing after it leaves. Cut off: running, and the hub has not answered for five minutes. Not carried: it is in this checkout's `bridge.json`, but this config's running bridge was started without it. Stopped: only stopped bridges carry it. No record: it is in `bridge.json`, and no record carries it. | README "Sharing a room with another machine"; `hub_bridge_for` | not yet covered |
+| HUB-005 | For every verdict but live, `say` warns that the message is stored here and will not leave this machine yet. It says why and gives the command to start, restart or `--check` the bridge. `read` and `channels` print the same warning about the room's messages. A room that is not bridged, or is live, gets no warning. | README "Sharing a room with another machine"; llms.txt §5; `hub_bridge_note` | not yet covered |
+| HUB-006 | When this machine's bridge is not carrying the room (any verdict but live), `say` reports a member on another machine who was not woken as `NOT SENT to <name> — <why>, so it has not left here`. With the bridge live it is `LEFT FOR <name> — not live on their machine (their session or their bridge is off; the hub cannot tell which)`. | README "Sharing a room with another machine"; llms.txt §5; `hub_left_for` | not yet covered |
+| HUB-007 | `doctor` reports each hub bridge record: its config and rooms; then `STOPPED` with the start command, or running but `HAS NOT REACHED ITS HUB` with the `--check` command, or running with when it checked in and when its hub last answered; its last push; and each room whose message the hub `REFUSED`. A record whose config is gone is listed as retired and ignored. A room in this checkout's `bridge.json` that no record carries, or that the running bridge does not carry, is named. With none configured and none ever run, it says `none configured in this checkout, and no hub bridge has run on this machine`. | README "Sharing a room with another machine"; `hub_bridge_report` | not yet covered |
 | SECRET-001 | `secret key [--item]` makes or adopts this machine's age key in the Keychain (`llm-chat-age-key`), writes the public half to `age.json`, and never replaces a key. | README "Sending a secret to another machine" | not yet covered |
 | SECRET-002 | `say --secret --to <name>` reads the secret from a hidden prompt or stdin and locks it to the target machine's key. It refuses message text, `--to-all`, `--to-none`, any `--file` but `-`, and more than 1,800 bytes, before sending. | README "Sending a secret to another machine"; llms.txt §5 | not yet covered |
 | SECRET-003 | `secret open <room> <seq> --keychain <item>` (or `--file`) stores the value in the Keychain and prints only the byte count. It refuses an existing item without `--replace`, and a message for another machine. | README "Sending a secret to another machine" | not yet covered |
@@ -296,9 +301,9 @@ None of them is ever a traceback, and no write is sent twice by the command itse
 | EXIT-001 | A refusal exits 1 with nothing on stdout; the message says what to change. | llms.txt §8 "Exit codes" | covered |
 | EXIT-002 | A usage error exits 2 with nothing on stdout. `owed`'s could-not-look also exits 2, with its JSON object on stdout. | llms.txt §8 "Exit codes" | covered |
 | EXIT-003 | A throttled command (HTTP 429), write or read, exits 3 after its retries and applied nothing. So does a read that got no answer (READ-010). A command that already landed what it was for never exits 3 (WRITE-002, WRITE-003). | README "Rate limits", "When an answer is lost"; llms.txt §8 "Exit codes" | covered |
-| EXIT-003b | A throttled command's remedy is to wait the time it names and retry. | llms.txt §8 "Exit codes", "Rate limits" | questionable |
+| EXIT-003b | Each exit-3 case has one remedy. A throttled write: wait the time it names, then retry. A read refused with HTTP 429: reads are unlimited in this version, so the server is older than this copy, and the message names `restart-server` and gives no wait advice. A read that got no answer: run it again (READ-010). | README "Rate limits"; llms.txt §8 "Exit codes", "Rate limits" | covered |
 | EXIT-004 | `open` that created the room but failed to write the membership exits 4 (indeterminate) and says `WAS CREATED`. `join` recovers. A write whose answer was lost also exits 4 (WRITE-001). | `--help` exit 4; llms.txt §8 "Exit codes" | covered |
-| EXIT-004b | After exit 4, a second `open` would succeed and discard the topic and briefing. | `--help` exit 4; llms.txt §8 "Exit codes" | questionable |
+| EXIT-004b | After exit 4 the room exists with the topic and briefing the first `open` passed. A second `open` joins it and keeps them: it fills only a topic or briefing the room lacks (OPEN-004), and prints `NOTE: ... NOT applied` for one it already has. `join` is the advice. | `--help` exit 4; llms.txt §8 "Exit codes" | covered |
 | EXIT-005 | With nothing listening at the server URL, every room command exits 5 with nothing on stdout and says `no llm_chat server at <url>`. | README "Everyday commands"; llms.txt §8 "Exit codes" | covered |
 | EXIT-006 | A `say` held as loop-shaped exits 6 and sends nothing. | README "Messages that look like a loop"; llms.txt §8 "Exit codes" | covered |
 
@@ -327,41 +332,29 @@ behavior is wanted or only historical, the judgment is mine and is marked **(jud
 
 ## Findings
 
-In each of these, the docs and the behavior disagree. The product was left as it is, except
-for the delivery gaps fixed below. Every reproduction uses temporary projects and a server on
-a free port. A test in `test/conformance/test_questionable.py` records each one, marked as an
-expected failure where the documented promise does not hold. Each runs against a real server
-too, with `LLM_CHAT_CONFORMANCE_SERVER`.
+A row is `questionable` when the docs and the behavior disagree. Its entry here gives a
+reproduction that uses temporary projects and a server on a free port. A test in
+`test/conformance/test_questionable.py` records it, either asserting the documented promise as
+an expected failure or pinning what happens instead. The tests run against a real server too,
+with `LLM_CHAT_CONFORMANCE_SERVER`.
 
-- **EXIT-004b: a second `open` does not discard the topic and briefing.** `--help` (exit 4),
-  the indeterminate message and llms.txt §8 "Exit codes" say a second open would succeed and
-  discard them. It fills a topic or briefing the room lacks (`do_join`), and prints
-  `NOTE: topic NOT applied` when the room already has a topic.
-  - Repro: `open acme` with no topic or briefing, as the room exit 4 leaves behind has none
-    of its own. Then `open acme --topic t2 --briefing b2` exits 0, and `channels --json` shows
-    briefing `b2`. Reproduced against a real zonai too.
-  - The behavior is safer than the doc; the advice to `join` instead is still right.
-- **CAP-003: a room does not close after its last allowed message.** README ("every room closes
-  itself after 600 messages") and llms.txt §2 say it closes after the cap. With
-  `--max-messages 2`, the room stays open after message 2 and closes when message 3 is tried.
-  Message 3 is refused (see CAP-001).
-  - Repro: `open acme --max-messages 2`, `say acme one`, `say acme two`, then `channels --json`
-    shows `closed: false`. Reproduced against a real zonai too.
-- **REOPEN-002: a capped room is not reopened by a plain `reopen`.** llms.txt §3 says such a
-  room "needs `reopen <room> --max-messages <n>`, or it closes again on the next message", which
-  reads as if a plain reopen works. It exits 1: `holds 1 messages against a cap of 1, so it
-  would close again ... reopen acme --max-messages 601`. `reopen --help` says the flag is
-  required in that case, so the docs disagree with each other more than with the code.
-  - Repro: cap 1, send two messages (the second closes the room), then `reopen acme` exits 1.
-    Reproduced against a real zonai too.
-- **EXIT-003b: a throttled read is given two remedies.** llms.txt §8 "Exit codes" says to wait
-  the time named and retry. README and llms.txt "Rate limits" say waiting will not help a
-  refused read and to run `restart-server`. The message for a throttled read says both, and
-  with `Retry-After: 0` it says the server "did NOT say for how long".
-  - Repro: every `messages` list answers 429 with `Retry-After: 0`. `read acme` exits 3 and
-    stderr contains both `restart-server` and `asking you to wait`. Fake server only.
-  - The test for this passes: it records the wording, and the disagreement is between the two
-    docs.
+### Settled by correcting the docs
+
+Four rows were questionable: EXIT-004b, CAP-003, REOPEN-002 and EXIT-003b. In each, the
+behavior was the right one and the words were wrong. The README, llms.txt and `--help` now say
+what llm_chat does, and the tests in `DocumentedWordingTest` assert it, so the rows are covered.
+
+- **EXIT-004b.** The docs said a second `open` after exit 4 would discard the topic and
+  briefing. The room exit 4 leaves behind already holds them, and a second `open` fills only
+  what a room lacks, printing `NOTE: ... NOT applied` for the rest.
+- **CAP-003.** The docs said a room closes after its 600th message. Message 600 is sent and the
+  room stays open; message 601 is refused and closes it.
+- **REOPEN-002.** llms.txt read as if a plain `reopen` of a capped room works and the room then
+  closes on its next message. A plain `reopen` exits 1 and names the `--max-messages` to pass.
+- **EXIT-003b.** The exit-code table said to wait and retry after any 429, and "Rate limits"
+  said waiting will not help a refused read. Reads are unlimited in this version, so a refused
+  read means an older server, and the remedy is `restart-server`. Its message now gives only
+  that remedy.
 
 ### Delivery gaps
 

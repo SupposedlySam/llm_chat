@@ -105,8 +105,8 @@ class RoomTest(unittest.TestCase):
 
         False in the direction that stops somebody acting — a reader who
         believes the first sentence re-opens the room, which the second
-        forbids because a second open silently discards their topic and
-        briefing.
+        forbids because a second open keeps what the room has and passes over
+        their corrected topic and briefing.
 
         lamp-owner's tell from #learnings: a clause in the present indicative
         about something other than the failure itself is a claim needing the
@@ -122,8 +122,8 @@ class RoomTest(unittest.TestCase):
 
     def test_the_partial_failure_names_JOIN_not_open_as_the_recovery(self):
         """The whole cost of this bug: the reasonable recovery is to open it
-        again, which succeeds and silently discards the corrected house
-        rules. So the refusal has to send you somewhere else."""
+        again, which succeeds and keeps the room's own rules over the corrected
+        ones. So the refusal has to send you somewhere else."""
         self.fail_after_channel()
         with self.assertRaises(SystemExit) as caught:
             self.quiet(cli.do_join, "http://127.0.0.1:1", "half", "me", None,
@@ -140,7 +140,7 @@ class RoomTest(unittest.TestCase):
         A third class changes the answer rather than the reasoning. Throttled
         tells a caller to retry the same command, and here retrying is the
         WRONG move — the room now exists, and a second `open` succeeds while
-        silently discarding the topic and briefing, which is the whole defect
+        keeping the topic and briefing the room has, which is the whole defect
         the surrounding tests were written for. Once a write has landed,
         whether to wait has stopped being the useful half of the truth.
 

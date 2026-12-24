@@ -399,7 +399,7 @@ class CallTest(unittest.TestCase):
         `open` is two writes, so a failure between them leaves a room that
         exists with nobody in it. Reporting that as a throttle tells the
         caller to retry the same command — and a second `open` SUCCEEDS while
-        silently discarding the topic and briefing, so obeying that advice is
+        keeping the topic and briefing the room has, so obeying that advice is
         how you lose them.
         """
         real = cli.main

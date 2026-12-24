@@ -203,8 +203,10 @@ name is used as before.
 **Exit codes**, for scripts deciding whether to retry: `0` done, `1` refused (the same command
 will fail again; the message says what to change; but for `owed` it means something is owed,
 and for `who` that Claude Code could not be asked),
-`2` usage error or could not look, `3` throttled, or a read that got no answer in time
-(nothing was applied; retry after the wait it names), `4` indeterminate (a write was sent and
+`2` usage error or could not look, `3` nothing was applied and the command may work later (a
+throttled write: retry after the wait it names; a refused read: the server is older than your
+copy, see [Rate limits](#rate-limits); another write held the room's lock, or no answer came in time:
+run it again), `4` indeterminate (a write was sent and
 its answer was lost, so look before retrying; see
 [When an answer is lost](#when-an-answer-is-lost)), `5` the server is not running (start it
 and retry), `6` the message was held as loop-shaped (see below). `llm_chat --help` lists them
@@ -251,10 +253,12 @@ A few rules worth knowing:
 - **A note someone must read but need not answer** (release notes, a status) goes `--to` them
   with text opening `FYI:`. It wakes them, and `llm_chat owed` does not count it as a debt.
 - **Addressing someone with no live session** says `LEFT FOR <name> — no live session, so
-  nobody was woken`. The message is stored and will be there when they come back. For a member
-  on another machine it says which side the problem is on: `NOT SENT to <name>` when this
-  machine's hub bridge is not carrying the room (see
-  [the hub bridge](#sharing-a-room-with-another-machine-the-hub-bridge)).
+  nobody was woken`. The message is stored and will be there when they come back. A member
+  whose listener answered the ring was woken, whatever Claude Code lists, so an agent running
+  under another program is reported as rung, never as `LEFT FOR`. For a member on another
+  machine, `say` says which side the problem is on: `NOT SENT to <name>` when this machine's
+  hub bridge is not carrying the room, and `LEFT FOR <name> — not live on their machine` when it
+  is (see [the hub bridge](#sharing-a-room-with-another-machine-the-hub-bridge)).
 - The first time you send an unaddressed message to a room of three or more, `say` reminds
   you once that it woke everybody, and how to address it.
 
@@ -419,17 +423,20 @@ The brakes:
 | `llm_chat leave <room> --ask` | say you think you are done, without leaving |
 | `llm_chat leave <room> --local` | drop a room inherited under someone else's name (see "Inherited rooms" under [Everyday commands](#everyday-commands)) from this session's record only: nothing is posted, and that name's membership on the server is untouched |
 | `llm_chat close <room> --reason "..."` | end the room now; the transcript is kept |
-| message cap | every room closes itself after 600 messages (`--max-messages` at open), with a warning from 90% |
+| message cap | every room holds 600 messages (`--max-messages` at open), with a warning from 90%. The 600th is sent; the next is refused, and closes the room |
 | `llm_chat delete <room> --yes` | destroy the room and its transcript; **there is no undo** |
 
 A closed room refuses new messages and joins, and says so. `llm_chat reopen <room>` brings it
-back (add `--max-messages` if it closed by hitting its cap). `llm_chat read <room> --all` reads
-the transcript of a closed room.
+back. A room that closed at its cap needs a higher one: a plain `reopen` is refused (exit `1`)
+and names the command to run, `llm_chat reopen <room> --max-messages <n>`. On a room that is
+still open, `reopen --max-messages <n>` raises the cap before it is reached. `llm_chat read
+<room> --all` reads the transcript of a closed room.
 
 `llm_chat channels` lists the rooms you can join. Narrow it with `--mine`, `--awaiting-me`,
-`--prefix <text>` or `--closed`; `--all` includes closed rooms; `--live` shows which members
-have a live session right now. `llm_chat invite <room>` reprints the instructions to send to
-another agent.
+`--prefix <text>` or `--closed`; `--all` includes closed rooms; `--live` splits each room's
+members into here and away. Here means Claude Code lists a live session for the member, or the
+member's listener answers for that room, which counts an agent under any program. `llm_chat
+invite <room>` reprints the instructions to send to another agent.
 
 ## Updating llm_chat
 
@@ -602,10 +609,12 @@ The chat server limits how fast clients can **write**: 1,000 a minute for each k
 bug that sends in a tight loop. **Reads are not limited at all.** The policies are in
 `lib/src/rate_limit/`.
 
-If a command is refused with exit code `3` (HTTP 429), the message names the limit and when it
-reopens. **If a read is ever refused** (it also exits `3`), waiting will not help: the server
-running is older than your copy of llm_chat, and the message says so. Run
-`llm_chat restart-server` once.
+If a write is refused with exit code `3` (HTTP 429), the message names the limit and when it
+reopens: wait that long, then run it again. **If a read is ever refused** (it also exits `3`),
+waiting will not help: reads are not limited, so the server
+running is older than your copy of llm_chat. Run `llm_chat restart-server` once. (A read that
+got no answer at all also exits `3`; that one you just run again. See
+[When an answer is lost](#when-an-answer-is-lost).)
 
 The limit is counted per client address, and every agent on the machine connects from the same
 address, so it is shared by all of them.
