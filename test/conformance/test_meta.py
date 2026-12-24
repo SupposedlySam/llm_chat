@@ -34,9 +34,11 @@ ALLOWED_LITERALS = {("harness.py", "DEFAULT_EXE"),
 # The modules that may start a process: the harness, through exe(); the fake
 # host, which runs the hook commands `setup` registered and ends the listeners
 # they leave (only ones it proves it started); the MCP client, which runs the
-# executable's sibling server; and this checker, which runs
+# executable's sibling server; the bridge runner, which starts and stops the
+# executable's two bridge siblings under a leash and runs their CLI calls from
+# a copy; and this checker, which runs
 # the harness itself (never the executable) to test the setting.
-PROCESS_OK = {"harness.py", "host.py", "mcp.py", "test_meta.py"}
+PROCESS_OK = {"harness.py", "host.py", "mcp.py", "bridges.py", "test_meta.py"}
 # A delivery test finds the hooks by the event `setup` registered them for,
 # never by the name of the script: these names may appear in no test file.
 HOOK_SCRIPTS = ("llm-chat-deliver", "llm-chat-wake")
@@ -303,6 +305,41 @@ class SettingTest(unittest.TestCase):
             text=True, timeout=30)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("judging /nowhere/llm_chat-x", done.stdout)
+
+
+def leash_case():
+    from .bridges import BridgeCase, group_alive, wait_until
+
+    class LeashTest(BridgeCase):
+        """A bridge's whole process group ends with the pipe that leashes it:
+        closed by teardown, or closed by the kernel when the runner dies."""
+
+        def started(self, held=False):
+            fake = self.slack()
+            self.human_room(fake)
+            if held:
+                return self.a.start_held("llm-chat-slack", agent="bob")
+            leash = self.start_slack()
+            self.assertTrue(group_alive(leash.pgid))
+            return leash
+
+        def test_closing_the_pipe_ends_the_bridges_group(self):
+            leash = self.started()
+            self.assertTrue(leash.release(),
+                            "the group outlived its closed pipe")
+            self.assertFalse(group_alive(leash.pgid))
+
+        def test_a_runner_killed_outright_takes_the_bridge_with_it(self):
+            runner, pgid = self.started(held=True)
+            self.assertTrue(group_alive(pgid))
+            runner.kill()
+            wait_until(lambda: not group_alive(pgid),
+                       what="the bridge's group to end with its runner")
+
+    return LeashTest
+
+
+LeashTest = leash_case()
 
 
 if __name__ == "__main__":

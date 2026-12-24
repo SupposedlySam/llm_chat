@@ -20,7 +20,16 @@ codes 3 and 4 can be produced on demand, which a real server cannot do.
 
 `LLM_CHAT_CONFORMANCE_SERVER=<url>` runs the non-fault cases against a real
 server instead. Port 7717 is refused, so the live server is never touched.
+
+THE COPY. A program may keep state beside itself (this one keeps it in its
+checkout's `.llm_chat/`). So the executable is never run where it lies: each
+test process runs a copy of it, and a case that runs a long-lived bridge runs
+its own copy. What is copied is the executable's directory whole, and beside it
+the small, visible files and folders of the directory above (an install script,
+templates), never hidden ones, so nothing the real checkout keeps is read or
+written. A directory too big to be a program's own is refused, by name.
 """
+import atexit
 import functools
 import json
 import os
@@ -56,6 +65,82 @@ AS_COMMANDS = {"open", "join", "setup", "say", "mode", "pending", "read",
 def exe():
     """The executable under judgement, from the one setting."""
     return os.environ.get(EXE_SETTING) or DEFAULT_EXE
+
+
+# What a program's own directory may hold before copying it is refused, and the
+# most a file or folder beside it may hold and still be copied with it.
+COPY_MAX_FILES = 400
+COPY_MAX_BYTES = 16 * 2 ** 20
+SIBLING_MAX_BYTES = 2 ** 20
+_SKIP = shutil.ignore_patterns("__pycache__")
+_copies = {}
+_copy_lock = threading.Lock()
+
+
+class CopyRefused(Exception):
+    pass
+
+
+def _size(path, max_files, max_bytes):
+    """(files, bytes) under `path`, or None once either passes its limit."""
+    files = total = 0
+    for top, dirs, names in os.walk(path):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        for name in names:
+            full = os.path.join(top, name)
+            if os.path.islink(full):
+                continue
+            files += 1
+            total += os.path.getsize(full)
+            if files > max_files or total > max_bytes:
+                return None
+    return files, total
+
+
+def copy_program(into):
+    """Copy the executable under judgement into `into`; the copy's path.
+
+    The executable's directory is copied whole; of the directory above, each
+    visible file or folder under SIBLING_MAX_BYTES comes too. Raises
+    CopyRefused, naming the fix, for a directory too big to be its own."""
+    source = os.path.abspath(exe())
+    home = os.path.dirname(source)
+    if _size(home, COPY_MAX_FILES, COPY_MAX_BYTES) is None:
+        raise CopyRefused(
+            "refusing to copy %s to run %s: it holds more than %d files or "
+            "%d MB, so it is not the program's own directory. Every case runs "
+            "a copy, so the program's state never lands beside the real one. "
+            "Point %s at an executable in a directory of its own (a wrapper "
+            "script alone in an empty directory will do)."
+            % (home, os.path.basename(source), COPY_MAX_FILES,
+               COPY_MAX_BYTES // 2 ** 20, EXE_SETTING))
+    above = os.path.dirname(home)
+    root = os.path.join(into, "checkout")
+    os.makedirs(root)
+    for name in sorted(os.listdir(above)):
+        path = os.path.join(above, name)
+        if name.startswith(".") or path == home or os.path.islink(path):
+            continue
+        if os.path.isfile(path):
+            if os.path.getsize(path) <= SIBLING_MAX_BYTES:
+                shutil.copy2(path, os.path.join(root, name))
+        elif os.path.isdir(path):
+            if _size(path, COPY_MAX_FILES, SIBLING_MAX_BYTES) is not None:
+                shutil.copytree(path, os.path.join(root, name), ignore=_SKIP)
+    target = os.path.join(root, os.path.basename(home))
+    shutil.copytree(home, target, ignore=_SKIP)
+    return os.path.join(target, os.path.basename(source))
+
+
+def program():
+    """This test process's copy of the executable, made on first use."""
+    with _copy_lock:
+        made = _copies.get(os.getpid())
+        if made is None:
+            into = tempfile.mkdtemp(prefix="llm_chat-program-")
+            atexit.register(shutil.rmtree, into, True)
+            made = _copies[os.getpid()] = copy_program(into)
+        return made
 
 
 def parsed(text):
@@ -146,13 +231,15 @@ class FakeZonai:
         self.url = None
 
     # lifecycle
-    def start(self):
+    def start(self, port=0):
+        """Listen on a free port, or on `port` again after stop(): the same
+        server, store and all, come back where its clients look for it."""
         handler = _handler_for(self)
         try:
-            server = _V6Server(("::1", 0), handler)
+            server = _V6Server(("::1", port), handler)
             host = "localhost"
         except OSError:
-            server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            server = ThreadingHTTPServer(("127.0.0.1", port), handler)
             host = "127.0.0.1"
         server.daemon_threads = True
         self._server = server
@@ -491,6 +578,10 @@ class Case(unittest.TestCase):
         path = exe()
         if not (os.path.isfile(path) and os.access(path, os.X_OK)):
             self.fail("%s=%s is not an executable file" % (EXE_SETTING, path))
+        try:
+            self.program = program()
+        except CopyRefused as e:
+            self.fail(str(e))
         self.sandbox = tempfile.mkdtemp(prefix="llm_chat-conf-",
                                         dir=self.sandbox_parent)
         self.addCleanup(shutil.rmtree, self.sandbox, True)
@@ -574,7 +665,7 @@ class Case(unittest.TestCase):
         args = list(args)
         if agent and "--as" not in args and args and args[0] in AS_COMMANDS:
             args += ["--as", agent]
-        return [exe(), "--server", server or self.url] + args
+        return [self.program, "--server", server or self.url] + args
 
     def started(self, *args, agent="acme", env=None, piped=False):
         """The executable as a running process, for a case that kills it or
@@ -641,7 +732,7 @@ class Case(unittest.TestCase):
 def describe():
     """One line naming what this run judges, for a red run's reader."""
     where = os.environ.get(SERVER_SETTING) or "a fake zonai on a free port"
-    return "conformance: judging %s against %s" % (exe(), where)
+    return "conformance: judging %s (run from a copy) against %s" % (exe(), where)
 
 
 if __name__ == "__main__":
