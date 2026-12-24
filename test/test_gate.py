@@ -296,7 +296,10 @@ class RepoDamageTest(unittest.TestCase):
         that escaped into a session's `joined.json` is the escape this guard
         has actually caught, and excusing the directory would lose it."""
         session = os.path.join(".llm_chat", "sessions", "gate0001")
-        self.assertTrue(gate.unguarded(os.path.join(session, "wake.alive")))
+        for live in ("wake.alive", "tool.ran", "handover.lock", "handed.json",
+                     "unpeeked.json", "read.lock"):
+            with self.subTest(live=live):
+                self.assertTrue(gate.unguarded(os.path.join(session, live)))
         for relative in (os.path.join(session, "joined.json"),
                          os.path.join(session, "identity.json"),
                          os.path.join(session, "deeper", "wake.alive")):

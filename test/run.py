@@ -314,7 +314,12 @@ UNGUARDED = (os.path.join(".llm_chat", "probe"),
 # listener's heartbeat, not a test. Excluded by NAME INSIDE a session
 # directory, never by the directory: `sessions/` stays guarded for the reason
 # given above, so a test that escaped into `joined.json` is still caught.
-UNGUARDED_IN_SESSION = ("wake.",)
+#
+# AND WHAT THE DELIVERY HOOK WRITES THERE, on any tool call this session makes
+# while the suite runs: 3,190 tests passed and the gate said FAILED, because
+# the agent waiting for it had run a tool (2026-12-24).
+UNGUARDED_IN_SESSION = ("wake.", "tool.ran", "handover.lock", "handed.json",
+                        "unpeeked.json", "read.lock")
 
 
 def unguarded(relative):

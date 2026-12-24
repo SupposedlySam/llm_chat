@@ -33,9 +33,10 @@ ALLOWED_LITERALS = {("harness.py", "DEFAULT_EXE"),
                     ("test_meta.py", "IMPLEMENTATION")}
 # The modules that may start a process: the harness, through exe(); the fake
 # host, which runs the hook commands `setup` registered and ends the listeners
-# they leave (only ones it proves it started); and this checker, which runs
+# they leave (only ones it proves it started); the MCP client, which runs the
+# executable's sibling server; and this checker, which runs
 # the harness itself (never the executable) to test the setting.
-PROCESS_OK = {"harness.py", "host.py", "test_meta.py"}
+PROCESS_OK = {"harness.py", "host.py", "mcp.py", "test_meta.py"}
 # A delivery test finds the hooks by the event `setup` registered them for,
 # never by the name of the script: these names may appear in no test file.
 HOOK_SCRIPTS = ("llm-chat-deliver", "llm-chat-wake")

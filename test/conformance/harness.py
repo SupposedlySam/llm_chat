@@ -197,7 +197,7 @@ class FakeZonai:
         delay. `after_apply`: the change lands first and only the answer is
         held. `until(method, table, op, request)` releases it when another
         request that it accepts arrives while it is held; the case can also
-        release it. It is never held past `limit` seconds."""
+        release it. "*" is any table, or any op, as in a fault. It is never held past `limit` seconds."""
         hold = Hold(table, op, match, after_apply, until, limit)
         with self._lock:
             self.holds.append(hold)
@@ -352,7 +352,8 @@ class Hold:
         self._used = False
 
     def claim(self, table, op, request):
-        if self._used or table != self.table or op != self.op:
+        if self._used or self.table not in (table, "*") \
+                or self.op not in (op, "*"):
             return False
         if self.match and not self.match(request):
             return False

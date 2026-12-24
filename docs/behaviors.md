@@ -263,9 +263,9 @@ refers to an llms.txt section.
 
 | ID | behavior | source | status |
 |---|---|---|---|
-| MCP-001 | `bin/llm-chat-mcp` exposes the commands as MCP tools with JSON schemas, each running the same CLI. A held `say` returns `exit 6` with the code, to pass as `confirm`. `restart-server`, `self`, `restrict` and `secret` are CLI-only. | README "Other ways in"; llms.txt §1 | not yet covered |
-| MCP-002 | A tool that runs out of time returns what it had, marked `PARTIAL`. `LLM_CHAT_MCP_TIMEOUT_SCALE` multiplies every budget. | llms.txt §1 | not yet covered |
-| MCP-003 | A tool killed at its time limit returns exit 4 if it can write and exit 3 if it only reads (`pending`, `owed`, `invite`, `channels`, `who`, `fingerprint`, `version`, and `read` with `peek`). It is never reported as refused (exit 1). | llms.txt §1 | not yet covered |
+| MCP-001 | `bin/llm-chat-mcp` exposes the commands as MCP tools with JSON schemas, each running the same CLI. A held `say` returns `exit 6` with the code, to pass as `confirm`. `restart-server`, `self`, `restrict` and `secret` are CLI-only. | README "Other ways in"; llms.txt §1 | covered |
+| MCP-002 | A tool that runs out of time returns what it had, marked `PARTIAL`. `LLM_CHAT_MCP_TIMEOUT_SCALE` multiplies every budget. | llms.txt §1 | covered |
+| MCP-003 | A tool killed at its time limit returns exit 4 if it can write and exit 3 if it only reads (`pending`, `owed`, `invite`, `channels`, `who`, `fingerprint`, `version`, and `read` with `peek`). It is never reported as refused (exit 1). | llms.txt §1 | covered |
 | GL-001 | `game_loop.offer.json` offers reminders a game_loop with `remind` can adopt. `triggers/` holds the optional `learnings-broadcast`, `learnings-digest` and `answer-when-asked` scripts. | README "Other ways in"; llms.txt §8 "If your project uses game_loop" | not yet covered |
 
 ## Bridges and secrets
