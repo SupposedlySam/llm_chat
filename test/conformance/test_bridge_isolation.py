@@ -4,8 +4,8 @@ Each bridge is judged from what the fakes received: the Slack bridge's calls
 all carry the bot token from the copy's slack.json (the fake answers any other
 token `invalid_auth`), and the hub bridge's calls all carry the secret the
 `security` stub prints (the fake hub refuses any other). The CLI they run
-reaches the case's server and store. And this checkout's own `.llm_chat/`
-holds no bridge file before or after.
+reaches the case's server and store. And nothing of the case reaches this
+checkout's own `.llm_chat/`, where a real bridge may be running meanwhile.
 
 The leash itself (a bridge's group dies with its runner) is proved with the
 suite's own rules, in test_meta.py.
@@ -21,18 +21,30 @@ OWN_STATE = os.path.join(ROOT, ".llm_chat")
 
 
 def own_bridge_files():
-    """{name: (size, mtime)} of every file in this checkout's own `.llm_chat/`
+    """{name: contents} of every file in this checkout's own `.llm_chat/`
     that a bridge or its CLI calls could write."""
-    try:
-        names = os.listdir(OWN_STATE)
-    except FileNotFoundError:
-        return {}
     found = {}
-    for name in names:
-        if "slack" in name or "bridge" in name:
-            st = os.stat(os.path.join(OWN_STATE, name))
-            found[name] = (st.st_size, st.st_mtime_ns)
+    for name in os.listdir(OWN_STATE) if os.path.isdir(OWN_STATE) else ():
+        # `.tmp.<pid>` is a real bridge in the middle of replacing a file.
+        if ("slack" in name or "bridge" in name) and ".tmp." not in name:
+            try:
+                with open(os.path.join(OWN_STATE, name), "rb") as f:
+                    found[name] = f.read()
+            except (IsADirectoryError, FileNotFoundError):
+                found[name] = b""
     return found
+
+
+def strays(before, after, marks):
+    """The files that appeared, or changed to name something of the case.
+
+    A CHANGE ALONE PROVES NOTHING. A real bridge running from this checkout
+    saves its marks every few seconds, and the suite failed on that. Each
+    file a bridge keeps its place in names the room it is for."""
+    return sorted(
+        name for name, held in after.items()
+        if name not in before
+        or held != before[name] and any(m.encode() in held for m in marks))
 
 
 class IsolationTest(HubCase):
@@ -40,7 +52,8 @@ class IsolationTest(HubCase):
         super().setUp()
         before = own_bridge_files()
         self.addCleanup(lambda: self.assertEqual(
-            own_bridge_files(), before,
+            strays(before, own_bridge_files(),
+                   (HUB_ROOM, "acme_human", self.a.checkout)), [],
             "a bridge wrote into this checkout's own .llm_chat/"))
 
     @proves("SLACK-001")

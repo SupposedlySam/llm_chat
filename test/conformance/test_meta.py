@@ -342,5 +342,22 @@ def leash_case():
 LeashTest = leash_case()
 
 
+class StrayTest(unittest.TestCase):
+    """What `test_bridge_isolation` calls a write into this checkout."""
+
+    def test_a_real_bridge_saving_its_own_marks_is_not_a_stray(self):
+        from .test_bridge_isolation import strays
+        before = {"bridge-state.json": b'{"ops": {"up": 1}}'}
+        for after, found in (
+                ({"bridge-state.json": b'{"ops": {"up": 2}}'}, []),
+                ({"bridge-state.json": b'{"acme-desk": {"up": 2}}'},
+                 ["bridge-state.json"]),
+                (dict(before, **{"slack-claimed.json": b"{}"}),
+                 ["slack-claimed.json"])):
+            with self.subTest(after=after):
+                self.assertEqual(strays(before, after, ("acme-desk",)),
+                                 found)
+
+
 if __name__ == "__main__":
     unittest.main()
