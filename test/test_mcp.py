@@ -473,7 +473,9 @@ class RunCliTest(McpTestCase):
             "TimeoutExpired": real_subprocess.TimeoutExpired,
         })
         code, text = self.mod.run_cli(["channels"], 1)
-        self.assertEqual(code, 1)
+        # None, not 1: a killed child said nothing, and 1 is REFUSED. Which
+        # code the caller sees is the tool's call (test_budget.McpKillTest).
+        self.assertIsNone(code)
         self.assertIn("timed out", text)
 
     def test_stdout_and_stderr_are_combined_in_order(self):
@@ -714,7 +716,7 @@ class ExpiryReturnsWhatItHad(McpTestCase):
         code, text = self.child(
             "import time\nfor i in range(3): print('finding %d' % i)\n"
             "time.sleep(30)\n")
-        self.assertEqual(code, 1)
+        self.assertIsNone(code)       # killed: the tool decides 3 or 4
         for i in range(3):
             self.assertIn("finding %d" % i, text,
                           "the child printed it before the deadline and the "

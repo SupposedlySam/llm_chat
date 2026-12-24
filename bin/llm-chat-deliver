@@ -38,14 +38,32 @@ import llm_chat_claim as claim  # noqa: E402  peek, hand over, claim --through
 CLI = os.path.join(HERE, "llm_chat")
 ROOT = os.path.dirname(HERE)
 
-# The claim must finish before the host's 10 s limit, with a second to spare
-# for the exit. Under a second left, the hand-over is recorded in handed.json
-# instead and the next tool call retries the claim.
+# THE HOST KILLS THIS HOOK AT 10 s, so every child is killed earlier, and each
+# is handed its own deadline (`claim.budgeted`): a child given T seconds has
+# T − KILL_GRACE_SEC (1.0) to work and stops itself first.
+#
+#   0 ──── peeks ──── 6.0 ──── claims ──── 9.0 ── exit ── 10 (host kill)
+#
+# PEEKS END BY PEEK_CUTOFF_SEC. Each is killed at the time left before it, and
+# none starts with under PEEK_MIN_SEC: a read needs its 0.2 s minimum plus the
+# CLI's 0.5 s exit reserve plus the grace, 1.7 s, so 2.0. They used to get 8 s
+# EACH, one after another, so two slow rooms ran past the host's kill and the
+# hook died before it printed. A room left out is peeked first next time
+# (`peek_order`), so a slow room cannot starve the ones behind it.
+#
+# CLAIMS END BY CLAIM_CUTOFF_SEC, the last killed by 9.0 with a second for the
+# exit. A claim is a write: its 1.0 s minimum plus 0.5 s reserve plus the
+# grace, 2.5 s, is CLAIM_MIN_SEC. With less left, the hand-over is recorded in
+# handed.json instead and the next tool call retries the claim. The first
+# claim always has it: peeks end by 6.0, which leaves 3.0.
+PEEK_CUTOFF_SEC = 6.0
+PEEK_MIN_SEC = 2.0
 CLAIM_CUTOFF_SEC = 9.0
-CLAIM_MIN_SEC = 1.0
-# The 8 s limit every `read` here has always had. Budgets are the `timeouts`
-# leaf's to change, not this one's.
+CLAIM_MIN_SEC = 2.5
+# The most any one read is given, however much time is left.
 READ_TIMEOUT_SEC = 8
+# Rooms the last call had no time to peek, so this one peeks them first.
+UNPEEKED = "unpeeked.json"
 
 # Per calling project — see `joined_path()` in the CLI. Two agents on one
 # machine share the llm_chat checkout but not their identities, and a shared
@@ -253,6 +271,7 @@ def stale_install():
         current = subprocess.run(
             [sys.executable, CLI, "fingerprint", "--of", source],
             capture_output=True, text=True, timeout=8,
+            env=claim.budgeted(8),
         ).stdout.strip()
     except Exception:
         return None
@@ -317,7 +336,8 @@ def fingerprint_of(tree):
     try:
         done = subprocess.run(
             [sys.executable, CLI, "fingerprint", "--of", tree],
-            capture_output=True, text=True, timeout=8)
+            capture_output=True, text=True, timeout=8,
+            env=claim.budgeted(8))
     except Exception:
         return None
     return (done.stdout or "").strip() or None
@@ -670,6 +690,7 @@ def rooms_that_cannot_have_anything(joined):
             [sys.executable, CLI, "--server", servers.pop(), "channels",
              "--counts"],
             capture_output=True, text=True, timeout=8,
+            env=claim.budgeted(8),
         )
         if done.returncode != 0:
             return set(), {}
@@ -800,6 +821,10 @@ def main(started=None) -> int:
     # will collect it, rather than retrying inside a subprocess timeout that
     # cannot outlast the window anyway (#24).
     os.environ["LLM_CHAT_IN_HOOK"] = "1"
+    # A BUDGET IN THE HOOK'S OWN ENVIRONMENT was meant for something else
+    # (whatever started the host), and every child here would inherit it.
+    # Each child gets its own, from the timeout it is killed at.
+    os.environ.pop(claim.BUDGET_ENV, None)
     session_id = None
     # WHICH EVENT INVOKED US, because this hook is no longer registered on one.
     # SessionStart was added for #20 — a session that starts deaf after a host
@@ -865,15 +890,24 @@ def main(started=None) -> int:
             live = {}
         handed_over = []
         blocks = []
-        for channel, entry in live.items():
+        unpeeked = []
+        for channel in peek_order(state, live):
+            entry = live[channel]
             identity, server = entry["identity"], entry["server"]
+            # THE TIME LEFT BEFORE THE CUTOFF, not a fixed 8 s each: see
+            # PEEK_CUTOFF_SEC. A room left out claims nothing and writes no
+            # watermark, so it is still waiting, and goes first next time.
+            give = min(READ_TIMEOUT_SEC,
+                       PEEK_CUTOFF_SEC - (time.monotonic() - started))
+            if give < PEEK_MIN_SEC:
+                unpeeked.append(channel)
+                continue
             # PEEK, NOT READ. A read here claimed every waiting message before
             # one word of it reached the session, so a hook killed after the
             # read (DELIV-003e) or a cap on what it showed (DELIV-003d) lost
             # messages that were marked read. The claim comes after the print,
             # and covers exactly what was printed.
-            records = claim.peek(run, channel, identity, server,
-                                 READ_TIMEOUT_SEC)
+            records = claim.peek(run, channel, identity, server, give)
             if records is None:
                 # A chat outage must never break the session that is trying to
                 # work, and could not look is not "nothing waiting": nothing
@@ -887,6 +921,8 @@ def main(started=None) -> int:
             if shown:
                 blocks.append(render_channel(channel, identity, shown, rest,
                                              bool(entry.get("broadcast"))))
+        if live:
+            note_unpeeked(state, unpeeked)
 
         if blocks or notice or missed:
             print(json.dumps({
@@ -919,6 +955,39 @@ def main(started=None) -> int:
     return 0
 
 
+def peek_order(state, live):
+    """The rooms to peek, those the last call had no time for first.
+
+    The rest keep their joined order, so with time for every room (nearly
+    always) the order, and what the agent reads, is what it always was. A
+    room whose peek is slow is peeked and then goes last; the rooms it pushed
+    out go first next time, so no room waits more than one call behind it."""
+    try:
+        with open(os.path.join(state, UNPEEKED)) as f:
+            first = [c for c in json.load(f) if c in live]
+    except (OSError, ValueError, TypeError):
+        first = []
+    return first + [c for c in live if c not in first]
+
+
+def note_unpeeked(state, rooms):
+    """Record the rooms this call left out, or clear the record. Best
+    effort: losing it costs only the order, never a message, since a room
+    not peeked claimed nothing and is looked at again."""
+    path = os.path.join(state, UNPEEKED)
+    try:
+        if not rooms:
+            if os.path.exists(path):
+                os.remove(path)
+            return
+        os.makedirs(state, exist_ok=True)
+        with open(path + ".tmp", "w") as f:
+            json.dump(rooms, f)
+        os.replace(path + ".tmp", path)
+    except OSError:
+        pass
+
+
 def session_state(session_id):
     """This session's state directory, where handover.lock and handed.json
     live beside the waker's records: `.llm_chat/sessions/<id>/`, or the
@@ -929,10 +998,12 @@ def session_state(session_id):
 def run(args, timeout=READ_TIMEOUT_SEC):
     """The CLI, as `llm_chat_claim` calls it: (exit code, or None if it never
     finished; stdout; stderr). Through THIS module's `subprocess`, so a test
-    that stands in for it sees every call."""
+    that stands in for it sees every call. The child is handed the time it
+    has (`claim.budgeted`), so it stops and says so before the kill."""
     try:
         done = subprocess.run([sys.executable, CLI] + list(args),
-                              capture_output=True, text=True, timeout=timeout)
+                              capture_output=True, text=True, timeout=timeout,
+                              env=claim.budgeted(timeout))
     except Exception as problem:
         return None, "", str(problem)
     return done.returncode, done.stdout or "", done.stderr or ""

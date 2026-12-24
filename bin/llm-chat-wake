@@ -907,6 +907,7 @@ def addressed(channel, entry):
             [sys.executable, CLI, "--server", server, "pending", channel,
              "--as", identity],
             capture_output=True, text=True, timeout=8,
+            env=claim.budgeted(8),
         ).stdout.strip()
         info = json.loads(out) if out else None
     except Exception:
@@ -1030,10 +1031,12 @@ def poll(channel, entry):
 def run(args, timeout=READ_TIMEOUT_SEC):
     """The CLI, as `llm_chat_claim` calls it: (exit code, or None if it never
     finished; stdout; stderr). Through THIS module's `subprocess`, so a test
-    that stands in for it sees every call."""
+    that stands in for it sees every call. The child is handed the time it
+    has (`claim.budgeted`), so it stops and says so before the kill."""
     try:
         done = subprocess.run([sys.executable, CLI] + list(args),
-                              capture_output=True, text=True, timeout=timeout)
+                              capture_output=True, text=True, timeout=timeout,
+                              env=claim.budgeted(timeout))
     except Exception as problem:
         return None, "", str(problem)
     return done.returncode, done.stdout or "", done.stderr or ""
@@ -1060,7 +1063,8 @@ def run_maintenance():
     try:
         subprocess.run([sys.executable, CLI, "--server", server,
                         "maintenance", "run"],
-                       capture_output=True, text=True, timeout=600)
+                       capture_output=True, text=True, timeout=600,
+                       env=claim.budgeted(600))
     except Exception:
         pass
 
@@ -1075,7 +1079,8 @@ def sync_broadcasts():
         return
     try:
         subprocess.run([sys.executable, CLI, "--server", server, "sync"],
-                       capture_output=True, text=True, timeout=8)
+                       capture_output=True, text=True, timeout=8,
+                       env=claim.budgeted(8))
     except Exception:
         pass
 
@@ -1130,7 +1135,8 @@ def still_worth_listening(rooms) -> bool:
                 done = subprocess.run(
                     [sys.executable, CLI, "--server", server, "channels",
                      "--counts"],
-                    capture_output=True, text=True, timeout=8)
+                    capture_output=True, text=True, timeout=8,
+                    env=claim.budgeted(8))
             except Exception:
                 return True          # can't tell
             if done.returncode != 0:
@@ -1441,7 +1447,8 @@ def watch(at):
         try:
             done = subprocess.run(
                 [sys.executable, CLI, "reload", "--force"],
-                capture_output=True, text=True, timeout=90)
+                capture_output=True, text=True, timeout=90,
+                env=claim.budgeted(90))
             record["acted"] = done.returncode == 0
             record["said"] = (done.stdout or done.stderr or "").strip()[:300]
         except Exception as problem:
@@ -1557,6 +1564,8 @@ def main() -> int:
     # import, for the reason spelled out in llm-chat-deliver: at module level
     # it leaks into any test process that loads this file. See #24.
     os.environ["LLM_CHAT_IN_HOOK"] = "1"
+    # Not ours: see llm-chat-deliver. Each child gets its own budget.
+    os.environ.pop(claim.BUDGET_ENV, None)
     # THE WATCH MODE IS CHECKED FIRST, and before stdin is touched. This
     # process is spawned detached with no payload coming, so reading stdin
     # would be a wait for something nobody is going to send.

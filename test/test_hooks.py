@@ -1326,11 +1326,145 @@ class ClaimAfterHandOverTest(HookTestCase):
             self.assertIn("new%d" % n, out)
 
     def test_with_no_time_left_it_does_not_start_a_claim(self):
+        # Two rooms: the first claim takes long enough that under
+        # CLAIM_MIN_SEC is left for the second, which is recorded instead.
+        self.joined(room="me", second="me")
+        clock = Clock(self.mod)
+        scripted = Slow(clock, [record(1, "hello")],
+                        took={"--peek": 2.5, "--through": 2.0})
+        out = self.hook(scripted, started=clock.now)
+        self.assertEqual(out.count("hello"), 2)
+        self.assertEqual(scripted.through(), ["1"])
+        self.assertEqual(self.handed(), {"second": {"seq": 1, "at": 1001}})
+
+    def test_with_no_time_left_it_looks_at_nothing(self):
         scripted = Scripted([record(1, "hello")])
         out = self.hook(scripted, started=time.monotonic() - 20)
-        self.assertIn("hello", out)
+        self.assertNotIn("hello", out)
+        self.assertEqual(scripted.peeks(), [])
         self.assertEqual(scripted.through(), [])
-        self.assertEqual(self.handed(), {"room": {"seq": 1, "at": 1001}})
+        self.assertEqual(self.handed(), {})
+
+
+class Clock:
+    """Stands in for the module's `time`, with a monotonic clock the test
+    moves. Assigned to `mod.time`, never into the real module, for the
+    reason FakeSubprocess gives."""
+
+    def __init__(self, mod):
+        self.now = time.monotonic()
+        mod.time = self
+
+    def monotonic(self):
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+class Slow(Scripted):
+    """Scripted, where each child takes time on the clock: `took` by kind
+    ("--peek", "--through", "channels"), or for a kind not named, nothing,
+    or with `worst` the whole of the timeout it was given (a child killed at
+    its deadline). Records each child's start and kill, relative to
+    `clock.start`."""
+
+    def __init__(self, clock, peek, took=None, worst=False, **kwargs):
+        super().__init__(peek, **kwargs)
+        self.clock, self.took, self.start = clock, took or {}, clock.now
+        self.worst = worst
+        self.spans = []
+
+    def __call__(self, argv, **kwargs):
+        kind = next((k for k in ("--peek", "--through", "channels")
+                     if k in argv), None)
+        begun = self.clock.now - self.start
+        timeout = kwargs.get("timeout")
+        self.spans.append((kind, begun, begun + timeout))
+        self.clock.now += self.took.get(kind,
+                                        timeout if self.worst else 0.0)
+        return super().__call__(argv, **kwargs)
+
+
+class DeliverDeadlineTest(HookTestCase):
+    """The host kills the delivery hook at 10 s. Each child is killed before
+    that, in order, and a room left out goes first next time (timeouts
+    leaf, condition 5)."""
+
+    script = "llm-chat-deliver"
+
+    def setUp(self):
+        super().setUp()
+        self.state = os.path.join(self.project, ".llm_chat")
+        self.clock = Clock(self.mod)
+
+    hook = ClaimAfterHandOverTest.hook
+
+    def test_every_child_is_killed_before_the_host_kills_the_hook(self):
+        # The worst case: every child runs to its kill, in five rooms. The
+        # pre-check answers at once, which leaves the most for the rest.
+        self.joined(a="me", b="me", c="me", d="me", e="me")
+        scripted = Slow(self.clock, [record(1)], took={"channels": 0.0},
+                        worst=True)
+        self.hook(scripted, started=self.clock.now)
+        self.assertTrue(scripted.spans)
+        for kind, begun, killed in scripted.spans:
+            if kind == "--peek":
+                self.assertLessEqual(killed, self.mod.PEEK_CUTOFF_SEC + 1e-9)
+            self.assertLessEqual(killed, self.mod.CLAIM_CUTOFF_SEC + 1e-9,
+                                 (kind, begun, killed))
+        self.assertLess(self.mod.CLAIM_CUTOFF_SEC, 10)
+
+    def test_every_child_is_handed_a_budget_under_its_kill(self):
+        self.joined(a="me")
+        seen = []
+        scripted = Slow(self.clock, [record(1)], took={"--peek": 0.1,
+                                                       "--through": 0.1})
+        real = scripted.__call__
+
+        def spy(argv, **kwargs):
+            seen.append((kwargs["timeout"],
+                         float(kwargs["env"]["LLM_CHAT_BUDGET"])))
+            return real(argv, **kwargs)
+        self.hook(spy, started=self.clock.now)
+        self.assertEqual(len(seen), 3)          # channels, peek, claim
+        for timeout, budget in seen:
+            self.assertLess(budget, timeout)
+
+    def test_a_peek_is_given_only_the_time_left(self):
+        self.joined(a="me", b="me")
+        scripted = Slow(self.clock, [], took={"--peek": 3.0})
+        self.hook(scripted, started=self.clock.now)
+        peeks = [s for s in scripted.spans if s[0] == "--peek"]
+        self.assertEqual([round(k - b, 3) for _, b, k in peeks], [6.0, 3.0])
+
+    def test_none_starts_with_too_little_time(self):
+        self.joined(a="me", b="me")
+        scripted = Slow(self.clock, [], took={"--peek": 4.5})
+        self.hook(scripted, started=self.clock.now)
+        self.assertEqual(len(scripted.peeks()), 1)
+
+    def test_a_room_left_out_goes_first_next_time(self):
+        self.joined(a="me", b="me", c="me")
+        scripted = Slow(self.clock, [], took={"--peek": 5.0})
+        self.hook(scripted, started=self.clock.now)
+        scripted.calls.clear()
+        self.hook(scripted, started=self.clock.now)
+        rooms = [a[a.index("read") + 1] for a in scripted.peeks()]
+        self.assertEqual(rooms[0], "b", "b was left out and waited again")
+        scripted.calls.clear()
+        self.hook(scripted, started=self.clock.now)
+        rooms = [a[a.index("read") + 1] for a in scripted.peeks()]
+        self.assertEqual(rooms[0], "c", "c starved behind a and b")
+
+    def test_with_time_for_every_room_the_order_is_unchanged(self):
+        self.joined(a="me", b="me", c="me")
+        scripted = Slow(self.clock, [], took={"--peek": 0.1})
+        self.hook(scripted, started=self.clock.now)
+        rooms = [a[a.index("read") + 1] for a in scripted.peeks()]
+        self.assertEqual(rooms, ["a", "b", "c"])
+        self.assertFalse(os.path.exists(os.path.join(self.state,
+                                                     "unpeeked.json")))
 
 
 class ClaimModuleTest(unittest.TestCase):

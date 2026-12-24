@@ -3038,8 +3038,8 @@ MUTATIONS = [
      "read (#15)"),
 
     ("the retry gives up rather than hanging", "bin/llm_chat",
-     "                time.sleep(min(offered, wait) if offered else wait)",
-     "                time.sleep(offered or wait)",
+     "                pause = min(offered, wait) if offered else wait",
+     "                pause = offered or wait",
      "a Retry-After of 60 is honoured literally inside a Stop hook, so a "
      "throttle becomes a hang — worse than the error it replaces, and "
      "invisible because the hook simply never returns"),
@@ -3782,7 +3782,7 @@ MUTATIONS = [
      "is told to wait, which never helps, instead of to restart it"),
 
     ("removing NOTHING is not a failure", "bin/llm_chat",
-     '        if "not found" in (res["error"] + body).lower():\n'
+     "        if matched_nothing(res):\n"
      "            return {}",
      "        if False:\n            return {}",
      "`delete` dies on any room that was never spoken in — zonai answers a "
@@ -3796,7 +3796,7 @@ MUTATIONS = [
     # reporting a sweep that had been killed when none had. A mutation's
     # replacement is a fingerprint as well as a change.
     ("only NOTHING MATCHED is swallowed, not every error", "bin/llm_chat",
-     '        if "not found" in (res["error"] + body).lower():\n'
+     "        if matched_nothing(res):\n"
      "            return {}\n        refuse(res)",
      '        if True:\n            return {}\n        refuse(res)',
      "a server that is down, a rejected predicate or a permission failure all "
@@ -4468,6 +4468,141 @@ MUTATIONS = [
      '    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | mode, '
      '0o644),',
      "every user on the machine can read the messages a wake carried"),
+
+    # ── ONE OWNER FOR THE DEADLINE (timeouts leaf) ──────────────────────────
+    ("the CLI takes its budget out of its own environment", "bin/llm_chat",
+     "    raw = environ.pop(BUDGET_ENV, None)",
+     "    raw = environ.get(BUDGET_ENV, None)",
+     "every child the CLI starts (a server, a step of setup) inherits the "
+     "caller's deadline as its own, and stops at a time nobody gave it"),
+
+    ("a budget of zero is spent, not absent", "bin/llm_chat",
+     '    if 0 <= seconds < float("inf"):',
+     '    if 0 < seconds < float("inf"):',
+     "a caller with no time left hands down 0 and gets an unbounded command, "
+     "the opposite of what it asked for"),
+
+    ("the budget keeps back the time to say what happened", "bin/llm_chat",
+     "    return BUDGET_DEADLINE - EXIT_RESERVE_SEC - time.monotonic()",
+     "    return BUDGET_DEADLINE - time.monotonic()",
+     "the command spends its whole budget on the request and is killed while "
+     "printing the answer, which is the silent kill this exists to end"),
+
+    ("nothing starts that the budget cannot fit", "bin/llm_chat",
+     "    return left is None or left >= seconds",
+     "    return left is None or left >= -1e9",
+     "a request goes out with no time to hear its answer, and a write that "
+     "could have been refused as NOT sent becomes may-have-landed"),
+
+    ("a wait is cut to the budget", "bin/llm_chat",
+     "    return seconds if left is None else max(0.0, min(seconds, left))",
+     "    return seconds if left is None else seconds",
+     "the 10 s request timeout outlasts the caller's kill again"),
+
+    ("a request not sent for want of time cannot have landed", "bin/llm_chat",
+     '            "out_of_budget": True, "unanswered": True, "landed": False,',
+     '            "out_of_budget": True, "unanswered": True, "landed": None,',
+     "a write never sent reports INDETERMINATE, so the caller reads the room "
+     "for a message that was never stored instead of simply retrying"),
+
+    ("a write needs more time than a read before it is sent", "bin/llm_chat",
+     "    least = READ_MIN_SEC if method == \"GET\" else WRITE_MIN_SEC",
+     "    least = READ_MIN_SEC if method == \"GET\" else READ_MIN_SEC",
+     "a write goes out with 0.2 s to spare, lands, and its answer is lost to "
+     "the deadline: exit 4 where exit 3, NOT sent, was available"),
+
+    ("lt is less-than", "bin/llm_chat",
+     '    return {"type": "lt", "column": column, "value": value}',
+     '    return {"type": "gt", "column": column, "value": value}',
+     "the count's forward-only filter becomes backwards-only"),
+
+    ("the room's count only moves forward", "bin/llm_chat",
+     '                   and_(eq("id", chan["id"]), lt("message_count", seq)),',
+     '                   and_(eq("id", chan["id"])),',
+     "a late count update sets message_count BACK; a join then sets its "
+     "cursor below messages already in the room and is handed them as new"),
+
+    ("an update that matched nothing is told apart from a failure",
+     "bin/llm_chat",
+     '    return "not found" in (res["error"] + res.get("body", "")).lower()',
+     '    return "not found" in ""',
+     "a count update that correctly did nothing prints a NOTE saying the "
+     "count was not moved, on every send that lost a harmless race"),
+
+    ("a step that cannot fit is not started", "bin/llm_chat",
+     "    if not budget_allows(0):\n        raise BudgetSpent(f\"NOT done: ",
+     "    if not True:\n        raise BudgetSpent(f\"NOT done: ",
+     "a wait on a lock or a server goes on past the caller's kill, and the "
+     "caller hears nothing"),
+
+    ("a child is handed less than its kill", "bin/llm_chat_claim.py",
+     '        env[BUDGET_ENV] = "%.3f" % max(kill_timeout - KILL_GRACE_SEC, 0)',
+     '        env[BUDGET_ENV] = "%.3f" % max(kill_timeout, 0)',
+     "the child's budget ends when the kill comes, so it is killed while "
+     "printing what it knows"),
+
+    ("an inherited budget never reaches a child", "bin/llm_chat_claim.py",
+     "    env.pop(BUDGET_ENV, None)\n    if kill_timeout is not None:",
+     "    env.get(BUDGET_ENV, None)\n    if kill_timeout is not None:",
+     "a relay with no deadline of its own passes on one meant for something "
+     "else"),
+
+    ("a killed MCP tool is never REFUSED", "bin/llm-chat-mcp",
+     "    if code is None:\n        code = killed_code(tool, arguments)",
+     "    if code is None:\n        code = 1",
+     "a client is told 'permanent, do not retry' about a call that was cut "
+     "off and may have landed"),
+
+    ("a killed read-only tool says retry", "bin/llm-chat-mcp",
+     "    return 3 if read_only is True else 4",
+     "    return 4 if read_only is True else 4",
+     "a `pending` cut off at its deadline tells the agent something may have "
+     "landed and not to retry, about a call that writes nothing"),
+
+    ("the MCP server hands its child a budget", "bin/llm-chat-mcp",
+     "    env = claim.budgeted(timeout)\n    env[\"PYTHONUNBUFFERED\"] = \"1\"",
+     "    env = dict(os.environ)\n    env[\"PYTHONUNBUFFERED\"] = \"1\"",
+     "the child runs to the kill and says nothing, every time"),
+
+    ("the delivery hook drops a budget it inherited", "bin/llm-chat-deliver",
+     "    os.environ.pop(claim.BUDGET_ENV, None)\n    session_id = None",
+     "    os.environ.get(claim.BUDGET_ENV, None)\n    session_id = None",
+     "every child of the hook stops at a deadline meant for something else"),
+
+    ("the delivery hook hands each read a budget", "bin/llm-chat-deliver",
+     "                              env=claim.budgeted(timeout))",
+     "                              env=claim.budgeted(None))",
+     "a read killed at its timeout says nothing; its exit 3 never arrives"),
+
+    ("a peek is given only the time left", "bin/llm-chat-deliver",
+     "                       PEEK_CUTOFF_SEC - (time.monotonic() - started))",
+     "                       READ_TIMEOUT_SEC)",
+     "two slow rooms at 8 s each run past the host's 10 s kill, and the hook "
+     "dies before it prints"),
+
+    ("no peek starts with too little time", "bin/llm-chat-deliver",
+     "            if give < PEEK_MIN_SEC:\n                unpeeked.append",
+     "            if give < -1e9:\n                unpeeked.append",
+     "a peek starts with no time to hear the answer and is killed for nothing"),
+
+    ("a claim needs the time a write needs", "bin/llm-chat-deliver",
+     "CLAIM_MIN_SEC = 2.5",
+     "CLAIM_MIN_SEC = 1.0",
+     "a claim starts with too little time to send and hear back, and a claim "
+     "that landed is recorded as not, or killed mid-way"),
+
+    ("a room left out is peeked first next time", "bin/llm-chat-deliver",
+     "    return first + [c for c in live if c not in first]",
+     "    return [c for c in live if c not in first] + first",
+     "a slow first room uses the time every call, and the rooms behind it "
+     "are never looked at"),
+
+    ("the rooms left out are recorded", "bin/llm-chat-deliver",
+     "        with open(path + \".tmp\", \"w\") as f:\n"
+     "            json.dump(rooms, f)",
+     "        with open(path + \".tmp\", \"w\") as f:\n"
+     "            json.dump([], f)",
+     "the next call does not know which rooms waited, so they wait again"),
 ]
 
 
