@@ -33,6 +33,9 @@ def abandoned(path, now):
         return False
     try:
         age = now - os.path.getmtime(path)
+    except FileNotFoundError:
+        return False        # another sweep removed it since the check above
+    try:
         with open(os.path.join(path, LOCK_NAME)) as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return age > SETTLE_SEC

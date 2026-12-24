@@ -258,6 +258,10 @@ class SliceReachesTheWorkerTest(unittest.TestCase):
         patched = {
             "MUTATIONS": self.table, "ROOT": self.tmp.name,
             "sole_sweep": lambda: None,
+            # Not the machine's own: a sweep holds that for as long as its
+            # outside tests take, and this file, run by the sweep's other
+            # worker, waited for it until the run was cut off.
+            "OUTSIDE_LOCK": os.path.join(self.tmp.name, "outside.lock"),
             "run_suite": lambda part=None: (True, 0, 0, [], ""),
             "sweep_verdict": lambda *a: ("caught", "measured"),
             "report_unaccounted": lambda: False,

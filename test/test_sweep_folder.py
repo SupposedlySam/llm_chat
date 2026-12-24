@@ -5,12 +5,14 @@ agent when the disk was down to 8% free (2026-12-24). So a sweep that is told
 to stop removes its own, and the next one removes what a dead one left.
 """
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -134,6 +136,19 @@ class SweepFolderTest(unittest.TestCase):
         old = self.left_behind("llm_chat-sweep-b", lock=False, age=2 * 86400)
         self.assertEqual(sweep_folder.remove_abandoned(self.base), [old])
         self.assertTrue(os.path.isdir(recent))
+
+    def test_a_folder_another_sweep_removes_meanwhile_is_no_error(self):
+        """Two sweeps start together: both see the folder, one removes it."""
+        old = self.left_behind()
+
+        def removed_first(path):
+            shutil.rmtree(path)
+            raise FileNotFoundError(path)
+
+        with mock.patch.object(sweep_folder.os.path, "getmtime",
+                               removed_first):
+            self.assertEqual(sweep_folder.remove_abandoned(self.base), [])
+        self.assertFalse(os.path.exists(old))
 
     def test_only_sweep_folders_are_removed(self):
         other = self.left_behind("llm_chat-suite-project")

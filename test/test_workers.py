@@ -70,11 +70,13 @@ class FakeSuite(unittest.TestCase):
             f.write("import os, subprocess, sys, time, unittest\n"
                     "OUT = %r\n" % self.out + textwrap.dedent(body))
 
-    def run_fake(self, jobs=2, coverage=False, verbosity=2):
+    def run_fake(self, jobs=2, coverage=False, verbosity=2, only=None):
         stream = io.StringIO()
         units = workers.discover(self.dir)
-        result, fanout = workers.run_suite(units, jobs, coverage, verbosity,
-                                           start=self.dir, stream=stream)
+        chosen = [u for u in units if only is None or u[1] in only]
+        result, fanout = workers.run_suite(chosen, jobs, coverage, verbosity,
+                                           start=self.dir, stream=stream,
+                                           whole=units)
         return result, fanout, stream.getvalue()
 
 
@@ -101,6 +103,20 @@ class GreenAndRedTest(FakeSuite):
         # a progress line per file as it finishes, so nothing looks hung
         self.assertRegex(text, r"\] test_one +3 tests .* ok\n")
         self.assertRegex(text, r"\] test_two +1 tests .* ok\n")
+
+    def test_a_part_of_the_suite_runs_on_workers(self):
+        """`run.py --part inside`: a worker discovers all of it, and is
+        handed only the files asked for."""
+        for name in ("test_one", "test_two", "test_three"):
+            self.module(name, """
+                class A(unittest.TestCase):
+                    def test_x(self): pass
+            """)
+        result, fanout, text = self.run_fake(only=("test_one", "test_two"))
+        self.assertTrue(result.wasSuccessful(), text)
+        self.assertEqual(result.testsRun, 2)
+        self.assertTrue(fanout.complete)
+        self.assertNotIn("test_three", text)
 
     def test_the_slowest_table_holds_tests_from_every_worker(self):
         self.module("test_one", """

@@ -483,7 +483,7 @@ def execute(coverage, verbosity, part=None):
     units = workers.discover()
     require_conformance(i for _, _, ids, _ in units for i in ids)
     result, fanout = workers.run_suite(units_in(units, part), jobs, coverage,
-                                       verbosity)
+                                       verbosity, whole=units)
     return Outcome(result, fanout.counts, fanout.observed, sorted(fanout.leaked),
                    fanout.complete)
 

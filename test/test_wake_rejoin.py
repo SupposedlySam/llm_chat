@@ -359,7 +359,10 @@ class CliNudgesTheListenerTest(RejoinBase):
 
     def received(self, bell):
         bell.settimeout(2)
-        conn, _ = bell.accept()
+        try:
+            conn, _ = bell.accept()
+        except socket.timeout:
+            self.fail("nobody rang the bell")
         try:
             conn.settimeout(2)
             return conn.recv(64)

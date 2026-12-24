@@ -458,8 +458,11 @@ class Fanout:
     Called as a test is, `fanout(result)`, so the runner around it times the
     whole run and prints the summary in the usual way."""
 
-    def __init__(self, units, jobs, coverage, verbosity, start=HERE):
+    def __init__(self, units, jobs, coverage, verbosity, start=HERE,
+                 whole=None):
         self.units = units
+        # What every worker must discover, whichever part of it runs.
+        self.whole = units if whole is None else whole
         self.start = start
         self.jobs = jobs
         self.coverage = coverage
@@ -472,7 +475,7 @@ class Fanout:
         self.seconds = {}
 
     def __call__(self, result):
-        expected = [(i, n, ids) for i, n, ids, _ in self.units]
+        expected = [(i, n, ids) for i, n, ids, _ in self.whole]
         queue = deque(longest_first(self.units))
         slots = take_slots(min(self.jobs, len(queue)) - 1)
         self.note = ("suite: %d worker process(es) for %d files (%d extra "
@@ -629,9 +632,12 @@ def _discovery_difference(mine, theirs):
     return "; ".join(parts) or "the same ids, grouped differently"
 
 
-def run_suite(units, jobs, coverage, verbosity, start=HERE, stream=None):
-    """(result, fanout): the suite on workers, summarised by TextTestRunner."""
-    fanout = Fanout(units, jobs, coverage, verbosity, start)
+def run_suite(units, jobs, coverage, verbosity, start=HERE, stream=None,
+              whole=None):
+    """(result, fanout): `units` on workers, summarised by TextTestRunner.
+
+    `whole` is everything discovered, when `units` is only a part of it."""
+    fanout = Fanout(units, jobs, coverage, verbosity, start, whole)
     runner = unittest.TextTestRunner(stream=stream, verbosity=verbosity,
                                      durations=slowest_wanted())
     result = runner.run(fanout)
