@@ -275,6 +275,24 @@ class NotJudgedTest(unittest.TestCase):
         self.assertEqual(not_judged(runs[1:]), "")
 
 
+class ReplayTest(unittest.TestCase):
+    def test_each_cases_time_reaches_the_real_result(self):
+        """A slowest-tests table is how a case near its deadline shows."""
+        from .parallel import ParallelSuite
+
+        class Case(unittest.TestCase):
+            def test_a(self):
+                pass
+
+            def test_b(self):
+                pass
+
+        result = unittest.TestResult()
+        ParallelSuite([Case("test_a"), Case("test_b")]).run(result)
+        self.assertEqual(sorted(name for name, _ in result.collectedDurations),
+                         sorted(str(Case(m)) for m in ("test_a", "test_b")))
+
+
 class SettingTest(unittest.TestCase):
     def test_the_harness_runs_what_the_one_setting_names(self):
         env = dict(os.environ, LLM_CHAT_CONFORMANCE_EXE="/nowhere/llm_chat-x")

@@ -4,6 +4,13 @@
     python3 test/run.py              # tests + coverage report
     python3 test/run.py --min 85     # fail below the coverage floor
     python3 test/run.py --tests-only # skip coverage (faster inner loop)
+    python3 test/run.py --contract   # and check the client against the schema
+
+The files run across worker processes (test/workers.py says how, and what
+makes a worker's trouble a failure rather than a smaller pass).
+LLM_CHAT_SUITE_JOBS=1 runs everything in this one process, as it always did.
+Either way each file starts from the same os.environ and cwd.
+LLM_CHAT_SUITE_SLOWEST=N lists the N slowest tests after the run.
 
 Coverage comes from `trace`, which ships with Python, because the runtime this
 tests refuses a `pip install` and a suite that needs installing is a suite that
@@ -46,6 +53,7 @@ BIN = os.path.join(ROOT, "bin")
 # set. That is the whole family of failures this file exists to talk about.
 import mutate
 from mutate import discover_sources, FAILED_IDS, ERRORED_IDS  # noqa: E402
+import workers  # noqa: E402
 
 
 def sweep_in_progress():
@@ -201,15 +209,25 @@ GUARDED_IGNORED = (".llm_chat", ".claude")
 # happened here: the shell tests then "ran" install.sh, received a canned exit
 # 0, and asserted against files nothing had written. Nineteen failures with one
 # cause, and none of them pointed at it.
+#
+# urllib.request.urlopen joined the list when test_slack_out left a stub that
+# answers 429 behind for every test after it. In one process, in alphabetical
+# order, the one file that would notice ran first, so it went unseen; split
+# across processes, test_bridge ran after it and eight of its tests failed.
 def shared_callables():
     import subprocess
+    import urllib.request
     return {"subprocess.run": subprocess.run, "os.kill": os.kill,
-            "os.makedirs": os.makedirs}
+            "os.makedirs": os.makedirs,
+            "urllib.request.urlopen": urllib.request.urlopen}
 
 
-def report_global_leaks(before):
+def report_global_leaks(before, in_workers=()):
+    """`in_workers` names what a worker process found patched at its end:
+    the same check, made where the tests ran."""
     after = shared_callables()
     leaked = [name for name in before if before[name] is not after[name]]
+    leaked += [name for name in in_workers if name not in leaked]
     if not leaked:
         return False
     print("\nTHE SUITE LEFT SHARED CALLABLES PATCHED: %s" % ", ".join(leaked),
@@ -389,10 +407,63 @@ def suite():
     # The conformance suite (test/conformance/) judges the executable from
     # outside. It is found by the same discovery, through its load_tests, so a
     # rename or a broken __init__ would drop it without a word. Say so instead.
-    if not any("conformance" in t.id().split(".") for t in flatten(found)):
+    require_conformance(t.id() for t in flatten(found))
+    return found
+
+
+def require_conformance(ids):
+    if not any("conformance" in i.split(".") for i in ids):
         raise SystemExit("test/run.py: discovery found no conformance tests "
                          "under test/conformance/")
-    return found
+
+
+class Outcome:
+    """One run of the suite: its result, and what the run recorded."""
+
+    def __init__(self, result, counts, observed, leaked=(), complete=True):
+        self.result = result
+        self.counts = counts          # trace counts, or None without coverage
+        self.observed = observed      # {table: {column}} sent on the wire
+        self.leaked = list(leaked)    # shared callables a WORKER left patched
+        self.complete = complete      # every worker reported its coverage
+
+
+def execute(coverage, verbosity):
+    """Run the whole suite once: on workers, or in this process for one job.
+
+    THE ONE-JOB PATH IS THE OLD RUNNER, in this process, not a worker pool
+    of size one: it is what a mutation sweep's shard runs, and what anyone
+    reaches for with LLM_CHAT_SUITE_JOBS=1 to rule the workers out. Its one
+    change is the workers' own: each file starts from the same environ and
+    cwd (workers.Start), so both paths run each file from the same state."""
+    import support
+    warnings.simplefilter("error", ResourceWarning)
+    jobs = workers.jobs_wanted()
+    if jobs <= 1:
+        support.OBSERVED_COLUMNS.clear()
+        result = {}
+
+        def go():
+            runner = unittest.TextTestRunner(
+                verbosity=verbosity, durations=workers.slowest_wanted())
+            # each file from the same environ and cwd, as on a worker
+            result["value"] = runner.run(workers.from_the_start(suite()))
+
+        counts = None
+        if coverage:
+            tracer = trace.Trace(count=1, trace=0,
+                                 ignoredirs=[sys.prefix, sys.exec_prefix])
+            tracer.runfunc(go)
+            counts = tracer.results().counts
+        else:
+            go()
+        return Outcome(result["value"], counts,
+                       {t: set(c) for t, c in support.OBSERVED_COLUMNS.items()})
+    units = workers.discover()
+    require_conformance(i for _, _, ids, _ in units for i in ids)
+    result, fanout = workers.run_suite(units, jobs, coverage, verbosity)
+    return Outcome(result, fanout.counts, fanout.observed, sorted(fanout.leaked),
+                   fanout.complete)
 
 
 def flatten(tests):
@@ -414,13 +485,11 @@ def run_tests(name_failures=False):
 
     Ids only, on one line, so the caller parses a list rather than a report.
     """
-    warnings.simplefilter("error", ResourceWarning)
-    runner = unittest.TextTestRunner(verbosity=2)
-    result = runner.run(suite())
+    outcome = execute(coverage=False, verbosity=2)
     if name_failures:
-        for line in named_results(result):
+        for line in named_results(outcome.result):
             print(line)
-    return result.wasSuccessful()
+    return outcome
 
 
 def named_results(result):
@@ -541,19 +610,10 @@ def report_inert_exclusions(counts):
 
 
 def measure():
-    """Run the suite under trace and return {script: (covered, total, missing)}."""
-    tracer = trace.Trace(count=1, trace=0,
-                         ignoredirs=[sys.prefix, sys.exec_prefix])
-    warnings.simplefilter("error", ResourceWarning)
-    ok = {"value": False}
-
-    def go():
-        runner = unittest.TextTestRunner(verbosity=0)
-        ok["value"] = runner.run(suite()).wasSuccessful()
-
-    tracer.runfunc(go)
-    counts = tracer.results().counts
-
+    """Run the suite under trace: (ok, {script: (covered, total, missing)},
+    counts, outcome)."""
+    outcome = execute(coverage=True, verbosity=0)
+    counts = outcome.counts
     report = {}
     for script in measured():
         path = os.path.join(ROOT, script)
@@ -564,7 +624,28 @@ def measure():
     # `counts` goes back too, because the same traced run answers a second
     # question — whether every EXCLUDED function was executed at all — and
     # tracing the suite twice to ask it would double the gate.
-    return ok["value"], report, counts
+    return outcome.result.wasSuccessful(), report, counts, outcome
+
+
+def report_incomplete(outcome):
+    """A worker that never sent its coverage makes the number a claim about
+    fewer tests than ran. That is a failure, never a lower score."""
+    if outcome.complete:
+        return False
+    print("\nTHE RUN IS INCOMPLETE: a worker process did not report (see the "
+          "errors above),\n  so the results and the coverage below are about "
+          "fewer tests than the suite has.", file=sys.stderr)
+    return True
+
+
+def check_contract(outcome):
+    """test/contract.py's comparison, on the columns this run recorded."""
+    import contract
+    if not outcome.result.wasSuccessful():
+        print("\ncontract not checked: the suite failed; fix that before "
+              "trusting it", file=sys.stderr)
+        return False
+    return contract.compare(contract.schema_columns(), outcome.observed) == 0
 
 
 def main():
@@ -577,7 +658,16 @@ def main():
                          "line. For the mutation sweep: it records which test "
                          "killed each mutation so the next sweep can ask that "
                          "test directly instead of running all of them.")
+    ap.add_argument("--contract", action="store_true",
+                    help="also check every column the client sent against "
+                         "lib/src/schemas/*.dart (test/contract.py), from "
+                         "this same run instead of a second one")
+    ap.add_argument("--worker", help=argparse.SUPPRESS)
     args = ap.parse_args()
+
+    if args.worker:                     # one of test/workers.py's processes
+        hermetic()
+        return workers.worker_main(args.worker)
 
     # BEFORE anything else. A stranded mutation makes every result below a
     # measurement of a program nobody meant to ship, and the tests may even
@@ -597,16 +687,21 @@ def main():
     globals_before = shared_callables()
 
     if args.tests_only:
-        passed = run_tests(name_failures=args.name_failures)
+        outcome = run_tests(name_failures=args.name_failures)
         if report_repo_damage(before, fingerprint_repo()):
             return 1
-        if report_global_leaks(globals_before):
+        if report_global_leaks(globals_before, outcome.leaked):
             return 1
-        return 0 if passed else 1
+        if report_incomplete(outcome):
+            return 1
+        if args.contract and not check_contract(outcome):
+            return 1
+        return 0 if outcome.result.wasSuccessful() else 1
 
-    ok, report, counts = measure()
+    ok, report, counts, outcome = measure()
     damaged = (report_repo_damage(before, fingerprint_repo())
-               or report_global_leaks(globals_before)
+               or report_global_leaks(globals_before, outcome.leaked)
+               or report_incomplete(outcome)
                or report_inert_exclusions(counts))
     print("\n=== line coverage (executed / executable) ===")
     total_hit = total = 0
@@ -631,6 +726,10 @@ def main():
         print("\nCOVERAGE %.1f%% is below the required %.1f%%"
               % (overall, args.min), file=sys.stderr)
         return 1
+    if args.contract:
+        print()
+        if not check_contract(outcome):
+            return 1
     return 0
 
 

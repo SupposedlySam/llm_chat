@@ -57,6 +57,11 @@ class _Recorder(unittest.TestResult):
     def addSubTest(self, test, subtest, err):  # noqa: N802
         self.events.append(("addSubTest", (test, subtest, err)))
 
+    def addDuration(self, test, elapsed):  # noqa: N802
+        # without it a case's time was dropped, and a slowest-tests table
+        # could not show the cases nearest their 8 s deadlines
+        self.events.append(("addDuration", (test, elapsed)))
+
 
 def _flatten(suite):
     for item in suite:
