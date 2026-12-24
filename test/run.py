@@ -532,10 +532,9 @@ def body_spans(relative):
             tree = ast.parse(f.read())
     except (OSError, SyntaxError, ValueError, UnicodeDecodeError):
         return {}
+    import mutate                         # one key scheme, shared (#sweep-gaps)
     spans = {}
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    for name, node in mutate.qualified_defs(tree):
         body = node.body
         if (body and isinstance(body[0], ast.Expr)
                 and isinstance(body[0].value, ast.Constant)
@@ -543,8 +542,8 @@ def body_spans(relative):
             body = body[1:]
         if not body:
             continue                      # nothing but a docstring to run
-        spans["%s:%s" % (relative, node.name)] = (body[0].lineno,
-                                                  node.end_lineno)
+        spans["%s:%s" % (relative, name)] = (body[0].lineno,
+                                             node.end_lineno)
     return spans
 
 

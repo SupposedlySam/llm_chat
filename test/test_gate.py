@@ -1437,6 +1437,108 @@ class AccountingClosesTest(unittest.TestCase):
     # without adding a check.
 
 
+class QualifiedKeyTest(unittest.TestCase):
+    """A candidate is keyed by its QUALIFIED name, never its bare one.
+
+    Keyed `file:name`, every same-named def in one file was one dict entry:
+    the last one walked kept the span and the rest vanished from the
+    denominator, so `get` in four classes was one candidate, and sweeping or
+    excusing it said something about whichever came last. Measured on this
+    tree: 667 keys over 705 defs, 38 hidden. Nothing reported them, because a
+    def that is not in the candidate set cannot be unaccounted.
+    """
+
+    SOURCE = ('def get():\n'
+              '    return 0\n'
+              '\n'
+              'class A:\n'
+              '    def get(self):\n'
+              '        return 1\n'
+              '\n'
+              'class B:\n'
+              '    def get(self):\n'
+              '        """doc."""\n'
+              '        return 2\n'
+              '\n'
+              'def outer():\n'
+              '    def get():\n'
+              '        return 3\n'
+              '    class Inner:\n'
+              '        def get(self):\n'
+              '            return 4\n'
+              '    return get\n')
+
+    def setUp(self):
+        import mutate
+        self.mutate = mutate
+        self.tmp = tempfile.TemporaryDirectory()
+        with open(os.path.join(self.tmp.name, "prog.py"), "w") as f:
+            f.write(self.SOURCE)
+        real_root, real_gate_root = mutate.ROOT, gate.ROOT
+        real_sources = mutate.discover_sources
+        mutate.ROOT = gate.ROOT = self.tmp.name
+        mutate.discover_sources = lambda: ["prog.py"]
+
+        def restore():
+            mutate.ROOT, gate.ROOT = real_root, real_gate_root
+            mutate.discover_sources = real_sources
+            self.tmp.cleanup()
+        self.addCleanup(restore)
+
+    EXPECTED = {"prog.py:get": (1, 2), "prog.py:outer": (13, 19),
+                "prog.py:A.get": (5, 6), "prog.py:B.get": (9, 11),
+                "prog.py:outer.get": (14, 15),
+                "prog.py:outer.Inner.get": (17, 18)}
+
+    def test_same_named_defs_in_one_file_are_separate_candidates(self):
+        self.assertEqual(self.mutate.candidates(), self.EXPECTED)
+
+    def test_a_mutation_in_one_method_sweeps_that_method_only(self):
+        """The harm, not the bookkeeping: with one key for all four, a
+        mutation in B.get would read as covering whichever `get` came last."""
+        real = self.mutate.MUTATIONS
+        self.mutate.MUTATIONS = [("m", "prog.py", "return 2", "return 9", "w")]
+        self.addCleanup(lambda: setattr(self.mutate, "MUTATIONS", real))
+        self.assertEqual(self.mutate.swept_functions(), {"prog.py:B.get"})
+
+    def test_the_inert_check_uses_the_same_keys_as_the_candidates(self):
+        """Two key schemes for one set would let an exclusion name a def in
+        one and be silently skipped by the other as 'not a function'."""
+        self.assertEqual(set(gate.body_spans("prog.py")), set(self.EXPECTED))
+        self.assertEqual(gate.body_spans("prog.py")["prog.py:B.get"], (11, 11))
+
+
+class NotSweptLiteralTest(unittest.TestCase):
+    """NOT_SWEPT is a dict literal, and a key written twice in a literal is
+    not an error: the second reason silently replaces the first. That is the
+    same defect as bare-name keys one level up — one entry hiding another —
+    and it was in the tree twice when this was written."""
+
+    def test_no_key_is_written_twice(self):
+        import ast
+        import collections
+        import mutate
+        with open(mutate.__file__) as f:
+            tree = ast.parse(f.read())
+        (literal,) = [node.value for node in ast.walk(tree)
+                      if isinstance(node, ast.Assign)
+                      and getattr(node.targets[0], "id", None) == "NOT_SWEPT"]
+        keys = collections.Counter(k.value for k in literal.keys)
+        self.assertEqual([k for k, n in keys.items() if n > 1], [])
+
+    def test_every_key_in_a_measured_file_names_a_candidate(self):
+        """A key left behind by a rename excuses nothing and reads as a
+        decision. Keys for files outside the measured set (the gate's own
+        files in test/) are the inert check's, not this one's."""
+        import mutate
+        measured = set(mutate.discover_sources())
+        everything = set(mutate.candidates())
+        stale = sorted(k for k in mutate.NOT_SWEPT
+                       if k.rsplit(":", 1)[0] in measured
+                       and k not in everything)
+        self.assertEqual(stale, [])
+
+
 class CrashCeilingTest(unittest.TestCase):
     """The ceiling must fire IN A SHARD, because a shard is the only thing
     that ever evaluates it.

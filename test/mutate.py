@@ -1903,10 +1903,10 @@ MUTATIONS = [
      "green"),
 
     ("the span skips the def line, which runs at IMPORT", "test/run.py",
-     '        spans["%s:%s" % (relative, node.name)] = (body[0].lineno,\n'
-     "                                                  node.end_lineno)",
-     '        spans["%s:%s" % (relative, node.name)] = (node.lineno,\n'
-     "                                                  node.end_lineno)",
+     '        spans["%s:%s" % (relative, name)] = (body[0].lineno,\n'
+     "                                             node.end_lineno)",
+     '        spans["%s:%s" % (relative, name)] = (node.lineno,\n'
+     "                                             node.end_lineno)",
      "every function in an imported module reads as executed, including ones "
      "nothing ever calls, so the inert check passes on precisely the case it "
      "exists to catch — a guard that is silent exactly where it is blind, "
@@ -4284,6 +4284,34 @@ MUTATIONS = [
      "nothing is owned, so a key in doubt claims another key's message with "
      "the same text (ack condition 1)"),
 
+    # The three gaps NOT_SWEPT declared for the --once record (sweep-gaps),
+    # each measured by a conformance test that ages, locks or orphans the
+    # record on disk — no clock seam was needed.
+    ("an entry in doubt is never pruned, however old", "bin/llm_chat",
+     '                            e.get("seq") is None or e.get("at", 0) >= cutoff)}',
+     '                            e.get("at", 0) >= cutoff)}',
+     "a week-old send whose answer was lost is forgotten, and resending it "
+     "with the same key stores the text a second time"),
+
+    ("a confirmed entry is pruned after seven days", "bin/llm_chat",
+     "        cutoff = now_ms() - ONCE_KEEP_MS",
+     "        cutoff = 0",
+     "the --once record grows forever, and a key is never free again"),
+
+    ("an unwritable confirm is said, not swallowed", "bin/llm_chat",
+     '            print("  NOTE: " + note, file=sys.stderr)',
+     "            pass",
+     "a stored message whose record could not be updated says nothing, and "
+     "the caller is never told a resend will have to look before sending"),
+
+    ("a deleted room's state file is removed", "bin/llm_chat",
+     "        with contextlib.suppress(OSError):\n"
+     "            os.remove(stale)",
+     "        with contextlib.suppress(OSError):\n"
+     "            pass",
+     "every delete-and-reopen leaves a cursor or --once record behind that "
+     "nothing reads again"),
+
     ("a failure after a primary write is a PARTIAL success, exit 4",
      "bin/llm_chat",
      '        return Indeterminate(\n            "%s\\n\\n  BUT %s before',
@@ -4715,25 +4743,25 @@ MUTATIONS = [
 # honest "should be swept, is not yet" is worth more than a false exclusion,
 # because a false one is exactly the gaming this whole family of checks is about.
 NOT_SWEPT = {
-    "bin/llm-chat-wake:__init__": "Wakes' starting state; the default "
+    "bin/llm-chat-wake:Wakes.__init__": "Wakes' starting state; the default "
         "schedule and its bound are asserted in RetryGapsTest, and every "
         "RetryTest starts from it",
     "bin/llm-chat-wake:ago": "how long ago a retried wake was first posted, "
         "in s or min: formatting beside the try counts, which are asserted",
-    "bin/llm-chat-wake:due": "asserted directly in RetryTest: true at a "
+    "bin/llm-chat-wake:Wakes.due": "asserted directly in RetryTest: true at a "
         "miss with a gap of 0, false inside the ten-minute gap and after "
         "giving up",
-    "bin/llm-chat-wake:judging": "asserted directly in JudgingTest and "
+    "bin/llm-chat-wake:Wakes.judging": "asserted directly in JudgingTest and "
         "FailedPostTest",
-    "bin/llm-chat-wake:max_tries": "1 + the gaps; asserted through the "
+    "bin/llm-chat-wake:Wakes.max_tries": "1 + the gaps; asserted through the "
         "tries and max_tries of every RetryTest record",
-    "bin/llm-chat-wake:reset": "the chain's state cleared by give_up and by "
+    "bin/llm-chat-wake:Wakes.reset": "the chain's state cleared by give_up and by "
         "a failed post; FailedPostTest asserts a failed try ends the chain, "
         "and give_up's parking is swept",
-    "bin/llm-chat-wake:timeout": "SHOULD BE SWEPT — asserted directly only "
+    "bin/llm-chat-wake:Wakes.timeout": "SHOULD BE SWEPT — asserted directly only "
         "for the judging deadline; the gap and back-off bounds are "
         "exercised by ListenLoopTest, not pinned",
-    "bin/llm-chat-wake:wait_sec": "a closure in listen() choosing "
+    "bin/llm-chat-wake:listen.wait_sec": "a closure in listen() choosing "
         "Wakes.timeout or the heartbeat; ListenLoopTest drives it",
     "bin/llm-chat-wake:log_inbox": "a timestamped line in the listener's "
         "own log; faked in the Wakes tests, its format asserted in "
@@ -4744,14 +4772,20 @@ NOT_SWEPT = {
     "bin/llm-chat-wake:drop_rewake": "SHOULD BE SWEPT — removing the note "
         "of a post that failed, so a later Stop does not count it as "
         "answered, is not asserted",
-    "bin/llm-chat-slack:__bool__": "_Skipped is falsy so a caller asking "
+    "bin/llm-chat-slack:_Skipped.__bool__": "_Skipped is falsy so a caller asking "
         "only 'was it delivered?' hears no; pump_in and pump_threads compare "
         "`is SKIPPED`, so its truth value decides nothing they do, and "
         "relay_outcome, which does, is swept",
-    "bin/llm_chat:__enter__": "two context managers' entry, incidental and "
-        "after_landing: one counter and `return self`. Their __exit__ hold the "
-        "behaviour and are swept, and the incidental counter's effect is swept "
-        "through Ledger.record",
+    "bin/llm_chat:incidental.__enter__": "one counter and `return self`. "
+        "__exit__ holds the behaviour and is swept, and the counter's effect "
+        "is swept through Ledger.record ('an incidental write is not a "
+        "primary one')",
+    "bin/llm_chat:after_landing.__enter__": "`return self` and nothing "
+        "else; __exit__ holds the behaviour and is swept",
+    "bin/llm_chat:incidental.__init__": "two fields, the note and the "
+        "failure slot; __exit__ reads both and is swept",
+    "bin/llm_chat:after_landing.__init__": "one field, the summary; "
+        "test_landing asserts it in the message __exit__ prints",
     "bin/llm_chat:server_scope": "one path component shared by "
         "room_lock_path and room_state_path; a wrong one fails every room "
         "lock test (SAY-009) and every --once and kept-cursor test, which "
@@ -4759,22 +4793,14 @@ NOT_SWEPT = {
     "bin/llm_chat:room_state_read": "every --once and kept-cursor test "
         "reads through it. Its two guards — an unreadable file and one "
         "that is not an object — give 'nothing kept', and are not asserted",
-    "bin/llm_chat:room_state_write": "the write is asserted by every --once "
-        "and kept-cursor test. SHOULD BE SWEPT — removing the file of a "
-        "deleted room's old row id is not asserted; the row id in the path "
-        "is what keeps the new room correct, and that is swept",
     "bin/llm_chat:text_digest": "one sha256 call; 'one key is one text' is "
         "swept in already_sent, where it is compared",
     "bin/llm_chat:report_already": "one line printed and `return False`; "
         "OnceTest asserts the line. Whether it is reached is swept in "
         "sent_earlier and already_sent",
-    "bin/llm_chat:save": "SHOULD BE SWEPT — the 7-day prune, and the "
-        "in-doubt entry it must never drop, are not asserted: a test needs an "
-        "aged record, and the --once record has no clock seam yet. The write "
-        "itself is asserted by every OnceTest",
-    "bin/llm_chat:save_or_say": "SHOULD BE SWEPT — it turns an unwritable "
-        "record after the send into a NOTE, and no test makes the store "
-        "unwritable between the claim and the confirm",
+    "bin/llm_chat:OnceRecord.get": "one key's entry, or None when it is not "
+        "a dict; already_sent's first question, and every OnceTest that "
+        "resends a key goes through it",
     "bin/llm_chat:restrictions_path": "a path; every restrict test reads "
         "and writes through it",
     "bin/llm_chat:do_version": "a printer since #52 moved its decisions "
@@ -4790,11 +4816,18 @@ NOT_SWEPT = {
     # ── the bridge and hub: plumbing, each named for why it is not swept ────
     "bin/llm_chat:remote_presence_path": "a path; asserted equal to the "
         "bridge's copy",
-    "bin/llm-chat-bridge:__init__": "constructors: config and header "
-        "assembly, exercised by every bridge test",
-    "bin/llm-chat-bridge:cli": "routes each call to its identity's project; "
+    "bin/llm-chat-bridge:Bridge.__init__": "field assignment from the "
+        "config, plus the state read; exercised by every bridge test",
+    "bin/llm-chat-bridge:Heartbeat.__init__": "three fields, `say` "
+        "defaulting to stderr; constructed by every heartbeat test",
+    "bin/llm-chat-bridge:KeyFile.__init__": "one field, the path",
+    "bin/llm-chat-bridge:KeyPublisher.__init__": "four fields, `say` "
+        "defaulting to stderr; constructed by every key-publisher test",
+    "bin/llm-chat-bridge:RemoteKeys.__init__": "two fields, the hub and "
+        "the namespace",
+    "bin/llm-chat-bridge:Bridge.cli": "routes each call to its identity's project; "
         "every relay test fails without it (the impersonation refusal)",
-    "bin/llm-chat-bridge:cycle": "the loop body; every bridge test drives it",
+    "bin/llm-chat-bridge:Bridge.cycle": "the loop body; every bridge test drives it",
     "bin/llm-chat-bridge:check": "asserted directly over HTTP: reachable, "
         "namespace mismatch, and no config",
     "bin/llm-chat-bridge:main": "--help and --check are run under the "
@@ -4807,8 +4840,8 @@ NOT_SWEPT = {
     "bin/llm-chat-bridge:write_state": "persistence plumbing; every "
         "multi-cycle test reads it back",
     "bin/llm-chat-bridge:room_state": "a setdefault; every pump uses it",
-    "bin/llm-chat-bridge:save": "one call to write_state",
-    "bin/llm-chat-bridge:_request": "run over real HTTP against a loopback "
+    "bin/llm-chat-bridge:Bridge.save": "one call to write_state",
+    "bin/llm-chat-bridge:Hub._request": "run over real HTTP against a loopback "
         "hub, success and refusal; `request` around it is swept (#54)",
     "bin/llm-chat-bridge:heartbeat_path": "a path; asserted equal to the "
         "CLI's copy, and one file per config",
@@ -4816,31 +4849,42 @@ NOT_SWEPT = {
         "bridge's copy, and every hub-bridge test writes through it",
     "bin/llm-chat-bridge:run_cli": "run as a real subprocess; the relay "
         "tests replace it at the seam",
-    "bin/llm-chat-bridge:local_live": "SHOULD BE SWEPT — the proxy exclusion "
+    "bin/llm-chat-bridge:Bridge.local_live": "SHOULD BE SWEPT — the proxy exclusion "
         "is asserted only through the remote-liveness test",
-    "bin/llm-chat-bridge:publish_presence": "one PUT of local_live's answer",
+    "bin/llm-chat-bridge:Bridge.publish_presence": "one PUT of local_live's answer",
     "bin/llm-chat-bridge:presence_path": "a path; asserted equal to the CLI's "
         "copy",
     "bin/llm-chat-bridge:classify": "swept through the topic mutation; leave "
         "and close are asserted by their replay tests",
-    "bin/llm-chat-bridge:deliver": "swept through the leave and departed-"
+    "bin/llm-chat-bridge:Bridge.deliver": "swept through the leave and departed-"
         "addressee mutations",
-    "bin/llm-chat-bridge:pump_up": "swept through the echo and up-mark "
+    "bin/llm-chat-bridge:Bridge.pump_up": "swept through the echo and up-mark "
         "mutations",
-    "bin/llm-chat-bridge:pump_down": "swept through the origin and down-mark "
+    "bin/llm-chat-bridge:Bridge.pump_down": "swept through the origin and down-mark "
         "mutations",
-    "hub/llm_chat_hub.py:__init__": "constructors and the schema",
-    "hub/llm_chat_hub.py:append": "idempotency is defended twice — the "
+    "hub/llm_chat_hub.py:Store.__init__": "the schema: WAL and two CREATE "
+        "TABLEs. Every hub test stores and reads through it, and the UNIQUE "
+        "constraint's job is described at Store.append",
+    "hub/llm_chat_hub.py:KeyDirectory.__init__": "the keys table's CREATE; "
+        "every key-directory test writes and reads it",
+    "hub/llm_chat_hub.py:Hub.__init__": "field assignment, `rooms` made a "
+        "set; exercised by every hub test",
+    "hub/llm_chat_hub.py:AccessVerifier.__init__": "the certs URL and "
+        "issuer built from the team domain, and two seams. NOT asserted: no "
+        "test names the issuer",
+    "hub/llm_chat_hub.py:Refused.__init__": "an exception carrying an HTTP "
+        "status; the hub's refusals are answered with it",
+    "hub/llm_chat_hub.py:Store.append": "idempotency is defended twice — the "
         "lookup and a UNIQUE constraint — so a mutation can only crash, which "
         "is not a measurement; asserted directly",
-    "hub/llm_chat_hub.py:presence": "a SELECT",
+    "hub/llm_chat_hub.py:Store.presence": "a SELECT",
     "hub/llm_chat_hub.py:b64url": "padding arithmetic; every token test "
         "fails without it",
-    "hub/llm_chat_hub.py:_fetch": "a urlopen and a parse, run against a "
+    "hub/llm_chat_hub.py:AccessVerifier._fetch": "a urlopen and a parse, run against a "
         "file URL; the token tests replace it at the seam",
-    "hub/llm_chat_hub.py:key": "the JWKS cache; the unknown-key case is "
+    "hub/llm_chat_hub.py:AccessVerifier.key": "the JWKS cache; the unknown-key case is "
         "asserted directly",
-    "hub/llm_chat_hub.py:handle": "routing; swept through the presence "
+    "hub/llm_chat_hub.py:Hub.handle": "routing; swept through the presence "
         "check, and every endpoint has a test",
     "hub/llm_chat_hub.py:build_from_env": "asserted directly: both modes "
         "build, and each bad config is refused",
@@ -4848,27 +4892,27 @@ NOT_SWEPT = {
         "refusal is asserted directly, and a mutation would hang the suite",
     "hub/llm_chat_hub.py:make_handler": "HTTP plumbing, run over a real "
         "loopback socket in OverHttpTest",
-    "hub/llm_chat_hub.py:_serve": "HTTP plumbing, run over a real loopback "
+    "hub/llm_chat_hub.py:make_handler.Handler._serve": "HTTP plumbing, run over a real loopback "
         "socket in OverHttpTest",
-    "hub/llm_chat_hub.py:do_GET": "one line each",
-    "hub/llm_chat_hub.py:do_POST": "one line each",
-    "hub/llm_chat_hub.py:do_PUT": "one line each",
-    "hub/llm_chat_hub.py:log_message": "logging; never bodies, by reading",
-    "hub/llm_chat_hub.py:namespace_for": "the closure access_namespaces "
+    "hub/llm_chat_hub.py:make_handler.Handler.do_GET": "one line each",
+    "hub/llm_chat_hub.py:make_handler.Handler.do_POST": "one line each",
+    "hub/llm_chat_hub.py:make_handler.Handler.do_PUT": "one line each",
+    "hub/llm_chat_hub.py:make_handler.Handler.log_message": "logging; never bodies, by reading",
+    "hub/llm_chat_hub.py:access_namespaces.namespace_for": "the closure access_namespaces "
         "returns; swept there",
-    "hub/llm_chat_hub.py:since": "swept through the strictly-after mutation",
-    "hub/llm_chat_hub.py:room": "swept through the room-list mutation",
-    "hub/llm_chat_hub.py:message": "swept through the sender-namespace "
+    "hub/llm_chat_hub.py:Store.since": "swept through the strictly-after mutation",
+    "hub/llm_chat_hub.py:Hub.room": "swept through the room-list mutation",
+    "hub/llm_chat_hub.py:Hub.message": "swept through the sender-namespace "
         "mutation",
-    "hub/llm_chat_hub.py:check_names": "swept through the namespace mutation",
-    "hub/llm_chat_hub.py:claims": "swept through the audience mutation; "
+    "hub/llm_chat_hub.py:Hub.check_names": "swept through the namespace mutation",
+    "hub/llm_chat_hub.py:AccessVerifier.claims": "swept through the audience mutation; "
         "expiry, issuer and alg are asserted directly",
     "hub/llm_chat_hub.py:rs256_valid": "swept through the signature mutation",
     "hub/llm_chat_hub.py:access_namespaces": "swept through the mapping "
         "mutation",
     "hub/llm_chat_hub.py:insecure_namespaces": "swept through the header "
         "mutation",
-    "hub/llm_chat_hub.py:all_keys": "a SELECT; the GET test reads every row "
+    "hub/llm_chat_hub.py:KeyDirectory.all_keys": "a SELECT; the GET test reads every row "
         "back",
     "bin/llm-chat-bridge:key_path": "a path; asserted equal to the CLI's "
         "store base, with and without LLM_CHAT_STORE",
@@ -4878,28 +4922,41 @@ NOT_SWEPT = {
         "stores in PinsTest",
     "bin/llm_chat:write_json_atomic": "plumbing: every age.json and "
         "known-keys.json assertion reads what it wrote",
-    "bin/llm_chat:all": "a read of known-keys.json; swept through check, pin "
+    "bin/llm_chat:Pins.all": "a read of known-keys.json; swept through check, pin "
         "and trust",
-    "bin/llm_chat:record": "two reads: MachineKey's of age.json, swept "
-        "through ensure, and SecretSender's pin step, swept through the "
-        "pin-only-after-the-send mutation",
-    "bin/llm_chat:public": "the same fullmatch guard as remote_key, which is "
+    "bin/llm_chat:MachineKey.record": "a read of age.json, `or {}`; swept "
+        "through ensure",
+    "bin/llm_chat:SecretSender.record": "the pin step after a send. Its "
+        "callers are swept — 'a pin is written only after the send' and "
+        "'the pins are recorded after a send' — and the note it returns is "
+        "asserted in the send tests",
+    "bin/llm_chat:MachineKey.public": "the same fullmatch guard as remote_key, which is "
         "swept; asserted directly for a malformed record",
-    "bin/llm_chat:item": "a default; asserted directly by identity_reads_"
+    "bin/llm_chat:MachineKey.item": "a default; asserted directly by identity_reads_"
         "the_recorded_item",
-    "bin/llm_chat:identity": "a Keychain read; swept through the opener's "
+    "bin/llm_chat:MachineKey.identity": "a Keychain read; swept through the opener's "
         "no-key refusal",
-    "bin/llm_chat:load": "KeyDirectory.load: a file read, run by every "
+    "bin/llm_chat:KeyDirectory.load": "KeyDirectory.load: a file read, run by every "
         "wired send and trust test",
     "bin/llm_chat:secret_parts": "construction only",
-    # ONE NAME, THREE CLASSES. `candidates` keys on the function name, so
-    # has/get/put resolve to whichever Keychain method `ast.walk` meets last
-    # (MemoryKeychain's, the test double). MacKeychain's are swept above —
-    # missing-item, newline, -U, line length, DEVNULL, refusal — and the
-    # double's are asserted directly in MemoryKeychainTest.
-    "bin/llm_chat:has": "MacKeychain.has is swept; see the note above",
-    "bin/llm_chat:get": "MacKeychain.get is swept; see the note above",
-    "bin/llm_chat:put": "MacKeychain.put is swept; see the note above",
+    # ONE NAME, THREE CLASSES — which used to be ONE KEY: `candidates` keyed
+    # on the bare name, so has/get/put meant whichever Keychain method
+    # `ast.walk` met last, and the other two were not candidates at all.
+    # Keyed by qualified name now (sweep-gaps). MacKeychain's are swept —
+    # missing-item, newline, -U, line length, DEVNULL, refusal.
+    "bin/llm_chat:Keychain.has": "abstract: raises NotImplementedError, "
+        "asserted by test_the_interface_is_abstract",
+    "bin/llm_chat:Keychain.get": "abstract: raises NotImplementedError, "
+        "asserted by test_the_interface_is_abstract",
+    "bin/llm_chat:Keychain.put": "abstract: raises NotImplementedError, "
+        "asserted by test_the_interface_is_abstract",
+    "bin/llm_chat:MemoryKeychain.__init__": "the test double's dict",
+    "bin/llm_chat:MemoryKeychain.has": "the test double; asserted directly "
+        "in MemoryKeychainTest",
+    "bin/llm_chat:MemoryKeychain.get": "the test double; asserted directly "
+        "in MemoryKeychainTest",
+    "bin/llm_chat:MemoryKeychain.put": "the test double; its refusal "
+        "without replace is asserted directly in MemoryKeychainTest",
     "bin/llm_chat:do_secret_key": "prints ensure's result, which is swept; "
         "the wording is asserted through main()",
     "bin/llm_chat:do_secret_open": "prints the opener's byte count; asserted "
@@ -4942,7 +4999,9 @@ NOT_SWEPT = {
     "bin/llm_chat:message_text": "all six paths asserted directly, including both "
                                  "refusals and the boundary one char either side; the "
                                  "shell-prose refusal also carries two mutations",
-    "bin/llm_chat:invite": "content asserted directly, with and without a topic",
+    "bin/llm_chat:invite": "content asserted directly, with and without a "
+        "topic, and that it points at verification rather than "
+        "installation and still carries the commands",
     "bin/llm_chat:get_channel": "trivial lookup, exercised by every room test",
     "bin/llm_chat:get_membership": "trivial lookup, exercised by every room test",
     "bin/llm_chat:hook_report": "registered/fired/events asserted directly",
@@ -4969,7 +5028,7 @@ NOT_SWEPT = {
         "acknowledgements that carry content",
     "bin/llm_chat:closing_message": "asserted through loop_reasons for all "
         "three closing forms: done:, --to-none, and an acknowledgement",
-    "bin/llm_chat:answered_by_room": "swept in owed_in, where its one call "
+    "bin/llm_chat:owed_in.answered_by_room": "swept in owed_in, where its one call "
         "site is mutated away; OwedTest pairs it with a --to question that "
         "stays owed and with room chatter that is not a reply",
     "bin/llm_chat:issue_confirm_code": "every GateTest issues one",
@@ -5009,7 +5068,7 @@ NOT_SWEPT = {
     "bin/llm_chat:reads_are_limited": "asserted against a real SQLite "
         "counter table: counted, not counted, a 429 on the probe, no store "
         "and an unreachable server",
-    "bin/llm_chat:row": "the nested reader inside reads_are_limited, "
+    "bin/llm_chat:reads_are_limited.row": "the nested reader inside reads_are_limited, "
         "exercised by every one of its tests",
     "bin/llm_chat:stale_server_advice": "its text is asserted through the "
         "read-refusal tests; it only words advice",
@@ -5022,7 +5081,8 @@ NOT_SWEPT = {
     "bin/llm-chat-wake:open_missing_doorbells": "asserted with real sockets: "
         "a held room is left, an unheld one is bound, and a bell skipped for a "
         "live holder is bound once that holder dies leaving its file",
-    "bin/llm-chat-wake:claim_pidfile": "SHOULD BE SWEPT — it now waits for "
+    "bin/llm-chat-wake:claim_pidfile": "SHOULD BE SWEPT — newest-wins is "
+        "the property that stops N wake-ups per message. It now waits for "
         "the old waker to exit, which is asserted with a real process; the "
         "kill and write it already did are asserted in test_hooks",
     "bin/llm-chat-wake:announce":"SHOULD BE SWEPT — changed for the inbox "
@@ -5076,12 +5136,16 @@ NOT_SWEPT = {
     # The Slack bridge. Everything network- or CLI-facing is behind a seam and
     # asserted directly against a fake; what is swept is the one check whose
     # absence is an infinite loop.
-    "bin/llm-chat-slack:__init__": "field assignment on the Slack client",
-    "bin/llm-chat-slack:_call": "URL, body, query and auth header asserted "
+    "bin/llm-chat-slack:Slack.__init__": "field assignment on the Slack "
+        "client",
+    "bin/llm-chat-slack:LookFailed.__init__": "an exception carrying "
+        "Slack's answer, its message the answer's error or 'no reason "
+        "given'",
+    "bin/llm-chat-slack:Slack._call": "URL, body, query and auth header asserted "
         "directly by inspecting the request that would have gone out",
-    "bin/llm-chat-slack:post": "asserted directly — endpoint, body, token "
+    "bin/llm-chat-slack:Slack.post": "asserted directly — endpoint, body, token "
         "and the metadata stamp; the 429 shape is swept",
-    "bin/llm-chat-slack:history": "asserted directly — query form, cursor "
+    "bin/llm-chat-slack:Slack.history": "asserted directly — query form, cursor "
         "and include_all_metadata",
     "bin/llm-chat-slack:load_config": "every branch asserted directly, "
         "including the game_loop fallback and precedence between them",
@@ -5216,7 +5280,7 @@ NOT_SWEPT = {
         "tests, which are stronger than a sweep here: every declared property "
         "must reach the argv, and every built argv must be accepted by the "
         "real CLI parser",
-    "bin/llm_chat:commit_cursor": "its two properties are swept as ORDER "
+    "bin/llm_chat:do_read.commit_cursor": "its two properties are swept as ORDER "
         "rather than as body — that the text is out before it runs, and that "
         "it still runs on success. Both are asserted directly as well: a read "
         "that dies mid-render leaves seen_seq at 0 and the message readable by "
@@ -5280,17 +5344,43 @@ NOT_SWEPT = {
         "is `max(child.wait() ...)`, which carries eight shards' verdicts "
         "back to verify. Had that read `return 0`, every sweep ever run here "
         "would have reported success",
-    "bin/llm_chat:__init__": "Store's three fetches — the whole point of it — "
-        "are swept as a REQUEST COUNT: five rooms must cost at most four "
-        "calls, asserted by counting them rather than by timing, because a "
-        "timing test passes on a fast machine while the count creeps back",
-    "bin/llm_chat:channel": "a dict lookup, and its answer is asserted "
+    # This entry read "bin/llm_chat:__init__", one key for SEVENTEEN
+    # constructors, and said Store's fetches were SWEPT as a request count.
+    # The count is ASSERTED (test_rooms: five rooms cost at most four
+    # requests); no mutation sweeps it. Corrected when the key was split.
+    "bin/llm_chat:Store.__init__": "the three fetches — the whole point of "
+        "it — are asserted as a REQUEST COUNT: five rooms must cost at most "
+        "four calls, counted rather than timed, because a timing test passes "
+        "on a fast machine while the count creeps back. Not swept",
+    "bin/llm_chat:Age.__init__": "two seams, run and which; the Age tests "
+        "inject run, and some which",
+    "bin/llm_chat:Cursor.__init__": "the kept cursor's path and read; every "
+        "kept-cursor test (LocalCursorTest) reads the file it finds",
+    "bin/llm_chat:KeyDirectory.__init__": "the record's namespace and keys, "
+        "each defaulted when malformed; the wired send and trust tests read "
+        "through it",
+    "bin/llm_chat:Ledger.__init__": "three empty counters for the "
+        "module's LEDGER; LedgerTest reads what record and incidental put "
+        "in them",
+    "bin/llm_chat:MachineKey.__init__": "three fields, the path defaulting "
+        "to machine_key_path, which is asserted",
+    "bin/llm_chat:OnceRecord.__init__": "the record's path and read; every "
+        "--once test reads back through it, and a malformed `entries` "
+        "defaults to none",
+    "bin/llm_chat:Pins.__init__": "one field, the path defaulting to "
+        "pinned_keys_path, which is asserted in PinsTest",
+    "bin/llm_chat:SecretInput.__init__": "two seams, stdin and the "
+        "prompt, defaulting to sys.stdin and getpass; the secret input tests "
+        "inject stdin",
+    "bin/llm_chat:SecretOpener.__init__": "three fields",
+    "bin/llm_chat:SecretSender.__init__": "four fields",
+    "bin/llm_chat:SelfRefused.__init__": "an exception carrying its reason "
+        "and facts; the reason is what self --to prints on a refusal, and "
+        "the exit code beside that print is swept",
+    "bin/llm_chat:Store.channel": "a dict lookup, and its answer is asserted "
         "equal to the unbatched path's in the same test — speed that changed "
         "the verdict is worth nothing",
-    "bin/llm_chat:membership": "a dict lookup; the membership rules it feeds "
-        "(a room you have left owes nothing, a room you never joined owes "
-        "nothing) are swept where they are decided, in owed_in",
-    "bin/llm_chat:in_channel": "a dict lookup returning [] for a room with no "
+    "bin/llm_chat:Store.in_channel": "a dict lookup returning [] for a room with no "
         "messages, which is asserted directly — a quiet room must report no "
         "debt rather than raise",
     "triggers/tell-the-consumers:notice": "asserted directly — it must name "
@@ -5316,7 +5406,7 @@ NOT_SWEPT = {
         "grouping and the surviving 429 text are asserted with two servers "
         "and a throttled one, because a reason replaced by 'could not reach' "
         "is what made a throttle read as an outage",
-    "bin/llm_chat:load_store": "a closure that opens one of the two stores "
+    "bin/llm_chat:shadowed_project_rooms.load_store": "a closure that opens one of the two stores "
         "from the SAME root and answers {} for absent or corrupt. Both of "
         "those are asserted directly — no project store, no session store, "
         "and a corrupt project store all report nothing shadowed — and the "
@@ -5431,9 +5521,12 @@ NOT_SWEPT = {
     "bin/llm_chat:checkout_dirty": "dirty, clean, not-a-checkout, no-git and "
         "a tree that is not its OWN checkout asserted directly — UNKNOWN must "
         "not read as clean, and a copy's enclosing repo must not read as it",
-    "bin/llm_chat:__call__": "AccumulateNames and RefuseRepeat — accumulation, the comma form, mixing, "
-        "dedup, order, whitespace and the no-flag sentinel asserted directly — "
-        "a dropped addressee is the failure being fixed",
+    "bin/llm_chat:AccumulateNames.__call__": "accumulation, the comma form, "
+        "mixing, dedup, order, whitespace and the no-flag sentinel asserted "
+        "directly — a dropped addressee is the failure being fixed",
+    "bin/llm_chat:RefuseRepeat.__call__": "a second --file is refused, "
+        "asserted directly in test_audience ('given twice'), because the "
+        "value a last-wins parse drops is the message",
     "bin/llm_chat:shared_name_note": "ambiguous, unique, same-project-twice, "
         "host-unaskable, both sentinels and multi-name asserted directly — a "
         "line that fires on every message is one nobody reads",
@@ -5509,8 +5602,6 @@ NOT_SWEPT = {
         "and a substring grep during an earlier version of this work matched "
         "a temp dir named skilltest and reported the feature present when it "
         "was absent",
-    "bin/llm_chat:invite": "asserted directly that it points at verification "
-        "rather than installation, and still carries the commands",
     "bin/llm_chat:render_briefing": "attribution, fencing, the empty case and "
         "a hostile briefing all asserted directly",
     "bin/llm_chat:do_briefing": "every branch asserted directly, including "
@@ -5650,7 +5741,7 @@ NOT_SWEPT = {
         "written correctly; the bound is asserted directly",
     "bin/llm-chat-slack:write_reply_state": "asserted directly for the bound, "
         "and through every relay test for the round trip",
-    "bin/llm-chat-slack:replies": "asserted directly against the HTTP seam — "
+    "bin/llm-chat-slack:Slack.replies": "asserted directly against the HTTP seam — "
         "the endpoint, that it is a query rather than a body, and the ts",
     "triggers/answer-when-asked:refusal": "asserted directly — it must name "
         "the room, the asker, the question and the exact say command, because "
@@ -5797,7 +5888,6 @@ NOT_SWEPT = {
     "bin/llm_chat:do_reopen": "SHOULD BE SWEPT — the cap refusal is easy to lose",
     "bin/llm_chat:install_hook": "SHOULD BE SWEPT — failure reporting only",
     "bin/llm_chat:main": "dispatch only; every subcommand asserted directly",
-    "bin/llm_chat:message_source_placeholder": "unused",
     "bin/llm-chat-deliver:mark_fired": "SHOULD BE SWEPT — best-effort by design, "
                                        "but its silence on failure is load-bearing",
     "bin/llm-chat-deliver:main": "the notice and delivery paths ARE swept via "
@@ -5805,8 +5895,6 @@ NOT_SWEPT = {
     "bin/llm-chat-wake:main": "the loop's exits are swept via superseded/orphaned",
     "bin/llm-chat-wake:wake": "exit code and stderr asserted directly",
     "bin/llm-chat-wake:still_worth_listening": "all outcomes asserted directly",
-    "bin/llm-chat-wake:claim_pidfile": "SHOULD BE SWEPT — newest-wins is the "
-                                       "property that stops N wake-ups per message",
     # claim-after: thin seams around the shared claim module.
     "bin/llm-chat-deliver:run": "the CLI runner the claim module calls; every "
         "delivery test that stands in for subprocess sees its calls through "
@@ -5941,10 +6029,39 @@ def candidates():
         # "0 unaccounted". A sibling project hit exactly that — a discriminator
         # that undercounted made the gap hide in the candidate set rather than
         # in the exclusions, which is the harder place to see it.
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                found["%s:%s" % (relative, node.name)] = (node.lineno,
-                                                          node.end_lineno)
+        for name, node in qualified_defs(tree):
+            found["%s:%s" % (relative, name)] = (node.lineno, node.end_lineno)
+    return found
+
+
+def qualified_defs(tree):
+    """(dotted name, node) for every def in a module, at any depth.
+
+    QUALIFIED, NOT BARE. Keyed by `node.name`, `get` in four classes was ONE
+    dict entry: the last def walked kept the span, the other three left the
+    denominator, and a mutation or an excuse aimed at one of them was booked
+    against whichever came last. 667 keys over 705 defs, measured, and
+    nothing said so — a def that is not a candidate cannot be unaccounted.
+
+    The path runs through enclosing classes AND functions, so a closure is
+    `listen.wait_sec` and a handler built inside a factory is
+    `make_handler.Handler.do_GET`. A module-level def keeps its bare name.
+    test/run.py's body_spans uses this too, so the inert-exclusion check and
+    the candidate set can never disagree about what a key names.
+    """
+    found = []
+
+    def visit(node, prefix):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                  ast.ClassDef)):
+                name = prefix + child.name
+                if not isinstance(child, ast.ClassDef):
+                    found.append((name, child))
+                visit(child, name + ".")
+            else:
+                visit(child, prefix)
+    visit(tree, "")
     return found
 
 

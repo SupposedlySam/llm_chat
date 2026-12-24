@@ -6,6 +6,7 @@ TIMEOUT seconds (LLM_CHAT_HTTP_TIMEOUT), and a SLOW fault answers well after
 that, so a case takes a second or two rather than the default ten.
 """
 import glob
+import json
 import os
 import re
 import time
@@ -387,6 +388,90 @@ class OnceTest(LandedCase):
         again = self.run_("say", room, "ok", "--once", "A")
         self.assertIn("sent #2", again.out, again)
         self.assertEqual(self.texts(room), [(1, "ok"), (2, "ok")])
+
+    # THE RECORD ON DISK, aged by hand. The 7-day prune reads the wall clock
+    # and the record has no clock seam, so instead of moving the clock these
+    # move the entry: rewrite its `at` to eight days ago and let the next
+    # --once send's save do the pruning.
+    def once_files(self, agent="acme"):
+        return glob.glob(os.path.join(self.sandbox, "store", "room-state",
+                                      "**", agent + ".once.json"),
+                         recursive=True)
+
+    def age_entry(self, key, **changes):
+        (path,) = self.once_files()
+        with open(path) as f:
+            record = json.load(f)
+        record["entries"][key].update(
+            at=int(time.time() * 1000) - 8 * 24 * 3600 * 1000, **changes)
+        with open(path, "w") as f:
+            json.dump(record, f)
+
+    @proves("SAY-015")
+    def test_an_entry_IN_DOUBT_outlives_the_prune_however_old(self):
+        """In doubt means the message may be stored. Dropping that entry
+        frees the key, and the next send with it stores the text a second
+        time: the one thing --once exists to prevent."""
+        room = self.opened()
+        self.ok("say", room, "hello", "--once", "k1")
+        # As though the answer was lost a week ago: stored, never confirmed.
+        self.age_entry("k1", seq=None, after=0)
+        self.ok("say", room, "x", "--once", "k2")         # saves, so prunes
+        again = self.run_("say", room, "hello", "--once", "k1")
+        self.assertEqual(again.code, 0, again)
+        self.assertIn("already stored as #1", again.out)
+        self.assertEqual(self.texts(room), [(1, "hello"), (2, "x")])
+
+    @proves("SAY-015")
+    def test_a_CONFIRMED_entry_past_seven_days_is_dropped(self):
+        """The prune's other half: a confirmed key is kept a week, then
+        forgotten, so the record does not grow forever. Forgotten, the key
+        is free and takes a new text instead of being refused for it."""
+        room = self.opened()
+        self.ok("say", room, "first", "--once", "a")
+        self.age_entry("a")
+        self.ok("say", room, "x", "--once", "b")          # saves, so prunes
+        again = self.run_("say", room, "second", "--once", "a")
+        self.assertEqual(again.code, 0, again)
+        self.assertIn("sent #3", again.out)
+
+    @proves("SAY-015")
+    def test_a_record_unwritable_after_the_send_is_a_NOTE_not_a_failure(self):
+        """The claim was written, the message is stored, and only the
+        confirm cannot be: the send succeeded and must say so, exit 0, with
+        a note — not exit non-zero, which a retrying caller reads as 'send
+        it again'."""
+        room = self.opened()
+        self.server.delay("messages", "create", SLOW, times=1)
+        process = self.started("say", room, "hello", "--once", "k1",
+                               piped=True)
+        self.until(lambda: self.server.wrote("messages", "create"),
+                   "the request")
+        (path,) = self.once_files()          # the claim, already on disk
+        os.chmod(os.path.dirname(path), 0o500)
+        self.addCleanup(os.chmod, os.path.dirname(path), 0o700)
+        out, err = process.communicate(timeout=30)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(process.returncode, 0, (out, err))
+        self.assertIn("sent #1", out)
+        self.assertIn("NOTE", err)
+        self.assertIn("could not record", err)
+        self.assertEqual(self.texts(room), [(1, "hello")])
+
+    @proves("SAY-015")
+    def test_a_deleted_rooms_record_is_removed_by_the_new_rooms_first(self):
+        """The row id in the path is what keeps the new room correct; this is
+        the housekeeping beside it. Without it every delete-and-reopen leaves
+        a record behind that nothing will ever read again."""
+        room = self.opened()
+        self.ok("say", room, "hello", "--once", "k1")
+        (old,) = self.once_files()
+        self.ok("delete", room, "--yes")
+        self.opened(room=room)
+        self.ok("say", room, "hello", "--once", "k1")
+        self.assertFalse(os.path.exists(old), "the old room's record is kept")
+        (new,) = self.once_files()
+        self.assertNotEqual(new, old)
 
 
 # ── the setting ─────────────────────────────────────────────────────────────
