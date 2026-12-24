@@ -80,6 +80,17 @@ class BriefingTest(Case):
         self.assertEqual(self.room_info(room)["briefing"].strip(),
                          "from stdin\nrule two")
 
+    @proves("BRIEF-001b")
+    def test_the_house_rules_are_refused_from_someone_not_in_the_room(self):
+        room = self.opened("--briefing", "kept")
+        result = self.cli("briefing", room, "rules from outside",
+                          "--as", "carol", agent=None)
+        self.assertEqual(result.code, 1, result)
+        self.assertIn("join %s" % room, result.err)
+        info = self.room_info(room)
+        self.assertEqual(info["briefing"], "kept")
+        self.assertEqual(info["briefing_by"], "acme")
+
     @proves("BRIEF-001")
     def test_the_house_rules_are_at_most_2000_characters(self):
         room = self.opened("--briefing", "kept")

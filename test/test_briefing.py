@@ -100,6 +100,8 @@ class SetTest(unittest.TestCase):
         self.real = cli.call
         cli.call = self.server.call
         self.server.channel("room")
+        self.server.membership("room", "alice")
+        self.server.membership("room", "carol")
 
     def tearDown(self):
         cli.call = self.real
@@ -127,6 +129,19 @@ class SetTest(unittest.TestCase):
 
     def test_echoes_what_was_set(self):
         self.assertIn("be brief", self.set("be brief"))
+
+    def test_refuses_someone_not_in_the_room(self):
+        """Every joiner reads the rules as the room's own, so they are written
+        by somebody in it. `topic` and `close` hold the same line."""
+        self.set("the real rules")
+        with self.assertRaises(SystemExit) as caught:
+            self.set("rules from outside", identity="mallory")
+        self.assertIn("mallory is not a member of room", str(caught.exception))
+        self.assertIn("llm_chat join room --as mallory",
+                      str(caught.exception))
+        chan = self.server.get_channel("room")
+        self.assertEqual(chan["briefing"], "the real rules")
+        self.assertEqual(chan["briefing_by"], "alice")
 
     def test_refuses_a_room_that_does_not_exist(self):
         with self.assertRaises(SystemExit) as caught:
@@ -259,6 +274,7 @@ class DispatchTest(unittest.TestCase):
         self.real, self.argv = cli.call, sys.argv
         cli.call = self.server.call
         self.server.channel("room")
+        self.server.membership("room", "alice")
 
     def tearDown(self):
         cli.call, sys.argv = self.real, self.argv

@@ -129,6 +129,14 @@ class RestrictTest(unittest.TestCase):
             self.assertEqual(code, 1, argv)
             self.assertIn("refused", text, argv)
 
+    def test_the_help_names_every_verb_it_holds(self):
+        """It was a second list, and `setup` was missing from it."""
+        code, out = self.run_cli("restrict", "--help")
+        self.assertEqual(code, 0, out)
+        said = " ".join(out.split())
+        for verb in cli.RESTRICTED_VERBS:
+            self.assertRegex(said, r"\b%s\b" % verb)
+
     def test_reading_and_leaving_are_not_held(self):
         self.assertNotIn("read", cli.RESTRICTED_VERBS)
         self.assertNotIn("leave", cli.RESTRICTED_VERBS)

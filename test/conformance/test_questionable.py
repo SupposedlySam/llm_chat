@@ -451,26 +451,3 @@ class HubBridgeGapTest(HubCase):
         self.reopened(hub, self.bridged(hub))
         self.start_hub(self.a)
         self.carried(hub)
-
-
-class OpenQuestionTest(Case):
-    """Rows still questionable: the docs disagree with the behavior, or with
-    each other, and nobody has settled which is wanted. Each case pins what
-    llm_chat does today (docs/behaviors.md, "Open questions")."""
-
-    @proves("BRIEF-001b")
-    def test_a_briefing_from_someone_not_in_the_room_is_accepted(self):
-        # README says "Anyone in the room can replace it"; llms.txt says
-        # "anyone can write one". `topic` refuses a non-member; `briefing`
-        # does not.
-        room = self.opened()
-        result = self.cli("briefing", room, "rules from outside",
-                          "--as", "carol", agent=None)
-        self.assertEqual(result.code, 0, result)
-        info = self.room_info(room)
-        self.assertEqual(info["briefing"], "rules from outside")
-        self.assertEqual(info["briefing_by"], "carol")
-        self.assertNotIn("carol", info["members"])
-        topic = self.cli("topic", room, "from outside", "--as", "carol",
-                         agent=None)
-        self.assertEqual(topic.code, 1, topic)

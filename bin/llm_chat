@@ -3007,6 +3007,22 @@ def get_membership(server, channel, identity):
     return found[0] if found else None
 
 
+def require_member(server, channel, identity, so):
+    """Refuse a verb that belongs to the room's members, saying why.
+
+    ONE CHECK FOR EVERY SUCH VERB. Each used to carry its own, and `briefing`
+    had none: a name that was never in a room could replace the rules every
+    joiner reads.
+    """
+    if get_membership(server, channel, identity) is None:
+        raise SystemExit(f"{identity} is not a member of {channel}, so {so}")
+
+
+def join_first(channel, identity):
+    """The remedy for a verb that is right once you are in the room."""
+    return f"  Join it first: llm_chat join {channel} --as {identity}"
+
+
 @writes
 def do_join(server, name, identity, topic, max_messages, announce,
              broadcast=False, briefing=None):
@@ -3394,10 +3410,17 @@ def render_briefing(chan):
 
 @writes
 def do_briefing(server, name, identity, text):
-    """Set or replace a room's house rules."""
+    """Set or replace a room's house rules.
+
+    MEMBERSHIP IS REQUIRED, as for `topic`: every joiner is shown these as the
+    room's own rules, so they are written by somebody in it.
+    """
     chan = get_channel(server, name)
     if chan is None:
         raise SystemExit(f"no channel called {name}")
+    require_member(server, name, identity,
+                   "its house rules are not yours to set.\n"
+                   + join_first(name, identity))
     if len(text) > MAX_BRIEFING:
         # A briefing greets every joiner, so an unbounded one is the delivery
         # cap's problem wearing a different hat: one person's essay spending
@@ -3444,11 +3467,9 @@ def do_topic(server, name, identity, text):
     chan = get_channel(server, name)
     if chan is None:
         raise SystemExit(f"no channel called {name}")
-    if get_membership(server, name, identity) is None:
-        raise SystemExit(
-            f"{identity} is not a member of {name}, so its topic is not yours "
-            f"to change.\n  Join it first: llm_chat join {name} --as "
-            f"{identity}")
+    require_member(server, name, identity,
+                   "its topic is not yours to change.\n"
+                   + join_first(name, identity))
     old = chan.get("topic")
     if old == text:
         print(f"{name}'s topic is already: {text}")
@@ -6605,13 +6626,11 @@ def do_delete(server, name, identity, yes=False):
     chan = get_channel(server, name)
     if chan is None:
         raise SystemExit(f"no channel called {name}")
-    if get_membership(server, name, identity) is None:
-        raise SystemExit(
-            f"{identity} has not joined {name}, so cannot delete it.\n"
-            f"  There is no owner — but deleting a room you were never in is\n"
-            f"  somebody else's conversation disappearing. Join it first if\n"
-            f"  that is genuinely what you mean to do."
-        )
+    require_member(server, name, identity,
+                   "it is not yours to delete.\n"
+                   "  There is no owner — but deleting a room you were never "
+                   "in is\n  somebody else's conversation disappearing. Join "
+                   "it first if\n  that is genuinely what you mean to do.")
 
     members = rows(server, "memberships", eq("channel", name))
     waiting = sorted(m["identity"] for m in members if not m.get("done"))
@@ -6691,12 +6710,11 @@ def do_close(server, name, identity, reason):
         print(f"{name} is already closed — "
               f"{chan.get('closed_reason') or 'no reason given'}")
         return
-    if get_membership(server, name, identity) is None:
-        raise SystemExit(
-            f"{identity} is not a member of {name}, so it is not yours to "
-            f"end.\n  Anyone may `reopen` a room — reviving one is "
-            f"recoverable — but closing\n  it stops every member being woken "
-            f"and only somebody in it can know that is right.")
+    require_member(server, name, identity,
+                   "it is not yours to end.\n  Anyone may `reopen` a room — "
+                   "reviving one is recoverable — but closing\n  it stops "
+                   "every member being woken and only somebody in it can know "
+                   "that is right.")
     # SAID IN THE ROOM BEFORE IT SHUTS, because afterwards nothing can be.
     # `say` refuses on a closed channel, so a closure announced after the fact
     # is a closure nobody in the room ever hears about — they simply find the
@@ -10813,9 +10831,10 @@ def build_parser():
                             "to the rooms it may write in")
     p.add_argument("--project", required=True,
                    help="the project to confine: it, and any directory "
-                        "inside it, may then say, join, open, topic, "
-                        "briefing, close, reopen, mode and delete only in "
-                        "the allowed rooms. Reading and leaving stay open")
+                        "inside it, may then "
+                        + ", ".join(RESTRICTED_VERBS[:-1])
+                        + f" and {RESTRICTED_VERBS[-1]} only in the allowed "
+                        "rooms. Reading and leaving stay open")
     p.add_argument("--rooms", type=lambda s: [r.strip() for r in s.split(",")
                                               if r.strip()],
                    help="comma-separated rooms it may write in. Without "

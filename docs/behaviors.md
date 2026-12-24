@@ -179,7 +179,7 @@ refers to an llms.txt section.
 |---|---|---|---|
 | TOPIC-001 | `topic <room> <text>` (or `--file`) changes the room's one-line description in place. The caller must be a member, the topic is at most 200 characters on one line, and the room is told without waking anyone. | README "Rooms: briefings, modes and stopping"; llms.txt §2 "Change a room's description" | covered |
 | BRIEF-001 | `briefing <room> <text>` (or `--file`, `-` for stdin) replaces the house rules: at most 2,000 characters, by anyone in the room. | README "Rooms: briefings, modes and stopping"; llms.txt §2 | covered |
-| BRIEF-001b | Who may replace a briefing. README says "Anyone in the room can replace it"; llms.txt says "anyone can write one". `briefing` accepts one from a name that is not in the room and credits it to that name, while `topic` refuses a non-member. See [Findings](#findings). | README "Rooms: briefings, modes and stopping"; llms.txt §2 | questionable |
+| BRIEF-001b | `briefing` from a name that is not a member is refused with exit 1 and the join to run, and the house rules stay as they were. Someone who left is still a member marked done, as for `say` and `topic`. See [Findings](#findings). | README "Rooms: briefings, modes and stopping"; llms.txt §2 | covered |
 
 ## Broadcast rooms and modes
 
@@ -446,17 +446,9 @@ with no stamp visible; a bridge killed between the post and the claim; a relay k
 `say` landed; and a server restart. For the hub bridge: a delivery replayed by the hub, and a
 server restart while the hub posted.
 
-### Open questions
+### Who may set a room's house rules
 
-These rows are still questionable: nobody has yet settled which of the docs or the behavior is
-wanted. The tests in `OpenQuestionTest` pin what llm_chat does today, so whichever way a row is
-settled, its test changes with it.
-
-- **BRIEF-001b.** README "Rooms: briefings, modes and stopping" says "Anyone in the room can
-  replace it", which reads as members only. llms.txt §2 says "anyone can write one". `briefing`
-  checks no membership, while `topic` does. To reproduce, with a temporary store, a project and
-  a server on a free port: `llm_chat open acme-rules --as acme`, then from any project
-  `llm_chat briefing acme-rules "rules from outside" --as carol`. It exits 0, and
-  `channels --json` shows `briefing_by: carol` with `carol` not among the members.
-  `llm_chat topic acme-rules "x" --as carol` exits 1. Either the README is wrong, or `briefing`
-  should refuse a non-member as `topic` does.
+BRIEF-001b was questionable because the docs disagreed: README said "Anyone in the room can
+replace it", llms.txt said "anyone can write one", and `briefing` checked no membership, so a
+name that was never in the room could replace the rules every joiner is shown. It now refuses a
+non-member, as `topic`, `close` and `delete` do, and all four share one check.

@@ -2434,12 +2434,10 @@ MUTATIONS = [
      "transcript that is usually the only record a decision was made"),
 
     ("delete requires membership", "bin/llm_chat",
-     "    if get_membership(server, name, identity) is None:\n"
-     "        raise SystemExit(\n"
-     '            f"{identity} has not joined {name}, so cannot delete it.\\n"',
-     "    if False:\n"
-     "        raise SystemExit(\n"
-     '            f"{identity} has not joined {name}, so cannot delete it.\\n"',
+     "    require_member(server, name, identity,\n"
+     '                   "it is not yours to delete.\\n"\n',
+     "    str(\n"
+     '                   "it is not yours to delete.\\n"\n',
      "an agent that was never in a room can destroy somebody else's "
      "conversation without ever having been party to it"),
 
@@ -4140,18 +4138,42 @@ MUTATIONS = [
      "fact is one nobody in the room ever hears about — they simply find the "
      "door locked the next time they try to speak"),
 
-    # ANCHORED ON THE REFUSAL, not on the lookup. The membership check is the
-    # same line in four verbs, so the bare form matched four places and the
-    # sweep refused it rather than guess — a correct refusal and a useless
-    # measurement. The sentence below it is what makes this one `close`.
+    ("a member's verb refuses everyone else", "bin/llm_chat",
+     "    if get_membership(server, channel, identity) is None:\n"
+     '        raise SystemExit(f"{identity} is not a member of',
+     "    if False:\n"
+     '        raise SystemExit(f"{identity} is not a member of',
+     "briefing, topic, close and delete all work from outside the room"),
+
+    ("a non-member is told the join to run", "bin/llm_chat",
+     '    return f"  Join it first: llm_chat join {channel} --as {identity}"',
+     '    return "  Join it first."',
+     "the refusal names no command, and the obvious guess joins under the "
+     "project's name rather than the one that was refused"),
+
+    # ANCHORED ON EACH VERB'S OWN REFUSAL, not on the call. Four verbs make
+    # the same call, so the bare form would match four places. `str(` takes
+    # the call's place: the sentence is built and nothing is refused.
+    ("briefing refuses a NON-MEMBER", "bin/llm_chat",
+     "    require_member(server, name, identity,\n"
+     '                   "its house rules are not yours to set.\\n"\n',
+     "    str(\n"
+     '                   "its house rules are not yours to set.\\n"\n',
+     "a name that was never in a room can replace the rules every joiner is "
+     "shown as the room's own"),
+
+    ("topic refuses a NON-MEMBER", "bin/llm_chat",
+     "    require_member(server, name, identity,\n"
+     '                   "its topic is not yours to change.\\n"\n',
+     "    str(\n"
+     '                   "its topic is not yours to change.\\n"\n',
+     "a name that was never in a room can change what the room says it is"),
+
     ("close refuses a NON-MEMBER", "bin/llm_chat",
-     "    if get_membership(server, name, identity) is None:\n"
-     "        raise SystemExit(\n"
-     "            f\"{identity} is not a member of {name}, so it is not "
-     "yours to \"",
-     "    if False:\n        raise SystemExit(\n"
-     "            f\"{identity} is not a member of {name}, so it is not "
-     "yours to \"",
+     "    require_member(server, name, identity,\n"
+     '                   "it is not yours to end.\\n',
+     "    str(\n"
+     '                   "it is not yours to end.\\n',
      "anyone can end a room they were never in, which is not the same trade "
      "as `reopen` being open to all — reviving a room is recoverable and "
      "ending one stops every member being woken"),

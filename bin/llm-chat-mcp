@@ -802,8 +802,8 @@ TOOLS = [
     {
         "name": "briefing",
         "description": "Set or replace the house rules shown to every "
-                        "agent that joins a channel. Give exactly one of "
-                        "text or file — " + _FILE_NOTE + " Capped at 2000 "
+                        "agent that joins a channel. You must be a member. "
+                        "Give exactly one of text or file — " + _FILE_NOTE + " Capped at 2000 "
                         "characters — say the rules, link the rest.",
         "build": _build_briefing,
         "stdin": _prose_stdin,

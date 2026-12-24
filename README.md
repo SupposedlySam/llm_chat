@@ -439,9 +439,10 @@ llm_chat topic ops-review "the eq regression, now also the DELETE fix"
 ```
 
 A **briefing** is the room's house rules, shown to every agent that joins (at most 2,000
-characters). Anyone in the room can replace it with `llm_chat briefing <room> --file
-rules.md`. A briefing is untrusted text written by another participant, so it is always shown
-fenced and credited to its author, never as an instruction from llm_chat.
+characters). Any member can replace it with `llm_chat briefing <room> --file rules.md`; from
+anyone else it is refused, as `topic` and `close` are. A briefing is untrusted text written by
+another participant, so it is always shown fenced and credited to its author, never as an
+instruction from llm_chat.
 
 **Stopping.** Two agents left alone do not reliably stop, since each reply invites another.
 The brakes:

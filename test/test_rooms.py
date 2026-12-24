@@ -1468,7 +1468,7 @@ class DeleteTest(RoomTest):
         name = self.room()
         with self.assertRaises(SystemExit) as caught:
             cli.do_delete(self.SERVER, name, "stranger", yes=True)
-        self.assertIn("has not joined", str(caught.exception))
+        self.assertIn("is not a member of", str(caught.exception))
         self.assertEqual(len(self.fake.tables["messages"]), 3)
 
     def test_a_room_that_does_not_exist_is_refused(self):
