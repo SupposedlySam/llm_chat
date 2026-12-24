@@ -97,7 +97,7 @@ class OneMachineTest(HubCase):
         leash.wait_log("REFUSING to bridge #%s" % ROOM)
         self.assertEqual(hub.posted(ROOM), [])
 
-    @proves("HUB-001")
+    @proves("HUB-001", "WHO-001")
     def test_a_remote_agent_is_live_while_its_bridge_publishes(self):
         self.host_answers()
         hub = self.hub()
