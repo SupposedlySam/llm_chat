@@ -33,7 +33,10 @@ def snapshot(root):
     for where, _, files in os.walk(root):
         for name in files:
             path = os.path.join(where, name)
-            st = os.lstat(path)
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                continue        # removed while this walked
             found[path] = (st.st_size, st.st_mtime_ns)
     return found
 

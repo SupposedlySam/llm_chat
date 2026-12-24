@@ -27,6 +27,25 @@ OWN_STATE = os.path.join(ROOT, ".llm_chat")
 OWN_PROGRAMS = os.path.dirname(DEFAULT_EXE)
 
 
+def written_about(words, root, before):
+    """Files under `root` that changed since `before` and name any of `words`.
+
+    Not every change: an agent live in this checkout writes its own marks here
+    every few seconds."""
+    found = []
+    for path, state in snapshot(root).items():
+        if before.get(path) == state:
+            continue
+        try:
+            with open(path, errors="replace") as f:
+                text = path + f.read()
+        except OSError:
+            continue        # already gone again, so nobody left it here
+        if any(word in text for word in words):
+            found.append(path)
+    return found
+
+
 def hook_programs(case, agent="acme"):
     """The program each registered hook command runs, by file name."""
     path = os.path.join(case.project(agent), ".claude", "settings.local.json")
@@ -84,7 +103,8 @@ class DoctorTest(Case):
         # server keeps its store
         self.assertNotIn(OWN_PROGRAMS + os.sep, report)
         self.assertNotIn(OWN_STATE, report)
-        self.assertEqual(snapshot(OWN_STATE), before)
+        self.assertEqual(written_about((self.room_name, self.sandbox),
+                                       OWN_STATE, before), [])
 
     @proves("DOC-001")
     def test_warns_when_run_from_another_copy_than_the_hooks_use(self):
