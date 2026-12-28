@@ -89,6 +89,11 @@ AGE_KEY_OK = re.compile(r"^age1[02-9ac-hj-np-z]{58}$")
 # said anything; it creates a proxy there and posts nothing.
 KINDS = ("say", "join", "leave", "topic", "close")
 MAX_TEXT = 20000
+# ENOUGH FOR ANY LEGAL MESSAGE. A character JSON escapes takes 6 bytes, and one
+# outside the basic plane 12, so 4 per character refused long legal messages.
+MAX_BODY = 16 * MAX_TEXT
+# How much of a body over the limit is read off the wire before the answer.
+DRAIN_MAX = 4 * 1024 * 1024
 MAX_PAGE = 500
 CERTS_TTL_SEC = 3600
 PRESENCE_MAX = 200
@@ -479,7 +484,8 @@ def make_handler(hub):
             try:
                 body = None
                 length = int(self.headers.get("Content-Length") or 0)
-                if length > 4 * MAX_TEXT:
+                if length > MAX_BODY:
+                    self._throw_away(length)
                     raise Refused(413, "body too large")
                 if length:
                     try:
@@ -500,6 +506,20 @@ def make_handler(hub):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+
+        def _throw_away(self, length):
+            """Read a refused body and keep none of it.
+
+            Closing with bytes unread resets the connection, and the reset
+            overtakes the answer: of 40 bodies of 3 MB, none saw its 413.
+            Bounded, because no credential has been looked at yet.
+            """
+            left = min(length, DRAIN_MAX)
+            while left > 0:
+                got = self.rfile.read(min(left, 65536))
+                if not got:
+                    return
+                left -= len(got)
 
         def do_GET(self):
             self._serve("GET")

@@ -255,7 +255,11 @@ class Hub:
         return status, payload
 
     def _request(self, method, path, body=None):
-        data = json.dumps(body).encode() if body is not None else None
+        # UTF-8, NOT ESCAPES. A hub limits a body's BYTES and a message's
+        # characters. An escaped "✓" is six bytes against three, so a long
+        # legal message was refused on every retry, and its room stopped.
+        data = (json.dumps(body, ensure_ascii=False).encode()
+                if body is not None else None)
         request = urllib.request.Request(self.base + path, data=data,
                                          method=method, headers=self.headers)
         try:

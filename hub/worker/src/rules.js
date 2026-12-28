@@ -6,7 +6,11 @@
 
 export const MAX_TEXT = 20000;
 export const MAX_PAGE = 500;
-export const MAX_BODY = 4 * MAX_TEXT;
+// Enough for any legal message: a character JSON escapes takes 6 bytes, and
+// one outside the basic plane 12.
+export const MAX_BODY = 16 * MAX_TEXT;
+// How much of a body over the limit is read off the wire before the answer.
+export const DRAIN_MAX = 4 * 1024 * 1024;
 export const PRESENCE_MAX = 200;
 export const KINDS = ["say", "join", "leave", "topic", "close"];
 

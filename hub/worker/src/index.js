@@ -10,7 +10,7 @@ import { env as startupEnv } from "cloudflare:workers";
 import { AccessVerifier, accessNamespaces, accessWelcome } from "./access.js";
 import { ConfigError, configFromEnv, refuseInsecure } from "./config.js";
 import { Hub } from "./hub.js";
-import { MAX_BODY, Refused } from "./rules.js";
+import { DRAIN_MAX, MAX_BODY, Refused } from "./rules.js";
 
 export { HubDirectory, RoomLog } from "./objects.js";
 
@@ -54,7 +54,10 @@ export function hubFromEnv(env) {
  * 413 whoever sends it. */
 async function readBody(request) {
   const declared = Number(request.headers.get("Content-Length") || 0);
-  if (declared > MAX_BODY) throw new Refused(413, "body too large");
+  if (declared > MAX_BODY) {
+    await throwAway(request.body);
+    throw new Refused(413, "body too large");
+  }
   const text = await request.text();
   if (new TextEncoder().encode(text).length > MAX_BODY) {
     throw new Refused(413, "body too large");
@@ -64,6 +67,18 @@ async function readBody(request) {
     return JSON.parse(text);
   } catch {
     throw new Refused(400, "body is not JSON");
+  }
+}
+
+/** Reads a refused body and keeps none of it. Answering with bytes still
+ * arriving resets the connection, and the sender sees no 413. Bounded, because
+ * no credential has been looked at yet. */
+async function throwAway(body) {
+  if (!body) return;
+  let left = DRAIN_MAX;
+  for await (const chunk of body) {
+    left -= chunk.length;
+    if (left <= 0) return;
   }
 }
 

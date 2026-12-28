@@ -811,6 +811,35 @@ class OverHttpTest(unittest.TestCase):
         self.assertEqual(self.over_http(lambda: hub.request(
             "PUT", "/v1/presence", {"live": ["jonah.acme"]}))[0], 200)
 
+    def post(self, text):
+        return self.served_in_background(lambda: self.client().request(
+            "POST", "/v1/rooms/%s/messages" % ROOM,
+            {"from": "jonah.acme", "text": text, "origin_seq": 1}))
+
+    def test_a_LONG_text_goes_as_utf_8(self):
+        """Escaped, it is 120000 bytes, over the limit a hub deployed before
+        this one has. That room then stopped at the message for good."""
+        self.addCleanup(setattr, hub_mod, "MAX_BODY", hub_mod.MAX_BODY)
+        hub_mod.MAX_BODY = 80000
+        self.assertEqual(self.post("✓" * 20000)[0], 201)
+
+    def test_a_refused_body_is_read_only_SO_FAR(self):
+        """No credential has been looked at yet, so what a sender claims to
+        be sending cannot decide how much is read."""
+        handler = hub_mod.make_handler(None)
+        served = handler.__new__(handler)
+        read = []
+
+        class Endless:
+            def read(self, n):
+                read.append(n)
+                return b"x" * n
+        served.rfile = Endless()
+        served._throw_away(hub_mod.DRAIN_MAX * 3)
+        self.assertEqual(sum(read), hub_mod.DRAIN_MAX)
+        served.rfile = io.BytesIO(b"it hung up")
+        served._throw_away(100)
+
     def test_a_refusal_arrives_as_its_status_and_reason(self):
         status, body = self.served_in_background(lambda: self.client().request(
             "POST", "/v1/rooms/%s/messages" % ROOM,

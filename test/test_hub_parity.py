@@ -66,6 +66,9 @@ def send(url, step):
     except urllib.error.HTTPError as refused:
         with refused:
             return refused.code, _body(refused)
+    except OSError as dropped:
+        # No answer is a wrong answer, for the assertion on it to fail.
+        return 0, "no answer: %s" % dropped
 
 
 class PythonHub:

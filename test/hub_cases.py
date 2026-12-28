@@ -210,10 +210,7 @@ class Step:
             return self.raw
         if self.body is ABSENT:
             return None
-        # UTF-8, not \u escapes, so a 20000-character non-ASCII text fits
-        # under the 80000-byte body cap and the case can reach the character
-        # limit. (bin/llm-chat-bridge sends \u escapes, six bytes for a "✓",
-        # so its own ceiling for such text is the body cap, not this one.)
+        # UTF-8, as bin/llm-chat-bridge sends it.
         return json.dumps(self.body, ensure_ascii=False).encode()
 
 
@@ -400,6 +397,11 @@ CASES = [
         Step("POST", R, 201, {"seq": 1, "new": True},
              body=msg(1, text="✓" * 20000)),
     ]),
+    Case("escaping a legal text does not make it too large", [
+        # json.dumps escapes by default: 12 bytes for one emoji.
+        Step("POST", R, 201, {"seq": 1, "new": True},
+             raw=json.dumps(msg(1, text="😀" * 20000)).encode()),
+    ]),
     Case("since must be a number", [
         Step("GET", R + "?since=x", 400, {"error": "since must be a number"}),
         Step("GET", R + "?since=1.5", 400),
@@ -412,7 +414,11 @@ CASES = [
     ]),
     Case("a body too large is a 413, before the credential is read", [
         Step("POST", R, 413, {"error": "body too large"},
-             raw=b'"' + b"x" * 80000 + b'"', as_=None),
+             raw=b'"' + b"x" * 320000 + b'"', as_=None),
+        # Bigger than any socket buffer: the answer must survive a body the
+        # hub does not want.
+        Step("POST", R, 413, {"error": "body too large"},
+             raw=b'"' + b"x" * 3000000 + b'"', as_=None),
     ]),
     Case("an unknown route or method on a route is a 404", [
         Step("GET", "/v1/nowhere", 404, {"error": "no such endpoint"}),
