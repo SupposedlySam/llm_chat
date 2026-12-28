@@ -322,6 +322,22 @@ class DoorbellTest(unittest.TestCase):
         self.assertIsNotNone(self.bind())
         self.assertIsNone(self.bind())
 
+    def test_a_BUSY_listener_keeps_its_doorbell(self):
+        """On macOS a connect to a full queue is refused at once, exactly as
+        a dead socket refuses. With a queue of 16, the seventeenth caller
+        waiting on a listener busy elsewhere was told nobody is there, and
+        the next listener unlinked the live bell."""
+        self.assertIsNotNone(self.bind())
+        for n in range(100):
+            caller = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.open.append(caller)
+            caller.settimeout(1)
+            try:
+                caller.connect(self.path())
+            except OSError as e:
+                self.fail("caller %d found nobody there: %r" % (n + 1, e))
+        self.assertIsNone(self.bind(), "a busy listener lost its doorbell")
+
     def test_a_STALE_socket_is_reclaimed(self):
         """The other half. Refusing to reclaim a dead waker's socket would make
         the doorbell permanently unusable after any crash — paired with the

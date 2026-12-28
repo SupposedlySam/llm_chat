@@ -5309,9 +5309,10 @@ def bell_answers(channel, identity, server=None, timeout=1.0):
         probe.close()
 
 
-# A stuck listener (backlog full) blocks a connect until it times out. Per
-# probe and per command, so `channels --live` stays bounded however many
-# rooms there are. Measured 2026-12-23: 479 memberships probed in ~100ms.
+# A stuck listener (queue full) blocks a connect until it times out on Linux;
+# macOS refuses at once, which reads as nobody there. Per probe and per
+# command, so `channels --live` stays bounded however many rooms there are.
+# Measured 2026-12-23: 479 memberships probed in ~100ms.
 LISTENER_PROBE_SEC = 0.2
 LISTENER_BUDGET_SEC = 2.0
 
@@ -5384,10 +5385,10 @@ def ring_bell(channel, identity, server, byte):
     path = os.path.join(doorbell_dir(server),
                         doorbell_name(channel, identity, server))
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    # A STUCK BELL (backlog full) holds a connect until this passes, and a
-    # ring comes after the send has landed: past the caller's deadline it
-    # would turn a sent message into a kill that reports nothing. Never 0,
-    # which would make the socket non-blocking.
+    # A STUCK BELL (queue full) holds a connect until this passes on Linux
+    # (macOS refuses it at once), and a ring comes after the send has landed:
+    # past the caller's deadline it would turn a sent message into a kill that
+    # reports nothing. Never 0, which would make the socket non-blocking.
     sock.settimeout(max(0.05, budget_cap(2)))
     try:
         sock.connect(path)

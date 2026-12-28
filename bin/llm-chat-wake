@@ -551,6 +551,14 @@ def open_doorbells(rooms):
     return bells
 
 
+# Callers that may wait on one bell while its listener is busy elsewhere. When
+# the queue is full macOS refuses the next caller at once, exactly as a dead
+# socket does (measured 2026-12-28), so `say` would report nobody there and a
+# new listener would unlink a live bell. 128 is the most macOS allows by
+# default (kern.ipc.somaxconn); a larger number is cut to it.
+BELL_QUEUE = 128
+
+
 def open_doorbell(channel, identity, server=None):
     """Listen for "something arrived", at zero cost until it does.
 
@@ -592,7 +600,7 @@ def open_doorbell(channel, identity, server=None):
     bell = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         bell.bind(path)
-        bell.listen(16)
+        bell.listen(BELL_QUEUE)
         bell.setblocking(False)
     except OSError:
         bell.close()

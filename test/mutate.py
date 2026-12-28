@@ -4345,6 +4345,12 @@ MUTATIONS = [
      "every `channels --live` and every `doctor` would ring every listener "
      "it asks about, costing each one a turn for a question"),
 
+    ("a busy listener's bell takes many waiting callers", "bin/llm-chat-wake",
+     "BELL_QUEUE = 128\n",
+     "BELL_QUEUE = 16\n",
+     "on macOS the seventeenth caller waiting on a busy listener is told "
+     "nobody is there, and the next listener unlinks its live bell"),
+
     ("the listener budget stops probing", "bin/llm_chat",
      "        if deadline is not None and time.monotonic() >= deadline:\n"
      "            break\n",
