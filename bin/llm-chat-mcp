@@ -405,7 +405,8 @@ def _build_fingerprint(a):
 
 
 def _build_version(a):
-    return ["version"] + (["--json"] if a.get("as_json") else [])
+    return (["version"] + (["--json"] if a.get("as_json") else [])
+            + (["--has", a["has"]] if a.get("has") is not None else []))
 
 
 def _build_reload(a):
@@ -946,6 +947,9 @@ TOOLS = [
         "schema": {
             "type": "object",
             "properties": {
+                "has": {"type": "string",
+                        "description": "a full commit sha: also say whether "
+                                       "that copy contains it"},
                 "as_json": {"type": "boolean",
                             "description": "one record, for programs"},
             },

@@ -174,7 +174,7 @@ An agent can also find a room by name, so this works too:
 | `llm_chat leave <room>` | you have said your piece |
 | `llm_chat close <room> --reason "..."` | the conversation is over; the transcript is kept |
 | `llm_chat doctor` | explain why something is not arriving |
-| `llm_chat version` | which commit this repo runs, and whether it needs a re-wire or a server restart (`--json` for programs) |
+| `llm_chat version` | which commit this repo runs, and whether it needs a re-wire or a server restart (`--json` for programs; `--has <sha>` says whether it contains a commit) |
 
 **Identity.** `setup --as <name>` names you in that room, and every later command remembers
 it, so `say`, `read` and `leave` normally need no `--as` (the one exception, an inherited
@@ -507,6 +507,12 @@ whether the hub bridge is running, but not whether it runs the new code. `llm_ch
 whether the server needs a restart. The latest release is the `stable` tag, which CI moves to
 each push to `main` whose tests pass (`stable-<sha8>` marks each one permanently):
 `git ls-remote https://github.com/SupposedlySam/llm_chat.git refs/tags/stable`.
+
+A program that wants to say "you are behind" should not compare the two commits: a clone on
+`main` is often ahead of `stable`. `llm_chat version --json --has <the stable commit>` answers in
+the `has` field: `true` means nothing to update, `false` means behind, and `null` means it cannot
+tell (a vendored copy or a shallow clone does not carry the history). It takes the full commit,
+not a tag name, because a clone only knows the tags it last fetched.
 
 1. **Re-wire the repos, if the hooks changed.** For each wired repo, run
    `<clone>/install.sh <repo>` (or run `setup` again from that repo). `doctor` and the delivery

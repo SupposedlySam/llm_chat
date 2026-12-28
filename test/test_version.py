@@ -8,6 +8,7 @@ git, a lamp copy through `.lamp-wish.json`, and neither was reported.
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,9 @@ from support import load  # noqa: E402
 cli = load("llm_chat")
 
 
-class CommitOfTest(unittest.TestCase):
+class TreeCase(unittest.TestCase):
+    """An empty directory, and git in it."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -33,6 +36,8 @@ class CommitOfTest(unittest.TestCase):
                                 GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
                                 GIT_COMMITTER_EMAIL="t@t"))
 
+
+class CommitOfTest(TreeCase):
     def test_a_CLONE_reports_its_HEAD(self):
         self.git("init", "-q")
         with open(os.path.join(self.tree, "f"), "w") as f:
@@ -58,6 +63,69 @@ class CommitOfTest(unittest.TestCase):
         self.assertEqual((found["commit"], found["source"]), (None, "unknown"))
 
 
+class HasTest(TreeCase):
+    """`version --has`: a copy AHEAD of the newest release has that release.
+    SRCode compared the two commits, found them different, and told sessions
+    on main that they were behind (2026-12-28)."""
+
+    def commit(self, text):
+        with open(os.path.join(self.tree, "f"), "w") as f:
+            f.write(text)
+        self.git("add", "f")
+        self.git("commit", "-q", "-m", text)
+        return cli.commit_of(self.tree)["commit"]
+
+    def setUp(self):
+        super().setUp()
+        self.git("init", "-q")
+        self.first = self.commit("one")
+        self.second = self.commit("two")
+
+    def test_a_copy_AHEAD_of_a_commit_has_it(self):
+        self.assertIs(cli.has_commit(self.tree, self.first), True)
+        self.assertIs(cli.has_commit(self.tree, self.second), True)
+
+    def test_a_copy_BEHIND_a_commit_does_not(self):
+        self.git("checkout", "-q", self.first)
+        self.assertIs(cli.has_commit(self.tree, self.second), False)
+
+    def test_a_commit_the_clone_has_NEVER_FETCHED_is_a_no(self):
+        """The usual case of being behind: git has no such object, and says
+        so with an error, not with a no."""
+        self.assertIs(cli.has_commit(self.tree, "0" * 39 + "1"), False)
+
+    def test_a_SHALLOW_clone_cannot_tell(self):
+        shallow = self.tree + "-shallow"
+        self.addCleanup(shutil.rmtree, shallow, True)
+        subprocess.run(["git", "clone", "-q", "--depth", "1",
+                        "file://" + self.tree, shallow], check=True,
+                       capture_output=True)
+        self.assertIs(cli.has_commit(shallow, self.second), True)
+        self.assertIsNone(cli.has_commit(shallow, self.first))
+
+    def test_a_VENDORED_copy_knows_only_its_own_commit(self):
+        with tempfile.TemporaryDirectory() as tree:
+            with open(os.path.join(tree, ".lamp-wish.json"), "w") as f:
+                json.dump({"sha": self.second}, f)
+            self.assertIs(cli.has_commit(tree, self.second), True)
+            self.assertIsNone(cli.has_commit(tree, self.first))
+            with open(os.path.join(tree, ".lamp-wish.json"), "w") as f:
+                json.dump({"sha": self.second[:7]}, f)
+            self.assertIs(cli.has_commit(tree, self.second), True)
+
+    def test_a_NAME_is_refused(self):
+        """`stable` here is whatever this clone last fetched, so the answer
+        would be yes for a clone months behind."""
+        with self.assertRaises(SystemExit) as refused:
+            cli.has_commit(self.tree, "stable")
+        self.assertIn("full commit sha", str(refused.exception))
+
+    def test_an_EMPTY_commit_is_refused_not_ignored(self):
+        """What a program passes when its own `git ls-remote` failed."""
+        with self.assertRaises(SystemExit):
+            cli.do_version("http://localhost:7717", as_json=True, has="")
+
+
 class VersionReportTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -81,6 +149,14 @@ class VersionReportTest(unittest.TestCase):
             code = cli.do_version("http://localhost:7717", as_json=True)
         self.assertEqual(code, 0)
         return json.loads(out.getvalue())
+
+    def test_has_is_in_the_record_ONLY_when_asked(self):
+        self.assertNotIn("has", self.report())
+        head = cli.commit_of(cli.ROOT)["commit"] or "a" * 40
+        out = io.StringIO()
+        with redirect_stdout(out):
+            cli.do_version("http://localhost:7717", as_json=True, has=head)
+        self.assertIn("has", json.loads(out.getvalue()))
 
     def test_an_UNWIRED_repo_is_told_how_to_wire_it(self):
         found = self.report()

@@ -1556,6 +1556,18 @@ MUTATIONS = [
      "(lamp-owner, who lost three wishes to it with every publish printing "
      "granted)"),
 
+    ("a commit never fetched is one this copy lacks", "bin/llm_chat",
+     '    return False if whole.stdout.strip() == "false" else None',
+     "    return None",
+     "every clone that is really behind answers `cannot tell`, because the "
+     "release it lacks is one it never fetched"),
+
+    ("--has does not take a name", "bin/llm_chat",
+     '    if not re.fullmatch(r"[0-9a-f]{40}", sha):',
+     '    if not sha:',
+     "`stable` is resolved in the clone, as old as its last fetch, so a clone "
+     "months behind is told it has the newest release"),
+
     ("a listener says when its opening look is over", "bin/llm-chat-wake",
      "        record_alive(_polling_server(), ready=True)",
      "        record_alive(_polling_server())",

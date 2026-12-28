@@ -7025,7 +7025,33 @@ def commit_of(tree):
             "dirty": None}
 
 
-def do_version(server, as_json=False):
+def has_commit(tree, sha):
+    """Does the copy at `tree` contain commit `sha`? None: cannot tell.
+
+    For whoever holds the newest release's commit and wants to say "you are
+    behind". Comparing the two commits calls a copy AHEAD of the release
+    behind too, and every main checkout is ahead until CI moves `stable`."""
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        # A name is resolved in this clone, where `stable` is as old as the
+        # last fetch: the clones that are behind would be told they are not.
+        raise SystemExit("--has takes a full commit sha (40 hex digits), "
+                         "not %r" % sha)
+    here = commit_of(tree)
+    if here["commit"] and sha.startswith(here["commit"]):
+        return True     # a vendored copy may carry a short commit
+    if here["source"] != "git":
+        return None
+    if git_in(tree, "cat-file", "-e", sha + "^{commit}").returncode == 0:
+        contains = git_in(tree, "merge-base", "--is-ancestor", sha, "HEAD")
+        if contains.returncode in (0, 1):
+            return contains.returncode == 0
+        return None
+    # Never fetched, so not in HEAD's history, unless that history is cut off.
+    whole = git_in(tree, "rev-parse", "--is-shallow-repository")
+    return False if whole.stdout.strip() == "false" else None
+
+
+def do_version(server, as_json=False, has=None):
     """What this repo runs, for a host deciding whether to say "upgrade".
 
     Asked for by showrunner-code-owner for SRCode (2026-11-12). The copy
@@ -7035,6 +7061,8 @@ def do_version(server, as_json=False):
     """
     record = version_record(server)
     copy = record["copy"]
+    if has is not None:
+        record["has"] = has_commit(copy, has)
     if as_json:
         print(json.dumps(record))
         return 0
@@ -7056,6 +7084,10 @@ def do_version(server, as_json=False):
                             "restart-server" % copy if restart
                             else "current" if restart is False
                             else "CANNOT TELL"))
+    if has is not None:
+        print("  %s %s" % ({True: "contains", False: "DOES NOT CONTAIN",
+                            None: "CANNOT TELL whether it contains"}
+                           [record["has"]], has[:12]))
     print("  latest release: %s" % LATEST_RELEASE)
     return 0
 
@@ -10935,6 +10967,9 @@ def build_parser():
                             "needs a re-wire or a server restart")
     p.add_argument("--json", dest="as_json", action="store_true",
                    help="one record, for programs")
+    p.add_argument("--has", metavar="SHA",
+                   help="also say whether that copy contains this commit "
+                        "(40 hex digits), such as the newest release's")
     p = sub.add_parser("self",
                        help="move THIS clone of llm_chat to a commit or tag "
                             "(fetches origin first)")
@@ -11050,7 +11085,7 @@ def main() -> int:
         print(wiring_fingerprint(args.of))
         return 0
     if args.cmd == "version":
-        return do_version(server, args.as_json)
+        return do_version(server, args.as_json, args.has)
     if args.cmd == "self":
         return do_self(server, args.to, args.detach, args.as_json)
     if args.cmd == "doctor":

@@ -35,8 +35,8 @@ class VersionTest(Case):
         super().setUp()
         self.gone = "http://[::1]:%d" % closed_port()
 
-    def record(self):
-        r = self.cli("version", "--json", server=self.gone)
+    def record(self, *flags):
+        r = self.cli("version", "--json", *flags, server=self.gone)
         self.assertEqual(r.code, 0, r)
         lines = [ln for ln in r.out.splitlines() if ln.strip()]
         self.assertEqual(len(lines), 1, r)
@@ -68,6 +68,17 @@ class VersionTest(Case):
         _, clone, self.program = self.clone_program()
         head = self.git("rev-parse", "HEAD", cwd=clone).stdout.strip()
         self.assertEqual(self.record()["commit"], head)
+
+    @proves("VER-002")
+    def test_has_says_whether_this_copy_holds_a_commit(self):
+        _, clone, self.program = self.clone_program()
+        head = self.git("rev-parse", "HEAD", cwd=clone).stdout.strip()
+        self.assertIs(self.record("--has", head)["has"], True)
+        self.assertIs(self.record("--has", "0" * 39 + "1")["has"], False)
+        self.assertNotIn("has", self.record())
+        named = self.cli("version", "--json", "--has", "stable",
+                         server=self.gone)
+        self.assertEqual(named.code, 1, named)
 
 
 class FingerprintTest(Case):
