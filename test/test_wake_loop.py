@@ -614,7 +614,7 @@ class WakeLoopTest(unittest.TestCase):
             real(*args, **kwargs)
             seen.append(self.alive_record().get("ready"))
         self.mod.record_alive = spy
-        self.mod.poll = lambda channel, entry: None
+        self.mod.addressed = lambda channel, entry: None
         self.mod.time = NoSleep(stop_after=3)
         self.run_main()
         self.assertGreaterEqual(len(seen), 2)

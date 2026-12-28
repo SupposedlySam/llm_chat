@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time as real_time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from support import load  # noqa: E402
@@ -555,7 +556,11 @@ class ListenLoopTest(Base):
         m.record_exit = self.exits.append
         m.joined_rooms = lambda: {"room": {"identity": "me"}}
         m.addressed = lambda channel, entry: {"wakes_me": True}
-        m.kept.block = lambda text, channel, me, waiting: text
+        # `kept` is one module for the whole process, unlike `m`
+        stub = mock.patch.object(m.kept, "block",
+                                 lambda text, channel, me, waiting: text)
+        stub.start()
+        self.addCleanup(stub.stop)
         m.poll = lambda channel, entry: list(self.messages)
         m.wake_header = lambda channel, me, info: "#" + channel
         m.render_waiting = lambda channel, me, info, waiting: "\n".join(

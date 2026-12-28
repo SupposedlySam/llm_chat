@@ -264,6 +264,18 @@ class AWorkersTroubleIsAFailureTest(FakeSuite):
         self.assertTrue(wait_for(lambda: gone(child)),
                         "the hung test's own child outlived the kill")
 
+    def test_a_unit_of_many_tests_is_given_longer_to_run(self):
+        """The conformance package is one unit of over 400 tests. It took 266
+        of its 300 s on a slow CI machine, then was killed as hung while it
+        was still working."""
+        self.assertEqual(workers.deadline(12), 300)
+        self.assertGreaterEqual(workers.deadline(417), 417)
+        os.environ[workers.DEADLINE_SETTING] = "2"
+        try:
+            self.assertEqual(workers.deadline(417), 2)
+        finally:
+            del os.environ[workers.DEADLINE_SETTING]
+
     def test_a_worker_that_loads_nothing_fails_the_run(self):
         """Its discovery differs from the parent's: not a smaller pass."""
         self.module("test_only_here", """

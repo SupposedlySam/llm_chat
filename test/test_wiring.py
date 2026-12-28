@@ -1045,6 +1045,20 @@ class LeakDetectorTest(unittest.TestCase):
         before = run.shared_callables()
         self.assertFalse(run.report_global_leaks(before))
 
+    def test_a_function_of_OUR_OWN_shared_module_is_caught_too(self):
+        """The programs import llm_chat_posted by name, so every test in a
+        process shares one copy. A stub of `block` outlived its test and broke
+        three others, only in CI's file order (2026-12-28)."""
+        kept = load("llm-chat-wake").kept
+        real, before = kept.block, run.shared_callables()
+        self.assertEqual(run.leaked_callables(before), [])
+        kept.block = lambda *a: "x"
+        try:
+            self.assertEqual(run.leaked_callables(before),
+                             ["llm_chat_posted.block"])
+        finally:
+            kept.block = real
+
     def test_it_names_what_leaked(self):
         import subprocess as real
         before = run.shared_callables()

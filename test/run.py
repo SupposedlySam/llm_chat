@@ -29,7 +29,9 @@ output, and the first real one then goes unread.
 import argparse
 import ast
 import fcntl
+import glob
 import hashlib
+import inspect
 import itertools
 import json
 import os
@@ -224,11 +226,34 @@ def shared_callables():
             "urllib.request.urlopen": urllib.request.urlopen}
 
 
+def leaked_callables(before):
+    """Names of what a test patched for every test after it in this process.
+
+    The programs load a fresh copy per test, but the modules they import from
+    bin/ are one copy per process. Those need no snapshot, and may not be
+    loaded yet when one would be taken: a function that is no longer the one
+    its own file defines was replaced."""
+    after = shared_callables()
+    leaked = [name for name in before if before[name] is not after[name]]
+    for path in sorted(glob.glob(os.path.join(BIN, "*.py"))):
+        module = sys.modules.get(os.path.basename(path)[:-3])
+        if module is None:
+            continue
+        with open(path) as f:
+            defined = [node.name for node in ast.parse(f.read()).body
+                       if isinstance(node, ast.FunctionDef)]
+        for name in defined:
+            code = getattr(inspect.unwrap(getattr(module, name)),
+                           "__code__", None)
+            if code is None or not os.path.samefile(code.co_filename, path):
+                leaked.append("%s.%s" % (module.__name__, name))
+    return sorted(leaked)
+
+
 def report_global_leaks(before, in_workers=()):
     """`in_workers` names what a worker process found patched at its end:
     the same check, made where the tests ran."""
-    after = shared_callables()
-    leaked = [name for name in before if before[name] is not after[name]]
+    leaked = leaked_callables(before)
     leaked += [name for name in in_workers if name not in leaked]
     if not leaked:
         return False

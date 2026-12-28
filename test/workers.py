@@ -18,8 +18,9 @@ the union of every worker's map.
 
 WHAT IS A FAILURE, never a smaller pass:
   - a worker that dies while it runs a file: that file is an ERROR, named;
-  - a file that runs past LLM_CHAT_SUITE_UNIT_DEADLINE (300 s): the worker is
-    killed, and the file is an ERROR;
+  - a file that runs past LLM_CHAT_SUITE_UNIT_DEADLINE (300 s, or a
+    second per test if that is more): the worker is killed, and the file is
+    an ERROR;
   - a worker whose discovery differs from the parent's in any id, including
     one that loads nothing: the worker is killed and the run is an ERROR;
   - a worker that does not send its coverage at the end: an ERROR, because
@@ -248,8 +249,7 @@ def worker_main(spec):
     else:
         _serve(commands, results, config)
         counts = None
-    after = run.shared_callables()
-    leaked = sorted(k for k in globals_before if globals_before[k] is not after[k])
+    leaked = run.leaked_callables(globals_before)
     observed = {t: sorted(c) for t, c in support.OBSERVED_COLUMNS.items()}
     results.send(("done", {"counts": counts, "observed": observed,
                            "leaked": leaked}))
@@ -445,11 +445,14 @@ class Worker:
             pass
 
 
-def deadline():
+def deadline(tests):
+    """Seconds a unit of `tests` tests may run before it is taken for hung:
+    a second each and never under the default, unless the setting names one."""
+    allowed = max(DEFAULT_DEADLINE, float(tests))
     try:
-        return float(os.environ.get(DEADLINE_SETTING, "")) or DEFAULT_DEADLINE
+        return float(os.environ.get(DEADLINE_SETTING, "")) or allowed
     except ValueError:
-        return DEFAULT_DEADLINE
+        return allowed
 
 
 class Fanout:
@@ -505,7 +508,6 @@ class Fanout:
         chooser = selectors.DefaultSelector()
         for w in workers:
             chooser.register(w.results, selectors.EVENT_READ, w)
-        limit = deadline()
         total, done = len(queue), 0
         alive = set(workers)
 
@@ -558,6 +560,7 @@ class Fanout:
                         w.stop()
             now = time.monotonic()
             for w in list(alive):
+                limit = deadline(len(w.current[0][2])) if w.current else 0
                 if w.current and now - w.current[1] > limit:
                     lost(w, "ran past the %.0f s unit deadline; killed"
                          % limit)
