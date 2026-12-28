@@ -25,8 +25,10 @@ def own_bridge_files():
     that a bridge or its CLI calls could write."""
     found = {}
     for name in os.listdir(OWN_STATE) if os.path.isdir(OWN_STATE) else ():
-        # `.tmp.<pid>` is a real bridge in the middle of replacing a file.
-        if ("slack" in name or "bridge" in name) and ".tmp." not in name:
+        # `.tmp.<pid>` and `.bridge-<random>` are a real bridge in the middle
+        # of replacing a file; the file it becomes is judged under its name.
+        replacing = ".tmp." in name or name.startswith(".bridge-")
+        if ("slack" in name or "bridge" in name) and not replacing:
             try:
                 with open(os.path.join(OWN_STATE, name), "rb") as f:
                     found[name] = f.read()
