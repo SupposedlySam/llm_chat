@@ -159,11 +159,11 @@ class ListenerFollowsMembershipTest(RejoinBase):
                         "a room joined after the listener started got no "
                         "bell: the listener is still reading the shared file")
 
-        self.waiting["b"] = ["hello"]
+        self.waiting["b"] = [{"seq": 1, "from": "you", "text": "hello"}]
         self.cli.ring("b", "me", self.server)
         self.assertTrue(until(lambda: self.announced),
                         "the message in the joined room woke nobody")
-        self.assertIn("#b", self.announced[0])
+        self.assertIn("#b", self.announced[0]["text"])
 
     def test_A_MESSAGE_SENT_BEFORE_THE_NEW_BELL_WAS_BOUND_IS_NOT_MISSED(self):
         """The race the refresh's extra pass closes. The message reached the
@@ -185,12 +185,12 @@ class ListenerFollowsMembershipTest(RejoinBase):
         self.mod.wait_for_ring = wait_for_ring
         self.start()
         self.assertTrue(waiting_now.wait(5), "the listener never waited")
-        self.waiting["b"] = ["sent before the bell existed"]
+        self.waiting["b"] = [{"seq": 1, "from": "you", "text": "sent before the bell existed"}]
         self.cli.remember("b", "me", self.server)
         self.assertTrue(until(lambda: self.announced),
                         "a message already waiting in the newly joined room "
                         "waited for the heartbeat")
-        self.assertIn("#b", self.announced[0])
+        self.assertIn("#b", self.announced[0]["text"])
 
     def test_A_JOIN_MADE_WHILE_THE_LISTENER_POLLED_IS_NOT_MISSED(self):
         """The join lands mid-pass, after this pass read its rooms. The
@@ -204,7 +204,7 @@ class ListenerFollowsMembershipTest(RejoinBase):
         def poll(channel, entry):
             polls.append(channel)
             if polls.count("a") == 2 and "b" not in polls:
-                self.waiting["b"] = ["sent while the listener was polling"]
+                self.waiting["b"] = [{"seq": 1, "from": "you", "text": "sent while the listener was polling"}]
                 self.cli.remember("b", "me", self.server)
             return self.waiting.pop(channel, None)
 
@@ -212,7 +212,7 @@ class ListenerFollowsMembershipTest(RejoinBase):
         self.start()
         self.assertTrue(until(lambda: self.announced),
                         "a join made during a poll waited for the heartbeat")
-        self.assertIn("#b", self.announced[0])
+        self.assertIn("#b", self.announced[0]["text"])
 
     def test_A_ROOM_LEFT_HAS_ITS_BELL_CLOSED(self):
         """Leaving closes the bell, and removes its file, now rather than at the

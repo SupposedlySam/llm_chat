@@ -600,6 +600,9 @@ def missed_wake_note(session_id=None, handed=False) -> str:
         if up:
             line.append("  A listener is up (pid %d): a new message is still "
                         "posted to this session." % listening)
+    if record.get("held") and not handed:
+        line.append("  The messages that wake carried are kept: your next "
+                    "tool call hands them over.")
     if record.get("parked"):
         # THE WAKE CARRIED MESSAGES, already marked read when they were posted.
         # The watcher moved their text to wake.undelivered when it found no
@@ -909,16 +912,16 @@ def main(started=None) -> int:
     live = {c: e for c, e in joined.items()
             if e.get("identity") and e.get("server") and c not in quiet}
     state = session_state(session_id)
-    # A WAKE THE SESSION NEVER RECEIVED. Its messages are claimed, so no peek
-    # finds them: the listener's copy is the only one. A host that holds posts
-    # for approval leaves them there while this session works, so a tool call
-    # hands the copy over. A reload is not a turn, and reads nothing.
+    # THE WAKES THE SESSION NEVER RECEIVED. Their messages are claimed, so no
+    # peek finds them: the listener's copies are the only ones. A host that
+    # holds posts for approval leaves them there while this session works, so
+    # a tool call hands the copies over. A reload is not a turn, and reads
+    # nothing.
     owed, asked = owed_wake(session_id)
 
-    def held_wake():
-        return (owed.not_arrived(time.time()) if event == "PostToolUse"
-                else None)
-    held = held_wake()
+    def held_wakes():
+        return owed.owed(time.time()) if event == "PostToolUse" else []
+    held = held_wakes()
 
     # THE LOCK ONLY WHEN THERE IS SOMETHING TO LOOK AT. The quiet path, which
     # is nearly every tool call, opens no file and costs what it always did.
@@ -936,7 +939,8 @@ def main(started=None) -> int:
             live = {}
         # Read again under the lock: the listener may have posted it again, or
         # settled it, since.
-        held = held_wake() if held and lock != claim.BUSY else None
+        held = held_wakes() if held and lock != claim.BUSY else []
+        held, later = one_delivery(held)
         handed_over = []
         blocks = []
         unpeeked = []
@@ -974,7 +978,7 @@ def main(started=None) -> int:
             note_unpeeked(state, unpeeked)
 
         if held:
-            blocks.insert(0, held_block(held))
+            blocks.insert(0, held_block([r for _, r in held], len(later)))
         missed = missed_wake_note(session_id, handed=bool(held))
         if blocks or notice or missed:
             print(json.dumps({
@@ -987,9 +991,9 @@ def main(started=None) -> int:
         # output when this exits; a claim before the flush could land for
         # words still sitting in a buffer.
         sys.stdout.flush()
-        if held:
-            owed.drop(held["at"])
-            asked.hand(held["at"])
+        for box, record in held:
+            box.drop(record["at"])
+            asked.hand(record["at"])
         for channel, identity, server, shown, retry, complete in handed_over:
             left = CLAIM_CUTOFF_SEC - (time.monotonic() - started)
             budget = (min(READ_TIMEOUT_SEC, left) if left >= CLAIM_MIN_SEC
@@ -1010,13 +1014,35 @@ def main(started=None) -> int:
     return 0
 
 
-def held_block(record):
-    """The messages of a wake that was posted and never arrived."""
-    return ("These were posted to this session %d s ago and had not arrived. "
-            "The program running it may still be holding that post, so they "
-            "may come again: skip what you have read.\n\n"
-            % max(0, time.time() - float(record["at"]))
-            + "\n\n".join(record["blocks"]))
+def one_delivery(held):
+    """(the wakes this call hands over, the ones left for the next).
+
+    The cap a room has, counted in messages, because a session deaf for a day
+    is owed many wakes. A wake is never split, and one always goes, or a wake
+    larger than the cap would wait forever."""
+    taken = messages = 0
+    for _, record in held:
+        messages += sum(len(b.get("messages") or [1]) if isinstance(b, dict)
+                        else 1 for b in record["blocks"])
+        if taken and messages > MAX_PER_DELIVERY:
+            break
+        taken += 1
+    return held[:taken], held[taken:]
+
+
+def held_block(records, later=0):
+    """The messages of the wakes that were posted and never arrived."""
+    text = ("These were posted to this session %s%d s ago and had not "
+            "arrived. The program running it may still be holding that post, "
+            "so they may come again: skip what you have read.\n\n"
+            % ("up to " if len(records) > 1 else "",
+               max(0, time.time() - float(records[0]["at"])))
+            + "\n\n".join(kept.block_text(b) for r in records
+                            for b in r["blocks"]))
+    if later:
+        text += ("\n\n(%d more held wake(s): your next tool call hands them "
+                 "over.)" % later)
+    return text
 
 
 def peek_order(state, live):

@@ -447,7 +447,9 @@ class ResumeTest(Base):
         self.until_judged(new)
         self.assertEqual(len(self.posts), 2)
         self.assertTrue(self.missed()["gave_up"])
-        self.assertIn("[bob] held", self.read(self.mod.UNDELIVERED_PATH))
+        (_, record), = self.mod.posted().owed(self.clock.t + 60)
+        self.assertIn("[bob] held", record["text"])
+        self.assertFalse(os.path.exists(self.mod.UNDELIVERED_PATH))
 
     def test_a_new_listener_does_not_push_the_next_try_AWAY(self):
         old = self.held(gaps=(600,))
@@ -553,6 +555,7 @@ class ListenLoopTest(Base):
         m.record_exit = self.exits.append
         m.joined_rooms = lambda: {"room": {"identity": "me"}}
         m.addressed = lambda channel, entry: {"wakes_me": True}
+        m.kept.block = lambda text, channel, me, waiting: text
         m.poll = lambda channel, entry: list(self.messages)
         m.wake_header = lambda channel, me, info: "#" + channel
         m.render_waiting = lambda channel, me, info, waiting: "\n".join(

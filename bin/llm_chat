@@ -1236,7 +1236,8 @@ def live_sessions(project=None):
 
 
 # What a session's waker leaves in its directory that says only what HAPPENED.
-# wake.undelivered and wake.posted are deliberately absent: they hold messages.
+# wake.undelivered, wake.posted and wake.held.* are deliberately absent: they
+# hold messages.
 WAKE_HISTORY = {"wake.pid", "wake.alive", "wake.exit", "wake.landed",
                 "wake.missed", "wake.missed.told", "wake.rewake",
                 "tool.ran", "handed.json"}
@@ -4925,20 +4926,39 @@ def do_pending(server, name, identity):
     if chan is None:
         raise SystemExit(f"no such channel: {name}")
     read_to = Cursor(server, name, member).seq
-    waiting = [m for m in rows(server, "messages",
-                               and_(eq("channel", name), gt("seq", read_to)))
-               if m["from_identity"] != identity]
+    waiting = {m["seq"]: dict(seq=m["seq"], audience=m.get("audience"),
+                              held=False, **{"from": m["from_identity"]})
+               for m in rows(server, "messages",
+                             and_(eq("channel", name), gt("seq", read_to)))
+               if m["from_identity"] != identity}
+    # READ, BUT NOT BY THIS SESSION. A wake its host held is claimed, so the
+    # cursor says nothing is waiting while the session has seen none of it,
+    # and a session watching this number slept through every reply (#60).
+    for m in posted_wake(project_dir()).owed_messages(time.time(), name,
+                                                      identity):
+        waiting.setdefault(m["seq"], dict(m, held=True))
+    found = [dict(m, wakes_me=wakes(m, identity, chan),
+                  addressed_me=addresses(m, identity))
+             for _, m in sorted(waiting.items())]
     print(json.dumps({
         "channel": name,
         "identity": identity,
-        "pending": len(waiting),
-        "wakes_me": any(wakes(m, identity, chan) for m in waiting),
-        "messages": [{"seq": m["seq"], "from": m["from_identity"],
-                      "audience": m.get("audience"),
-                      "wakes_me": wakes(m, identity, chan),
-                      "addressed_me": addresses(m, identity)}
-                     for m in sorted(waiting, key=lambda m: m["seq"])],
+        "pending": len(found),
+        "wakes_me": any(m["wakes_me"] for m in found),
+        "messages": found,
     }))
+
+
+def posted_wake(project):
+    """The wakes posted to THIS session, as its hooks keep them.
+
+    Imported here and not at the top: nothing else in this file needs it."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import llm_chat_posted as kept
+    return kept.PostedWake(wake_file(project, "wake.posted"),
+                           wake_file(project, "wake.undelivered"))
 
 
 class Store:
@@ -8482,6 +8502,15 @@ def waker_alive(project):
         return pid, False
 
 
+def report_held(project):
+    """Say so when this session is owed messages its host never let in."""
+    count = len(posted_wake(project).owed(time.time()))
+    if count:
+        print(f"\nHELD WAKES: {count} — posted to this session, which has not "
+              "received them. Its next\n  tool call hands their messages over, "
+              "and `pending` counts them until then.")
+
+
 def report_undelivered(project):
     """Say so when the inbox listener claimed messages it could not post.
 
@@ -8933,6 +8962,7 @@ def do_doctor(server):
               "--repair")
     report_who_is_home(project)
     report_sessions(project)
+    report_held(project)
     report_undelivered(project)
 
     joined = read_joined()

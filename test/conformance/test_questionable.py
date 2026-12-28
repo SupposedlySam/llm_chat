@@ -166,14 +166,14 @@ class DeliveryGapTest(HostCase):
         self.assertEqual(bob.ok("read", room, "--json").json, [])
 
     @proves("WAKE-004c")
-    def test_an_inbox_that_accepts_and_closes_unread_leaves_the_wake_saved(self):
+    def test_an_inbox_that_accepts_and_closes_unread_loses_nothing(self):
         # The inbox takes the connection and the bytes are in its buffer, then
         # it closes without reading. On Linux the close resets the connection,
         # the post fails, and the wake is saved at once (measured in CI,
         # 2026-12-23). On macOS the client sees a clean EOF and counts the wake
-        # as posted; the text it kept in wake.posted before posting is moved to
-        # wake.undelivered when no turn follows within the grace window, cut
-        # here to one second, with no retries. The listener stays up.
+        # as posted; the text it kept before posting stays owed when no turn follows
+        # within the grace window, cut here to one second, with no retries,
+        # and the next tool call hands it over. The listener stays up.
         room = self.opened()
         bob = self.host("bob", room, inbox_mode="peek",
                         env={"LLM_CHAT_REWAKE_GRACE_SEC": "1",
@@ -183,23 +183,26 @@ class DeliveryGapTest(HostCase):
         dropped = bob.inbox.wait_dropped()
         self.assertEqual(len(dropped), 1, "the inbox never saw the post")
         self.assertIn(b"into the void", dropped[0])
-        saved = wait_until(
-            lambda: "into the void" in (bob.record("wake.undelivered") or ""))
-        self.assertTrue(saved, (bob.record("wake.exit"),
-                                bob.record("wake.missed")))
-        self.assertIsNone(bob.record("wake.posted"))
         self.claimed(bob, room)      # on Linux, a moment after the save
-        self.assertTrue(bob.running(pid), "the listener did not stay up")
-        if sys.platform == "darwin":
-            missed = json.loads(bob.record("wake.missed") or "{}")
-            self.assertTrue(missed.get("gave_up"), missed)
+        if sys.platform != "darwin":
+            self.assertIn("into the void",
+                          bob.record("wake.undelivered") or "")
+        else:
+            self.assertTrue(wait_until(lambda: json.loads(
+                bob.record("wake.missed") or "{}").get("gave_up"), 20.0),
+                bob.record("wake.exit"))
+            missed = json.loads(bob.record("wake.missed"))
             self.assertEqual(missed.get("listening"), pid)
-            self.assertIn("wake.undelivered", bob.tool_call())
+            self.assertTrue(wait_until(
+                lambda: "into the void" in bob.tool_call(), 20.0), missed)
+            self.assertIsNone(bob.record("wake.undelivered"))
+        self.assertIsNone(bob.record("wake.posted"))
+        self.assertTrue(bob.running(pid), "the listener did not stay up")
 
     def claimed(self, bob, room):
         """The post has returned and its message is claimed at the server."""
         self.assertTrue(wait_until(
-            lambda: bob.ok("pending", room).json.get("pending") == 0),
+            lambda: bob.ok("read", room, "--json", "--peek").json == []),
             bob.record("wake.exit"))
 
     @proves("WAKE-004c")

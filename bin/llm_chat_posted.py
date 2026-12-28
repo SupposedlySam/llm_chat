@@ -21,11 +21,21 @@ wake was deleted by the very work it was waiting behind.
           older version. Weaker evidence may then settle whether the wake
           LANDED, but never deletes the text: it is parked.
 
+WHEN NO MORE TRIES ARE COMING, a False is not an ending. The session is still
+owed the messages, and they are claimed, so nothing at the server says so: 42
+of 42 held posts were dropped by their host after 300 s, while `pending`
+answered 0 (#60). The text is then SET ASIDE in a file of its own beside
+wake.posted, `wake.held.<id>`, and stays owed: `pending` counts its messages,
+and the session's next tool call hands them over. Only a None is parked in
+wake.undelivered, because handing over a text the session may well have is
+telling it everything twice.
+
 Two processes use this: the wake hook (its listener, watcher and Stop hook)
 and the delivery hook, which hands a text the transcript never showed to the
 next tool call. Standalone scripts import it by putting their own directory on
 sys.path; `wiring_fingerprint` in the CLI hashes it with the hooks.
 """
+import glob
 import json
 import os
 import re
@@ -36,6 +46,8 @@ import time
 # new listener treats it as not arriving. Claude Code writes the line when it
 # receives the post; the margin is for a slow disk, not for a slow turn.
 ARRIVAL_SEC = 5
+
+HELD_PREFIX = "wake.held."
 
 # LAST IN THE TEXT. Of 4,904 arrivals in this machine's transcripts, all but
 # three attachment records kept the wake's last line whole. ASCII, so JSON
@@ -54,6 +66,20 @@ def own_tmp(path):
     the DESTINATION, so two writers share one temp file and the loser's bytes
     survive in a complete, valid, stale file."""
     return "%s.tmp.%d" % (path, os.getpid())
+
+
+def block(text, channel, identity, messages):
+    """One room's part of a wake: what the session reads, and which messages
+    it carries, so that `pending` can count them while they are owed."""
+    return {"text": text, "channel": channel, "identity": identity,
+            "messages": [{"seq": m.get("seq"), "from": m.get("from"),
+                          "audience": m.get("audience")} for m in messages]}
+
+
+def block_text(part):
+    """What the session reads of a block. One kept by an older version is the
+    text alone."""
+    return part["text"] if isinstance(part, dict) else part
 
 
 def same_request(a, b):
@@ -76,9 +102,15 @@ def _size(path):
         return 0
 
 
+PARKED = "parked"     # `settle`: the text went to wake.undelivered
+HELD = "held"         # `settle`: set aside, for the next tool call
+
+
 class PostedWake:
-    """`wake.posted`: at most one text, for one request. And `wake.undelivered`
-    beside it, where a text goes when nothing more will be tried."""
+    """`wake.posted`: at most one text, for one request. Beside it, where a
+    text goes when nothing more will be tried: `wake.held.<id>`, one file per
+    wake the session never received, and `wake.undelivered`, for one nobody
+    can tell about."""
 
     def __init__(self, path, undelivered):
         self.path, self.undelivered = path, undelivered
@@ -166,6 +198,36 @@ class PostedWake:
             return record
         return None
 
+    def set_aside(self):
+        """The wakes set aside beside this one, each in the same shape."""
+        return [PostedWake(path, self.undelivered) for path in glob.glob(
+            os.path.join(glob.escape(os.path.dirname(self.path)),
+                         HELD_PREFIX + "*"))]
+
+    def owed(self, now):
+        """[(box, record)] of every wake the session should have by now and
+        does not, oldest first. `pending` counts them and a tool call hands
+        them over, so both go by this one list.
+
+        One set aside that ARRIVED after all is deleted on the way: a host may
+        let a held post in long after the tries ended."""
+        found = []
+        for box in self.set_aside() + [self]:
+            record = box.not_arrived(now)
+            if record:
+                found.append((box, record))
+            elif box is not self and box.receipt() is True:
+                box.drop(None)
+        return sorted(found, key=lambda pair: float(pair[1]["at"]))
+
+    def owed_messages(self, now, channel, identity):
+        """The messages those wakes carry for `identity` in `channel`. A block
+        kept by an older version does not say, so it counts for no room."""
+        return [m for _, record in self.owed(now)
+                for part in record["blocks"] if isinstance(part, dict)
+                and (part["channel"], part["identity"]) == (channel, identity)
+                for m in part["messages"]]
+
     # settling it
     def drop(self, at):
         """The session has the text (or a newer copy carries it): delete it."""
@@ -176,12 +238,30 @@ class PostedWake:
         return self._take(at, self.save)
 
     def settle(self, at=None):
-        """Nothing more will be tried: drop the text if the session has it,
-        park it otherwise. True if it was parked."""
-        if self.receipt(at) is True:
+        """Nothing more will be tried. Drop the text if the session has it,
+        set it aside if the session certainly does not, and park it if nobody
+        can tell. HELD, PARKED, or None when nothing was kept.
+
+        One never CLAIMED is parked too: its messages still wait at the
+        server, and a tool call delivers them from there."""
+        arrived = self.receipt(at)
+        if arrived is True:
             self.drop(at)
-            return False
-        return self.park(at)
+            return None
+        if arrived is False:
+            record = self.read(at) or {}
+            if record.get("claimed") and record.get("blocks"):
+                return HELD if self._set_aside(record["id"]) else None
+        return PARKED if self.park(at) else None
+
+    def _set_aside(self, wake_id):
+        """Move the file to one of its own. True if this call moved it."""
+        try:
+            os.rename(self.path, os.path.join(os.path.dirname(self.path),
+                                              HELD_PREFIX + wake_id))
+            return True
+        except OSError:
+            return False          # somebody else settled it first
 
     def save(self, text):
         """Append `text` to wake.undelivered. True if it was written."""

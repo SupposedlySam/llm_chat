@@ -689,6 +689,22 @@ class AddressedTest(unittest.TestCase):
         info = self.feed(json.dumps({"wakes_me": True, "messages": []}))
         self.assertTrue(info["wakes_me"])
 
+    def test_a_message_already_POSTED_and_held_wakes_nobody_again(self):
+        """#60: `pending` counts it, and this session's listener posted it."""
+        held = {"seq": 1, "from": "bob", "wakes_me": True, "held": True}
+        passive = {"seq": 2, "from": "bob", "wakes_me": False, "held": False}
+        new = {"seq": 3, "from": "eve", "wakes_me": True, "held": False}
+
+        def fed(*messages):
+            return self.feed(json.dumps({
+                "wakes_me": any(m["wakes_me"] for m in messages),
+                "pending": len(messages), "messages": list(messages)}))
+        self.assertIsNone(fed(held))
+        self.assertIsNone(fed(held, passive))
+        info = fed(held, passive, new)
+        self.assertEqual((info["pending"], info["messages"]),
+                         (2, [passive, new]))
+
     def test_nothing_addressed_to_me_is_None(self):
         self.assertIsNone(self.feed(json.dumps({"wakes_me": False})))
 

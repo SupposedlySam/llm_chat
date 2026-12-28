@@ -136,6 +136,16 @@ class KeepTest(Kept):
         self.assertTrue(self.box.read()["claimed"])
         self.assertIn("hello", self.box.read()["text"])
 
+    def test_a_second_wake_SETS_ASIDE_the_first_when_it_was_claimed(self):
+        self.write("before")
+        for at in (100.0, 200.0, 300.0):
+            self.keep(at=at, text="wake %d" % at)
+            self.box.claimed(at)
+        self.assertEqual(self.box.read()["at"], 300.0)
+        self.assertEqual([r["at"] for _, r in self.box.owed(400.0)],
+                         [100.0, 200.0, 300.0], "oldest first")
+        self.assertEqual(read(self.undelivered), "")
+
     def test_a_second_wake_PARKS_the_first_and_parked_ones_accumulate(self):
         self.write("before")
         self.keep(at=100.0, text="first")
@@ -163,6 +173,70 @@ class KeepTest(Kept):
         self.assertEqual(mode(self.path), 0o600)
         self.box.park()
         self.assertEqual(mode(self.undelivered), 0o600)
+
+
+class SetAsideTest(Kept):
+    """#60: no more tries are coming, and the session still has nothing."""
+
+    def aside(self, at=100.0, text="hello", messages=({"seq": 7,
+                                                       "from": "bob",
+                                                       "audience": "me"},)):
+        if not os.path.exists(self.transcript):
+            self.write("before")
+        text = self.kept.stamp(text)
+        self.box.keep(at, text, self.transcript, [self.kept.block(
+            "#r\n  hello", "r", "me", messages)])
+        self.box.claimed(at)
+        self.assertEqual(self.box.settle(at), self.kept.HELD)
+        return text
+
+    def test_the_text_STAYS_OWED_in_a_private_file_of_its_own(self):
+        self.aside()
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(read(self.undelivered), "")
+        (box, record), = self.box.owed(200.0)
+        self.assertEqual(self.kept.block_text(record["blocks"][0]),
+                         "#r\n  hello")
+        self.assertEqual(mode(box.path), 0o600)
+        box.drop(100.0)
+        self.assertEqual(self.box.owed(200.0), [])
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_one_that_ARRIVES_LATE_is_owed_no_longer_and_deleted(self):
+        text = self.aside()
+        self.write(json.dumps({"content": text}))
+        self.assertEqual(self.box.owed(200.0), [])
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_one_NOBODY_CAN_TELL_about_is_kept_and_not_owed(self):
+        self.aside()
+        os.remove(self.transcript)
+        self.assertEqual(self.box.owed(200.0), [])
+        self.assertEqual(len(self.box.set_aside()), 1)
+
+    def test_its_messages_are_counted_for_THEIR_room_and_name(self):
+        self.aside()
+        owed = self.box.owed_messages
+        self.assertEqual(owed(200.0, "r", "me"),
+                         [{"seq": 7, "from": "bob", "audience": "me"}])
+        self.assertEqual(owed(200.0, "other", "me"), [])
+        self.assertEqual(owed(200.0, "r", "you"), [])
+
+    def test_a_block_from_an_OLDER_version_is_handed_over_not_counted(self):
+        self.write("before")
+        self.keep(at=100.0)
+        self.box.claimed(100.0)
+        self.assertEqual(len(self.box.owed(200.0)), 1)
+        self.assertEqual(self.box.owed_messages(200.0, "r", "me"), [])
+
+    def test_two_that_settle_the_same_wake_move_it_ONCE(self):
+        self.write("before")
+        self.keep(at=100.0)
+        self.box.claimed(100.0)
+        record = self.box.read()
+        self.box.settle(100.0)
+        self.assertFalse(self.box._set_aside(record["id"]))
+        self.assertEqual(len(self.box.set_aside()), 1)
 
 
 class SettleTest(Kept):
@@ -264,7 +338,8 @@ class HeldWakeTest(HookTestCase):
              claimed=True):
         at = time.time() - age
         self.note.write(at)
-        text = self.mod.kept.stamp("\n".join(blocks) or "old")
+        text = self.mod.kept.stamp("\n".join(
+            self.mod.kept.block_text(b) for b in blocks) or "old")
         self.owed.keep(at, text, self.transcript, blocks)
         if claimed:
             self.owed.claimed(at)
@@ -327,6 +402,43 @@ class HeldWakeTest(HookTestCase):
         self.held(blocks=())
         self.assertEqual(self.hook(), "")
         self.assertIsNotNone(self.owed.read())
+
+    def test_the_ones_SET_ASIDE_come_too_oldest_first(self):
+        for n, age in enumerate((300, 200, 100)):
+            self.held(age=age, blocks=("#room\n  [bob] number %d" % n,))
+        self.assertEqual(len(self.owed.set_aside()), 2)
+        out = self.hook()
+        places = [out.find("number %d" % n) for n in range(3)]
+        self.assertEqual(places, sorted(places))
+        self.assertNotIn(-1, places)
+        self.assertIn("up to 300 s ago", out)
+        self.assertEqual(self.owed.owed(time.time()), [])
+        self.assertEqual(self.hook(), "")
+
+    def test_a_long_backlog_comes_FIFTEEN_messages_at_a_time(self):
+        """A wake is never split, and one always goes."""
+        many = [{"seq": n} for n in range(10)]
+        for n, age in enumerate((400, 300, 200)):
+            self.held(age=age, blocks=(self.mod.kept.block(
+                "number %d" % n, "room", "me", many * (3 if n == 1 else 1)),))
+        for n, left in ((0, "2 more held wake(s)"), (1, "1 more held wake(s)"),
+                        (2, None)):
+            out = self.hook()
+            self.assertEqual([m for m in range(3) if "number %d" % m in out],
+                             [n])
+            if left:
+                self.assertIn(left, out)
+            else:
+                self.assertNotIn("more held", out)
+
+    def test_a_busy_call_says_the_text_is_KEPT(self):
+        self.held()
+        with open(os.path.join(self.state, "wake.missed"), "w") as f:
+            json.dump({"at": int(time.time()), "requested_at": 1, "tries": 3,
+                       "max_tries": 3, "gave_up": True, "held": True}, f)
+        with self.mod.claim.handover(self.state, 0):
+            out = self.hook()
+        self.assertIn("your next tool call hands them over", out)
 
     def test_while_the_listener_is_AT_WORK_it_leaves_it(self):
         self.held()

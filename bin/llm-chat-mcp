@@ -584,7 +584,10 @@ TOOLS = [
         "description": "What is waiting in a channel, as JSON, WITHOUT "
                         "consuming it — including whether any of it wakes "
                         "this identity. Check this before read when you "
-                        "only need to decide whether reading is worth it.",
+                        "only need to decide whether reading is worth it. "
+                        "A message marked held was posted to this session "
+                        "and has not arrived: your next tool call hands it "
+                        "over.",
         "build": _build_pending,
         "timeout": 30,
         "read_only": True,

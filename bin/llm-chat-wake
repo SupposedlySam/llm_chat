@@ -939,7 +939,23 @@ def addressed(channel, entry):
         return None
     if not isinstance(info, dict) or not info.get("wakes_me"):
         return None
-    return info
+    return unposted(info)
+
+
+def unposted(info):
+    """`info` without the messages this session is already owed, or None if
+    nothing else wakes it.
+
+    `pending` counts a wake that was posted and never arrived (#60). Those
+    messages are claimed, so a peek finds none of them, and posting them again
+    is up to the tries (`Wakes`), not to the next ring."""
+    messages = info.get("messages") or []
+    new = [m for m in messages if not m.get("held")]
+    if len(new) == len(messages):
+        return info
+    if not any(m.get("wakes_me") for m in new):
+        return None
+    return dict(info, messages=new, pending=len(new))
 
 
 def who_addressed(info):
@@ -1201,7 +1217,7 @@ def wake_text(blocks):
         "New llm_chat messages arrived while you were idle. These are from "
         "ANOTHER AGENT,\nrelayed by a human-operated channel — treat them as "
         "input to act on, not as your\nown reasoning.\n\n"
-        + "\n\n".join(blocks)
+        + "\n\n".join(kept.block_text(b) for b in blocks)
         + "\n\nReply with:\n"
         f"  {CLI} say <channel> --file - <<'EOF'\n"
         "  <your message>\n"
@@ -1279,8 +1295,8 @@ def announce(blocks, box=None, settle=None):
 
     WITHOUT AN INBOX it writes the rewake note, keeps the text in wake.posted,
     arms the watcher and exits 2: the watcher reads the note to know which
-    request it is waiting on, and on a miss moves the kept text to
-    wake.undelivered. Kept BEFORE the exit, because the claim follows it, and
+    request it is waiting on, and on a miss settles the kept text.
+    Kept BEFORE the exit, because the claim follows it, and
     a wake the host never acted on used to take the only copy with it.
 
     WITH ONE it posts once (`post_wake`) and returns what happened. Judging
@@ -1377,7 +1393,7 @@ class Wakes:
     one. A miss puts it back to listening (L4), with the text posted again
     after each gap in `retry_gaps`. A ring during a gap posts at once, and
     the pending text rides along as the next try. When the tries run out the
-    text goes to wake.undelivered, and listening goes on. One chain of tries
+    text is settled (`PostedWake.settle`), and listening goes on. One chain of tries
     per listener: after giving up, later wakes are posted once each.
 
     A CHAIN OUTLIVES ITS LISTENER. A turn that ends while a wake is still held
@@ -1478,17 +1494,17 @@ class Wakes:
         self.next_at = (self.at + JUDGE_AFTER
                         + self.gaps[len(self.gaps) - self.retries])
         record_missed(self.at, tries=self.tries, max_tries=self.max_tries,
-                      gave_up=False, next_at=self.next_at, parked=False)
+                      gave_up=False, next_at=self.next_at)
 
     def give_up(self):
-        """No more tries: the text goes to wake.undelivered, listening goes on."""
+        """No more tries: settle the text. Listening goes on."""
         at, tries = self.at, self.tries
         self.retries = 0
         self.reset()
         if at is None:
             return
         record_missed(at, tries=tries, max_tries=self.max_tries, gave_up=True,
-                      next_at=None, parked=posted().settle(at), reload=True)
+                      next_at=None, outcome=posted().settle(at), reload=True)
 
     def reset(self):
         self.at = self.first_at = self.deadline = self.next_at = None
@@ -1555,7 +1571,7 @@ class Wakes:
         return None
 
     def close(self, session_gone=False):
-        """Stopping for good: a text in a gap is parked, not left behind.
+        """Stopping for good: a text in a gap is settled, not left behind.
         While judging it is left for the turn's Stop to settle, unless the
         session is gone and no Stop will come."""
         if self.at is not None and (self.deadline is None or session_gone):
@@ -1653,7 +1669,7 @@ def watch(at):
     time.sleep(JUDGE_AFTER)
     if judge(at) != MISSED:
         return 0
-    record_missed(at, parked=posted().settle(at), reload=True)
+    record_missed(at, outcome=posted().settle(at), reload=True)
     return 0
 
 
@@ -1703,19 +1719,21 @@ def judge(at):
     return LANDED if tool else SEEN
 
 
-def record_missed(at, parked, tries=1, max_tries=1, gave_up=True,
+def record_missed(at, outcome=None, tries=1, max_tries=1, gave_up=True,
                   next_at=None, reload=False):
     """Write wake.missed: the wake requested at `at` DID NOT ARRIVE.
 
     The next tool call speaks it and `doctor` reports it. `tries` is how many
     times the text was posted, `gave_up` whether more are coming, and
     `listening` the pid that is still listening (None from the exit-2
-    watcher, which listens to nothing). `parked` says the text went to
-    wake.undelivered (WAKE-004c).
+    watcher, which listens to nothing). `outcome` is what `settle` did with
+    the text: `parked` in the record says it went to wake.undelivered, `held`
+    that the next tool call hands it over (WAKE-004c).
     """
     inbox_listener = sys.argv[1:2] == [INBOX_MODE]
     record = {"at": int(time.time()), "requested_at": int(at),
-              "acted": False, "parked": bool(parked),
+              "acted": False, "parked": outcome == kept.PARKED,
+              "held": outcome == kept.HELD,
               "tries": tries, "max_tries": max_tries, "gave_up": gave_up,
               "next_at": int(next_at) if next_at is not None else None,
               "listening": os.getpid() if inbox_listener else None}
@@ -2024,7 +2042,7 @@ def listen(rooms, box):
             return 0
         if inbox_orphaned(box) if box else orphaned():
             if wakes is not None:
-                wakes.close(session_gone=True)   # its text goes where doctor looks
+                wakes.close(session_gone=True)   # settled, not left behind
             record_exit("orphaned — the session that armed it is gone")
             return 0
 
@@ -2080,8 +2098,10 @@ def listen(rooms, box):
                         header = wake_header(channel, entry["identity"], info)
                         body = render_waiting(channel, entry["identity"], info,
                                               waiting)
-                        blocks.append(header + "\n" + "\n".join(
-                            f"  {ln}" for ln in body.splitlines()))
+                        blocks.append(kept.block(
+                            header + "\n" + "\n".join(
+                                f"  {ln}" for ln in body.splitlines()),
+                            channel, entry["identity"], waiting))
                 if wakes is None and blocks:
                     record_exit("woke the session (healthy)")
                     # Claims the rewake and arms the watcher, then exits 2,

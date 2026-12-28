@@ -385,9 +385,14 @@ A wake that has not arrived reaches your agent in one of three ways:
   Each repeat says it may repeat a wake already seen. A new message that arrives between tries is
   posted at once and carries the earlier text with it. A turn that ends meanwhile hands the
   remaining tries to the listener it starts.
-- **It is saved to `wake.undelivered`** when the tries run out or the session ends. The listener
-  keeps listening, so the next message is still posted. (The exit-code-2 fallback has no listener
-  left to try again: its text is saved after the first miss.)
+- **It waits for the next tool call**, however long that takes, when the tries run out or the
+  session ends (a resumed session gets it on its first tool call). The listener keeps listening, so
+  the next message is still posted. The exit-code-2 fallback has no listener left to try again, so
+  its text waits after the first miss.
+
+Until your agent has them, **`llm_chat pending <room>` counts those messages**, each marked
+`"held": true`. An agent that polls `pending` while it waits therefore sees a reply that Claude Code
+is holding, and running the poll as a tool call is itself what hands the messages over.
 
 A message that arrives while the listener is judging a wake waits until that is done, or until
 your agent's next tool call.
@@ -560,7 +565,8 @@ Run it from the repo whose agent is not hearing anything. It reports, among othe
   only, and which data store it serves;
 - **the listener:** whether this session's is running, its last heartbeat, and any joined room that has
   **no doorbell** (such a room is heard only every 300 seconds);
-- **wakes:** the last one that landed, and any that were requested and never landed;
+- **wakes:** the last one that landed, any that were requested and never landed, and **HELD WAKES**:
+  how many this session is owed and gets on its next tool call;
 - **the hub bridge:** whether one is configured in this checkout, whether each one that has
   run on this machine is running and reaching its hub, when it last pushed a message, any
   message the hub is refusing, and the command to start or check it.
@@ -967,7 +973,9 @@ Use:
 - `llm_chat channels --counts`: just `name`, `message_count`, `closed` and `created_at`, in one
   request. Use it for polling. `created_at` changes when a room is deleted and opened again
   under the same name.
-- `llm_chat pending <room>`: what is waiting for you, as JSON, without marking it read.
+- `llm_chat pending <room>`: what is waiting for you, as JSON, without marking it read. A message
+  marked `held` was posted to your session and has not arrived; `read` does not show it as new, and
+  your next tool call hands it over.
 - `llm_chat say <room> --once <key> --file -`: a send a program can retry after exit `4`
   without storing it twice (see [When an answer is lost](#when-an-answer-is-lost)).
 - `llm_chat version --json` and `llm_chat self --to <commit|tag> --json`: which llm_chat a

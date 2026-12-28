@@ -4917,17 +4917,77 @@ MUTATIONS = [
      "a session that ends while its wake is judged leaves the text in "
      "wake.posted, where no Stop will come to settle it"),
 
-    ("giving up parks the text", "bin/llm-chat-wake",
-     "                      next_at=None, parked=posted().settle(at), "
+    ("giving up settles the text", "bin/llm-chat-wake",
+     "                      next_at=None, outcome=posted().settle(at), "
      "reload=True)",
-     "                      next_at=None, parked=False, reload=True)",
+     "                      next_at=None, outcome=None, reload=True)",
      "when the tries run out the last text stays in wake.posted, "
      "reported nowhere"),
 
-    ("the exit-2 watcher parks a missed wake", "bin/llm-chat-wake",
-     "    record_missed(at, parked=posted().settle(at), reload=True)\n",
-     "    record_missed(at, parked=False, reload=True)\n",
+    ("the exit-2 watcher settles a missed wake", "bin/llm-chat-wake",
+     "    record_missed(at, outcome=posted().settle(at), reload=True)\n",
+     "    record_missed(at, outcome=None, reload=True)\n",
      "an exit-2 wake no turn followed is never saved"),
+
+    ("a wake the session never had STAYS OWED (#60)",
+     "bin/llm_chat_posted.py",
+     "        if arrived is False:\n"
+     "            record = self.read(at) or {}\n",
+     "        if False:\n"
+     "            record = self.read(at) or {}\n",
+     "a held wake whose tries ran out goes to a file nobody is reading, "
+     "while `pending` says nothing is waiting"),
+
+    ("only a CLAIMED wake is set aside", "bin/llm_chat_posted.py",
+     '            if record.get("claimed") and record.get("blocks"):\n'
+     "                return HELD",
+     '            if record.get("blocks"):\n'
+     "                return HELD",
+     "a wake whose messages still wait at the server is set aside, where "
+     "nothing ever hands it over"),
+
+    ("the wakes set aside are owed too", "bin/llm_chat_posted.py",
+     "        for box in self.set_aside() + [self]:\n",
+     "        for box in [self]:\n",
+     "a wake is set aside and never counted or handed over again"),
+
+    ("a wake that arrived late is owed no longer", "bin/llm_chat_posted.py",
+     "            elif box is not self and box.receipt() is True:\n",
+     "            elif False:\n",
+     "every wake a host let in late leaves its messages on disk for good"),
+
+    ("`pending` counts a held wake for its own room",
+     "bin/llm_chat_posted.py",
+     '                and (part["channel"], part["identity"]) == '
+     "(channel, identity)\n",
+     "",
+     "every room of a session reports the messages held for one of them"),
+
+    ("`pending` counts a wake its host holds (#60)", "bin/llm_chat",
+     '        waiting.setdefault(m["seq"], dict(m, held=True))\n',
+     "        pass\n",
+     "a session watching `pending` hears 0 while its host holds the reply: "
+     "42 of 42 held posts were missed that way"),
+
+    ("a held message is not posted again for being counted",
+     "bin/llm-chat-wake",
+     '    if not any(m.get("wakes_me") for m in new):\n'
+     "        return None\n"
+     "    return dict(info",
+     "    return dict(info",
+     "every ring of the bell while a wake is held renders a room with "
+     "nothing new in it"),
+
+    ("a tool call hands over a bounded number of held messages",
+     "bin/llm-chat-deliver",
+     "        if taken and messages > MAX_PER_DELIVERY:\n",
+     "        if False:\n",
+     "a session deaf for a day gets every message of it in one tool call"),
+
+    ("a wake larger than the cap still goes", "bin/llm-chat-deliver",
+     "        if taken and messages > MAX_PER_DELIVERY:\n",
+     "        if messages > MAX_PER_DELIVERY:\n",
+     "one long wake is never handed over, and blocks every wake after it"),
 
     ("a judged miss is acted on", "bin/llm-chat-wake",
      "        if verdict == MISSED:\n",
@@ -4974,8 +5034,8 @@ MUTATIONS = [
      "has them"),
 
     ("only the transcript deletes a kept text", "bin/llm_chat_posted.py",
-     "        if self.receipt(at) is True:",
-     "        if self.receipt(at) is not False:",
+     "        if arrived is True:",
+     "        if arrived is not False:",
      "with no transcript to read, a tool call or a turn end that had "
      "nothing to do with the wake deletes the only copy of its messages"),
 
@@ -5066,41 +5126,38 @@ MUTATIONS = [
 
     ("a tool call hands over a wake that never arrived",
      "bin/llm-chat-deliver",
-     "    held = held_wake()\n"
+     "    held = held_wakes()\n"
      "\n",
-     "    held = None\n"
+     "    held = []\n"
      "\n",
      "the messages of a held post are claimed, so no tool call finds "
      "them: a working session never hears what was said to it"),
 
     ("a reload hands over no held wake", "bin/llm-chat-deliver",
-     '        return (owed.not_arrived(time.time()) if event == "PostToolUse"\n'
-     "                else None)",
-     "        return owed.not_arrived(time.time())",
+     '        return owed.owed(time.time()) if event == "PostToolUse" else []',
+     "        return owed.owed(time.time())",
      "a window reload is given messages with no turn to read them in, "
      "and their only copy is deleted"),
 
     ("a held wake is looked at again under the lock", "bin/llm-chat-deliver",
-     "        held = held_wake() if held and lock != claim.BUSY else "
-     "None",
-     "        held = held if lock != claim.BUSY else None",
+     "        held = held_wakes() if held and lock != claim.BUSY else []\n",
+     "        held = held if lock != claim.BUSY else []\n",
      "the listener settles or replaces the wake while the hook waits, "
      "and the session is shown it a second time"),
 
     ("a busy listener keeps its held wake", "bin/llm-chat-deliver",
-     "        held = held_wake() if held and lock != claim.BUSY else "
-     "None",
-     "        held = held_wake() if held else None",
+     "        held = held_wakes() if held and lock != claim.BUSY else []\n",
+     "        held = held_wakes() if held else []\n",
      "the listener is posting a wake again while a tool call hands the "
      "same messages over"),
 
     ("a held wake is handed over ONCE", "bin/llm-chat-deliver",
-     '            owed.drop(held["at"])\n',
+     '            box.drop(record["at"])\n',
      "            pass\n",
      "every tool call after a held wake shows its messages again"),
 
     ("a hand-over ends the tries of a wake", "bin/llm-chat-deliver",
-     '            asked.hand(held["at"])\n',
+     '            asked.hand(record["at"])\n',
      "            pass\n",
      "the listener calls a wake whose messages a tool call delivered a "
      "miss, and the session is told it never arrived"),
@@ -5320,6 +5377,18 @@ NOT_SWEPT = {
         "HeldWakeTest writes them itself, so a wrong one hands nothing over",
     "bin/llm-chat-deliver:held_block": "wording and the wake's own blocks, "
         "both asserted in HeldWakeTest; when it is used is swept",
+    "bin/llm_chat_posted.py:block": "a dict; SetAsideTest reads each part of "
+        "it back, and what counts by it is swept",
+    "bin/llm_chat_posted.py:block_text": "asserted in SetAsideTest, with a "
+        "block kept by an older version beside a new one",
+    "bin/llm_chat_posted.py:PostedWake.set_aside": "a file pattern; `owed` "
+        "without it is swept",
+    "bin/llm_chat_posted.py:PostedWake._set_aside": "one rename, asserted in "
+        "SetAsideTest to happen once; `settle` without it is swept",
+    "bin/llm_chat:posted_wake": "the two paths of this session's kept wake, "
+        "as the hook's `posted`; `pending` without it is swept",
+    "bin/llm_chat:report_held": "asserted in test_restart: counted when one is "
+        "owed, silent when none is",
     "bin/llm_chat_posted.py:stamp": "asserted directly in StampTest: an id of "
         "its own, last in the text",
     "bin/llm_chat_posted.py:own_tmp": "the CLI's copy is swept, and "

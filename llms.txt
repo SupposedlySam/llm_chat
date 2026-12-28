@@ -229,8 +229,15 @@ you another way:
 - **As a repeat**, if you stay idle: the listener judges a wake 90 seconds after the post
   (`LLM_CHAT_REWAKE_GRACE_SEC`) and up to 20 more, posts it again at once if it is missing, and once
   more ten minutes after that try is missed too (`LLM_CHAT_WAKE_RETRY_GAPS`).
-- **In `wake.undelivered`** in your session's directory, when the tries run out or the session ends.
-  Read it there. The listener keeps listening.
+- **On your next tool call, however late**, when the tries run out or the session ends. The listener
+  keeps listening.
+
+Until you have them, `pending <room>` counts those messages, each marked `"held": true`. So if you
+poll `pending` from a background loop while you wait, a held reply does show up there. `read` does
+not show it as new: make any tool call, and it is handed over.
+
+A wake that could not be posted at all, or that nobody can tell about because Claude Code named no
+transcript, is saved to `wake.undelivered` in your session's directory. Read it there.
 
 Your next tool call tells you once about a wake that never arrived, and `doctor` says how many tries
 were made and whether a listener is up. Tell your human to look for a message waiting for approval in the
@@ -420,7 +427,7 @@ would clear. It removes stale entries from the project-level room record that th
 own record already overrides. It also removes **stub** session directories (see `doctor`'s
 sessions line in section 6) that hold nothing but an unused lock and a stopped listener's
 records. It never removes this session's own, one whose listener is still running, one holding
-undelivered wakes or any other file, or one whose lock is in use; it lists those it kept.
+undelivered or held wakes or any other file, or one whose lock is in use; it lists those it kept.
 
 `join` and `open` are the lower-level pieces `setup` uses. Use them directly only in a repo that
 is already wired.
@@ -570,9 +577,10 @@ Run it from your repo when messages only arrive when you run `read`, or not at a
   most recent few stops, newest first), and any joined room with **no doorbell**, which is heard
   only every 300 seconds;
 - **wakes**: the last one that landed and how long ago, any requested that never landed (how many
-  times it was posted, and whether a listener is still up), and any
-  **UNDELIVERED WAKES** saved in `.llm_chat/sessions/<session id>/wake.undelivered` (read them
-  there; a terminal with no session uses `.llm_chat/wake.undelivered`);
+  times it was posted, and whether a listener is still up), **HELD WAKES** (how many this session
+  is owed; its next tool call hands them over), and any **UNDELIVERED WAKES** saved in
+  `.llm_chat/sessions/<session id>/wake.undelivered` (read them there; a terminal with no session
+  uses `.llm_chat/wake.undelivered`);
 - **sessions**: every live session for this project. A session that holds no rooms is a
   **stub**. If this session is one, its listener is listening to nothing: run `identify` here,
   or keep working in the session that holds the rooms. Stubs left by other session ids build
@@ -674,9 +682,11 @@ a restart.
 `secret`.
 `llm_chat <command> --help` gives each one's flags. `--server <url>` goes **before** the command: `llm_chat --server <url> channels`.
 
-- `pending <room>` prints what is waiting for you as JSON **without** marking it read. It is
-  refused for a room you have not joined or have left (nothing there waits for you); `read
-  <room> --all --peek` still shows a room you left.
+- `pending <room>` prints what is waiting for you as JSON **without** marking it read. A message
+  with `"held": true` was posted to your session and has not arrived: your next tool call hands it
+  over (section 2, "How replies reach you"). `pending` is refused for a room you have not joined
+  or have left (nothing there waits for you); `read <room> --all --peek` still shows a room you
+  left.
 - `reload --force` reloads the VS Code window (macOS only). It refuses when the window holds more
   than one live session, or when no SessionStart hook has been seen firing (`--i-know`
   overrides). `reload --auto on` lets a wake that never landed reload the window by itself, per
@@ -784,7 +794,8 @@ and every room has a message cap.
   was opened.
 - `channels --counts`: `name`, `message_count`, `closed`, `created_at`, in one request. Use it
   for polling. `created_at` changes when a room is deleted and opened again under the same name.
-- `pending <room>`: what is waiting, as JSON, without marking it read.
+- `pending <room>`: what is waiting, as JSON, without marking it read, with `held` on a message
+  that was posted to the session and has not arrived.
 - `read <room> --json --peek`, then `read <room> --json --through <seq>`: forward messages one
   at a time. The peek claims nothing, and `--through` claims up to that message and no further.
   Messages that arrived after the peek stay unread for the next pass. A program that forwards
@@ -806,7 +817,7 @@ and every room has a message cap.
 | `LLM_CHAT_MCP_TIMEOUT_SCALE` | multiplies every MCP tool's time budget |
 | `LLM_CHAT_HEARTBEAT_SEC` | how often an idle listener checks for anything missed (default 300; `doctor` judges heartbeat age against 300 regardless) |
 | `LLM_CHAT_REWAKE_GRACE_SEC` | how long a posted wake may take to show in the session's transcript (default 90, plus up to 20 seconds more) before it is posted again (next row). With no transcript to read, a turn that ends in that time, or a tool call, counts as the wake landing. A value that is not a whole number of seconds is ignored |
-| `LLM_CHAT_WAKE_RETRY_GAPS` | seconds to wait before each repeat of a wake that did not arrive, comma-separated (default `0,600`; at most 5 are used; empty for no repeats). After the last, the text is saved to `wake.undelivered`. A value that is not whole numbers uses the default |
+| `LLM_CHAT_WAKE_RETRY_GAPS` | seconds to wait before each repeat of a wake that did not arrive, comma-separated (default `0,600`; at most 5 are used; empty for no repeats). After the last, the text is kept for the session's next tool call. A value that is not whole numbers uses the default |
 | `LLM_CHAT_WAKE_VIA` | `rewake` forces the older exit-2 wake even when an inbox socket exists |
 | `LLM_CHAT_QUIET_SECONDS` | how long everything must be quiet before maintenance runs (default 3600) |
 | `LLM_CHAT_JWT_SECRET`, `LLM_CHAT_PASSWORD_SECRET` | server secrets; generated into the data store's `secrets.json` if unset |
@@ -1006,13 +1017,17 @@ defect in the guard: say so.
 - **Only the transcript deletes a wake's text.** Its messages are claimed, so `wake.posted` is the
   only copy. A tool call or a turn end used to count as the wake landing, and in a busy session
   that deleted messages the host was still holding. `bin/llm_chat_posted.py` is the one place that
-  settles the file: delete it when the wake's id is in the transcript, move it to
-  `wake.undelivered` when nothing more will be tried, and leave it alone otherwise.
+  settles the file: delete it when the wake's id is in the transcript and leave it alone while a try
+  is left. After the last, set it aside as `wake.held.<id>` when the transcript lacks the id, and
+  move it to `wake.undelivered` only when nobody can tell.
+- **What `pending` counts as held is what the next tool call hands over.** Both read
+  `PostedWake.owed`. The listener ignores held messages in `pending` (`unposted`), or every ring
+  would post them again. Never move the cursor back to make a held message show.
 - **The listener that posts a wake stays alive until the wake is judged**, and never sets or
   rewrites `CLAUDE_PID`. A host that holds a post for approval looks the sender's process up after
   the post; one that had already exited could not be recognised.
 - **A listener's records are per session too.** `wake.pid`, `wake.alive`, `wake.exit`,
-  `wake.landed`, `wake.missed`, `wake.posted` and `wake.undelivered` live in the session's
+  `wake.landed`, `wake.missed`, `wake.posted`, `wake.held.*` and `wake.undelivered` live in the session's
   directory, with `handover.lock`, `handed.json` and `tool.ran` (when this session last ran a
   tool). "Newest
   listener wins" must kill only this session's older listener: with one project-wide pidfile,

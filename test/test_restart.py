@@ -292,6 +292,27 @@ class UndeliveredReportTest(unittest.TestCase):
     def test_no_file_says_nothing(self):
         self.assertEqual(self.report(), "")
 
+    def test_wakes_the_session_is_still_OWED_are_counted(self):
+        import io
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as project:
+            def held():
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    cli.report_held(project)
+                return out.getvalue()
+            self.assertEqual(held(), "")
+            box = cli.posted_wake(project)
+            os.makedirs(os.path.dirname(box.path))
+            transcript = os.path.join(project, "t.jsonl")
+            open(transcript, "w").close()
+            for at in (100.0, 200.0):
+                text = sys.modules["llm_chat_posted"].stamp("text %d" % at)
+                box.keep(at, text, transcript, ["text %d" % at])
+                box.claimed(at)
+            self.assertIn("HELD WAKES: 2", held())
+            self.assertIn("next\n  tool call", held())
+
 
 if __name__ == "__main__":
     unittest.main()

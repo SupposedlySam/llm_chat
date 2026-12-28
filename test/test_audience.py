@@ -768,6 +768,53 @@ class PendingTest(ServerTest):
                for m in self.pending("bob")["messages"]]
         self.assertEqual(got, [(True, False), (True, True), (False, False)])
 
+    def posted(self, messages, room="room"):
+        """A wake the listener posted a minute ago; no transcript line."""
+        path = os.path.join(self.tmp.name, "transcript.jsonl")
+        with open(path, "w") as f:
+            f.write("{}\n")
+        box = cli.posted_wake(self.tmp.name)
+        os.makedirs(os.path.dirname(box.path), exist_ok=True)
+        kept = sys.modules["llm_chat_posted"]
+        at = time.time() - 60
+        box.keep(at, kept.stamp("hi"), path,
+                 [kept.block("hi", room, "bob", messages)])
+        box.claimed(at)
+        return box
+
+    def test_a_message_POSTED_and_never_received_is_still_pending(self):
+        """#60. The listener claimed it, so the cursor says nothing waits."""
+        self.say("held", audience="bob")
+        with redirect_stdout(io.StringIO()):
+            cli.do_read("srv", "room", "bob")
+        self.assertEqual(self.pending("bob")["pending"], 0)
+        box = self.posted([{"seq": 1, "from": "alice", "audience": "bob"}])
+        want = {"seq": 1, "from": "alice", "audience": "bob", "held": True,
+                "wakes_me": True, "addressed_me": True}
+        for settled in (False, True):
+            if settled:
+                box.settle()
+            info = self.pending("bob")
+            self.assertEqual(info["messages"], [want])
+            self.assertEqual((info["pending"], info["wakes_me"]), (1, True))
+        self.say("new", audience=cli.AUDIENCE_NONE)
+        self.assertEqual([(m["seq"], m["held"])
+                          for m in self.pending("bob")["messages"]],
+                         [(1, True), (2, False)])
+
+    def test_one_still_waiting_at_the_server_is_counted_ONCE_as_waiting(self):
+        """Its claim failed after the post: a read still delivers it, so it
+        is not only the tool call's to hand over."""
+        self.say("both")
+        self.posted([{"seq": 1, "from": "alice", "audience": None}])
+        self.assertEqual([m["held"] for m in self.pending("bob")["messages"]],
+                         [False])
+
+    def test_one_held_for_ANOTHER_room_is_not_counted_here(self):
+        self.posted([{"seq": 1, "from": "alice", "audience": None}],
+                    room="elsewhere")
+        self.assertEqual(self.pending("bob")["pending"], 0)
+
     def test_messages_come_back_in_order(self):
         for n in range(3):
             self.say("m%d" % n)
