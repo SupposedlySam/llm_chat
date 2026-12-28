@@ -46,6 +46,7 @@ class InboxWakeTest(HostCase):
         self.assertTrue(bob.ours(pid), "no registered command names it")
         alive = json.loads(bob.record("wake.alive"))
         self.assertEqual(alive["pid"], pid)
+        self.assertIs(alive["ready"], True)
         self.assertGreaterEqual(alive["at"], started)
         self.assertLessEqual(alive["at"], time.time())
 

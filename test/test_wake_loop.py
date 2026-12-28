@@ -349,7 +349,7 @@ class WakeLoopTest(unittest.TestCase):
         refreshed the stamp — which is how this mutation survived a sweep."""
         beats = []
         real = self.mod.record_alive
-        self.mod.record_alive = lambda server=None: beats.append(server)
+        self.mod.record_alive = lambda server=None, ready=False: beats.append(server)
         self.mod.addressed = lambda channel, entry: None
         self.mod.time = NoSleep(stop_after=3)
         try:
@@ -602,6 +602,24 @@ class WakeLoopTest(unittest.TestCase):
         self.assertIsNone(self.mod._polling_server())
         self.mod.record_exit("still recorded")
         self.assertIn("still recorded", self.exit_record().get("reason", ""))
+
+    def test_THE_LIVE_RECORD_SAYS_WHEN_THE_OPENING_LOOK_IS_DONE(self):
+        """`ready` is False on arming and True once the opening passes are
+        over. Whoever waits for a listener to settle had only the number of
+        writes to go by, and missed one of the two when it was slow to look."""
+        seen = []
+        real = self.mod.record_alive
+
+        def spy(*args, **kwargs):
+            real(*args, **kwargs)
+            seen.append(self.alive_record().get("ready"))
+        self.mod.record_alive = spy
+        self.mod.poll = lambda channel, entry: None
+        self.mod.time = NoSleep(stop_after=3)
+        self.run_main()
+        self.assertGreaterEqual(len(seen), 2)
+        self.assertEqual(seen[:2], [False, True])
+        self.assertNotIn(False, seen[1:])
 
     def test_BOTH_RECORDS_NAME_THE_SESSION_that_wrote_them(self):
         """wake.exit and wake.alive are PROJECT-level while a waker is

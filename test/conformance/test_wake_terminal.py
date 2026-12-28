@@ -11,7 +11,7 @@ import glob
 import os
 
 from .harness import proves
-from .host import HostCase, wait_until
+from .host import HostCase, new_listener, ready_listener, wait_until
 from .test_wake_backoff import fail_the_next_post
 
 NO_SESSION = {"CLAUDE_CODE_SESSION_ID": ""}
@@ -28,27 +28,13 @@ def read(path):
 class TerminalUndeliveredTest(HostCase):
     rows_judged = ("LEGACY-003",)
 
-    def mark(self, path):
-        try:
-            st = os.stat(path)
-        except OSError:
-            return None
-        return st.st_ino, st.st_mtime_ns
-
     def armed_without_session(self, bob, state):
-        """Stop, then wait until wake.alive in the project's own state has
-        been written twice: arming, then right before the listener waits."""
-        alive = os.path.join(state, "wake.alive")
-        seen = [self.mark(alive)]
+        """Stop, then wait until wake.alive in the project's own state names
+        a new listener that is ready."""
+        before = ready_listener(state)
         bob.stop()
-
-        def twice():
-            now = self.mark(alive)
-            if now is not None and now != seen[-1]:
-                seen.append(now)
-            return len(seen) >= 3
-        self.assertTrue(wait_until(twice), "no listener armed without a "
-                        "session: %s" % os.listdir(state))
+        self.assertTrue(new_listener(state, before), "no listener armed "
+                        "without a session: %s" % os.listdir(state))
 
     @proves("LEGACY-003")
     def test_with_no_session_the_text_goes_to_the_projects_own_file(self):

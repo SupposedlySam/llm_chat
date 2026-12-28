@@ -145,9 +145,13 @@ then posted without another ring; `doctor` calls the listener healthy meanwhile.
 writes its reason to `wake.exit`. A text waiting in a gap is set aside on Lo and Lc; on Lr the newer
 listener takes it over.
 
-`wake.alive` is written once on entering L2 and again on entering L4. The fake host's
-`settled()` waits for both writes, so a case that sends "after the listener settled" sends
-in L4.
+`wake.alive` is written on entering L2, with `ready` false, and again on entering L4, with it true.
+The fake host's `settled()` waits for a new listener that is ready, so a case that sends "after the
+listener settled" sends in L4.
+
+A listener takes its session for gone (Lo) only when the inbox refuses three times within about half
+a second, or its socket file is gone: macOS refuses a connect at once while a live socket's queue is
+full.
 
 ## The cases that were checked
 

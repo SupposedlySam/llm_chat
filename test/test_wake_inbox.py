@@ -17,6 +17,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -180,6 +181,28 @@ class InboxTest(unittest.TestCase):
         s.close()                         # file remains, nobody listening
         self.assertTrue(os.path.exists(stale))
         self.assertFalse(self.mod.inbox_alive(stale))
+
+    def test_ONE_REFUSAL_is_not_a_dead_session(self):
+        """macOS refuses a connect while the inbox's queue is full, the answer
+        a dead socket gives. Believed at once, it ends the listener as
+        orphaned, and the session is deaf until its next turn ends."""
+        path = os.path.join(self.box.dir, "busy.sock")
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(s.close)
+        s.bind(path)                      # refuses until it listens
+        later = threading.Timer(self.mod.INBOX_RETRY_SEC * 1.5, s.listen, (1,))
+        later.start()
+        self.addCleanup(later.join)
+        self.assertTrue(self.mod.inbox_alive(path))
+
+    def test_a_socket_file_that_is_GONE_is_not_asked_twice(self):
+        """Paired: nobody can be busy at a path that does not exist, and
+        every turn of a session with no inbox would pay for the wait."""
+        self.mod.INBOX_RETRY_SEC = 30
+        started = time.monotonic()
+        self.assertFalse(self.mod.inbox_alive(
+            os.path.join(self.box.dir, "never.sock")))
+        self.assertLess(time.monotonic() - started, 5)
 
     # ---- when the inbox is trusted
 

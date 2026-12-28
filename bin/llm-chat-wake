@@ -250,6 +250,12 @@ def inbox():
     return path, token
 
 
+# How often a refusing inbox is asked before it counts as gone, and the pause
+# between. Short: a turn end waits for it when a dead session's file is left.
+INBOX_TRIES = 3
+INBOX_RETRY_SEC = 0.25
+
+
 def inbox_alive(path):
     """Does something accept connections at `path`? Sends nothing.
 
@@ -257,7 +263,22 @@ def inbox_alive(path):
     this machine had more socket files than live sessions when it was
     written. Connecting is, and an empty connection is closed by the inbox
     without delivering anything.
+
+    ONE REFUSAL IS NOT A DEAD SESSION. macOS refuses at once while a live
+    socket's queue is full, and believing that ends the listener as orphaned.
+    So a refusal is asked again; a path that is not there is not.
     """
+    for _ in range(INBOX_TRIES - 1):
+        if connects(path):
+            return True
+        if not os.path.exists(path):
+            return False
+        time.sleep(INBOX_RETRY_SEC)
+    return connects(path)
+
+
+def connects(path):
+    """Does one connect to the socket at `path` succeed, right now?"""
     probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     probe.settimeout(2)
     try:
@@ -421,15 +442,18 @@ def read_exits():
     return [r for r in found if isinstance(r, dict)] if isinstance(found, list) else []
 
 
-def record_alive(server=None):
+def record_alive(server=None, ready=False):
     """This waker is running, in a file that answers only that question.
 
     Separate from wake.exit because `reason: running` there was both a lie —
     it is not an exit — and a destroyer of the record next to it.
+
+    `ready` says its opening passes are over, so a message sent from now on
+    rings it: what anything that waits for a listener needs to know.
     """
     try:
         os.makedirs(os.path.dirname(ALIVE_PATH), exist_ok=True)
-        record = {"pid": os.getpid(), "at": int(time.time())}
+        record = {"pid": os.getpid(), "at": int(time.time()), "ready": ready}
         if _SID:
             record["session"] = _SID
         if server:
@@ -2139,7 +2163,7 @@ def listen(rooms, box):
         # time round, so the file answers the question it is named for —
         # I woke, I looked, there was nothing — rather than only recording
         # that something once started.
-        record_alive(_polling_server())
+        record_alive(_polling_server(), ready=True)
         # A REFRESH (#58) is a join or leave in this session. Reconcile and go
         # back to waiting, unless it bound a NEW bell: then pass once now,
         # because a message sent between the join and the bind rang nobody.

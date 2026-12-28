@@ -1556,8 +1556,21 @@ MUTATIONS = [
      "(lamp-owner, who lost three wishes to it with every publish printing "
      "granted)"),
 
+    ("a listener says when its opening look is over", "bin/llm-chat-wake",
+     "        record_alive(_polling_server(), ready=True)",
+     "        record_alive(_polling_server())",
+     "nothing that waits for a listener to settle can tell arming from "
+     "listening, and has to count writes it can miss"),
+
+    ("one refusal is not a dead session", "bin/llm-chat-wake",
+     "INBOX_TRIES = 3",
+     "INBOX_TRIES = 1",
+     "an inbox whose queue is full for a moment reads as a dead session: the "
+     "listener ends as orphaned and the session is deaf until its next turn "
+     "ends"),
+
     ("the waker's liveness mark is a HEARTBEAT", "bin/llm-chat-wake",
-     "        record_alive(_polling_server())\n"
+     "        record_alive(_polling_server(), ready=True)\n"
      "        # A REFRESH (#58)",
      "        # A REFRESH (#58)",
      "the mark is written once before the loop, so a waker that armed and then "
@@ -5750,8 +5763,10 @@ NOT_SWEPT = {
     "bin/llm-chat-wake:inbox": "every refusal asserted: either variable "
         "missing, the rewake escape hatch, hold and refuse settings, a dead "
         "socket; and the accepted case",
-    "bin/llm-chat-wake:inbox_alive": "asserted against a listening socket and "
-        "a stale socket file nobody listens on",
+    "bin/llm-chat-wake:inbox_alive": "asserted against a listening socket, a "
+        "stale socket file nobody listens on, one that refuses for a moment, "
+        "and a path that is not there",
+    "bin/llm-chat-wake:connects": "one connect, asserted through inbox_alive",
     "bin/llm-chat-wake:inbox_orphaned": "asserted before and after the inbox "
         "stops answering",
     "bin/llm-chat-wake:inbound_settings": "asserted against real project and "

@@ -544,7 +544,7 @@ class ListenLoopTest(Base):
         m.claim_pidfile = lambda: True
         m.signal = type("Sig", (), {"signal": staticmethod(lambda *a: None),
                                     "SIGTERM": 15})
-        m.record_alive = lambda *a: None
+        m.record_alive = lambda *a, **k: None
         m._polling_server = lambda: None
         m.open_doorbells = lambda rooms: object()
         m.superseded = lambda: False

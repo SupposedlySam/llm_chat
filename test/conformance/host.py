@@ -362,6 +362,24 @@ class HookRun:
 
 # ── the host ────────────────────────────────────────────────────────────────
 
+def ready_listener(state):
+    """The pid wake.alive in `state` calls ready, or None."""
+    try:
+        with open(os.path.join(state, "wake.alive")) as f:
+            record = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return record.get("pid") if record.get("ready") else None
+
+
+def new_listener(state, before=None, deadline=DEADLINE):
+    """Wait for a ready listener that is not `before`. Its pid, or None."""
+    def found():
+        pid = ready_listener(state)
+        return pid if pid != before else None
+    return wait_until(found, deadline) or None
+
+
 class FakeHost:
     """Claude Code for one session of one agent's project."""
 
@@ -528,41 +546,19 @@ class FakeHost:
         text = (self.record("wake.pid") or "").strip()
         return int(text) if text.isdigit() else None
 
-    def alive_mark(self):
-        """wake.alive's identity: it is replaced whole on each write, so a
-        new (inode, mtime) is a new write. None while it does not exist."""
-        try:
-            st = os.stat(os.path.join(self.state_dir(), "wake.alive"))
-        except OSError:
-            return None
-        return st.st_ino, st.st_mtime_ns
-
     def armed(self):
         """Stop, then wait for the listener to finish its first passes and
         start waiting. Its pid."""
-        before = self.alive_mark()
+        before = ready_listener(self.state_dir())
         self.stop()
         return self.settled(before)
 
     def settled(self, before=None, deadline=DEADLINE):
-        """Wait until a listener has written wake.alive twice since `before`
-        (the mark seen before it was started): the first write is on arming,
-        the second after both of its opening passes, right before it waits on
-        its doorbells. Its pid, or None.
-
-        Measured on the reference executable, 2026-12-23. Where a listener
-        does not write wake.alive this way, settled() times out and the case
-        fails loudly rather than racing."""
-        seen = [before]
-
-        def twice():
-            now = self.alive_mark()
-            if now is not None and now != seen[-1]:
-                seen.append(now)
-            return len(seen) >= 3
-        if not wait_until(twice, deadline):
-            return None
-        return self.listener_pid()
+        """Wait until a listener other than `before` (the pid that was ready
+        before it was started) says in wake.alive that it is `ready`: its
+        opening passes are over and it waits on its doorbells. Its pid, or
+        None, and then the case fails loudly rather than racing."""
+        return new_listener(self.state_dir(), before, deadline)
 
     def gone(self, pid, deadline=DEADLINE):
         return wait_until(lambda: not self.running(pid), deadline)
