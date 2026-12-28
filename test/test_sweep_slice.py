@@ -420,10 +420,11 @@ class SliceReachesTheWorkerTest(unittest.TestCase):
         stands, and the log says why nobody else was asked."""
         code, said, asked = self.two_halves(
             lambda applied: (False, 1, 0, ["conformance.t.C.test_red"], None,
-                             []))
+                             [], ["      |   AssertionError: late"]))
         self.assertEqual(code, 1)
         self.assertIn("2 mutation(s) SURVIVED", said)
         self.assertIn("    conformance.t.C.test_red", said)
+        self.assertIn("AssertionError: late", said, "it does not say why")
         self.assertNotIn("caught", said)
         self.assertEqual(asked, [False, False], "asked twice, then given up")
 

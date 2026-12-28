@@ -168,6 +168,8 @@ class DamagedRecordTest(Case):
         second = self.opened(room=self.room("second"), agent="bob")
         joined = self.joined(second, "acme")
         self.assertIn(self.path + ".damaged", joined.err)
+        self.assertTrue(os.path.exists(self.path + ".damaged"),
+                        "it said the damaged file was kept, and it was not")
         with open(self.path + ".damaged") as f:
             self.assertEqual(f.read(), self.torn)
         self.assertEqual(list(self.joined_file("acme")), [second])

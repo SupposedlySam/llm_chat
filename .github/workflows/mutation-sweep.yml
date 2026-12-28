@@ -276,19 +276,25 @@ jobs:
           #
           # Every slice's log is read together: a finding in any slice is a
           # finding about the run.
-          log=$(cat logs/*/sweep.log 2>/dev/null || true)
+          #
+          # IN A FILE, never piped into `grep -q`. `-q` leaves at the first
+          # match; with a log bigger than the pipe, the writer then dies of
+          # SIGPIPE, `pipefail` makes that the answer, and a log full of
+          # survivors was filed as "before reaching a verdict" (#59). `head`
+          # does the same to whatever feeds it, hence `first`.
+          cat logs/*/sweep.log > all.log 2>/dev/null || true
+          said() { grep -qE "$1" all.log; }
+          first() { awk -v n="$1" 'NR <= n'; }
 
-          if printf '%s' "$log" | grep -q 'DID NOT FINISH'; then
+          if said 'DID NOT FINISH'; then
             title="mutation sweep: the suite did not finish, so nothing was measured"
             lead="The suite exited before printing a verdict — it did not run to completion. This is NOT a red suite: a red suite names something. Read the last output below; the reason the run stopped is in it."
-            verdicts=$(printf '%s' "$log" \
-              | grep -A 25 'DID NOT FINISH' | awk '!seen[$0]++' | head -40)
-          elif printf '%s' "$log" | grep -q 'REFUSING TO SWEEP: .*NEUTRAL CHANGE'; then
+            verdicts=$({ grep -A 25 'DID NOT FINISH' all.log || true; } | awk '!seen[$0]++' | first 40)
+          elif said 'REFUSING TO SWEEP: .*NEUTRAL CHANGE'; then
             title="mutation sweep: it refused to run — a change with no effect turns the suite red"
             lead="The sweep MEASURED NOTHING in at least one worker. Some test fails for any edit to a swept file, so every mutation would have read as caught. The test is named below; it has to stand down while a sweep is running."
-            verdicts=$(printf '%s' "$log" \
-              | grep -A 6 'NEUTRAL CHANGE' | awk '!seen[$0]++' | head -40)
-          elif printf '%s' "$log" | grep -q 'REFUSING TO SWEEP'; then
+            verdicts=$({ grep -A 6 'NEUTRAL CHANGE' all.log || true; } | awk '!seen[$0]++' | first 40)
+          elif said 'REFUSING TO SWEEP'; then
             title="mutation sweep: it refused to run — the suite was already red"
             lead="The sweep MEASURED NOTHING. It refuses to attribute anything to a mutation when the suite is red before any mutation is applied, so this is a broken test, not a coverage finding."
             # DEDUPE IN PLACE, NOT `sort -u`. The refusal is printed once per
@@ -304,15 +310,13 @@ jobs:
             # back into a puzzle.
             # `Already ERRORED BEFORE` heads the tests that RAISED (#53). Without it in the set,
             # the issue would list an errored test's name under no heading at all.
-            verdicts=$(printf '%s' "$log" \
-              | grep -E 'REFUSING TO SWEEP|Already failing BEFORE|Already ERRORED BEFORE|did not report WHICH|^ {4}test_' \
-              | awk '!seen[$0]++' | head -40)
-          elif printf '%s' "$log" | grep -qE 'SURVIVED|CRASHED'; then
+            verdicts=$({ grep -E 'REFUSING TO SWEEP|Already failing BEFORE|Already ERRORED BEFORE|did not report WHICH|^ {4}test_|^ {6}\| ' all.log || true; } \
+              | awk '!seen[$0]++' | first 40)
+          elif said 'SURVIVED|CRASHED'; then
             title="mutation sweep: a behaviour is covered but not defended"
             lead="A mutation that SURVIVES is the finding: the lines are covered, the suite is green, and the behaviour is not defended. A CRASHED mutation is not a pass either — it means the mutant killed its test by raising rather than by being measured, and that number may only go down."
-            verdicts=$(printf '%s' "$log" \
-              | grep -hE 'SURVIVED|CRASHED|mutation\(s\)|ceiling|OUTSIDE TESTS CANNOT|^ {4}conformance\.' \
-              | sort -u | head -40)
+            verdicts=$({ grep -hE 'SURVIVED|CRASHED|mutation\(s\)|ceiling|OUTSIDE TESTS CANNOT|^ {4}conformance\.|^ {6}\| ' all.log || true; } \
+              | awk '!seen[$0]++' | first 80)
           elif [ "$COMPLETE" != "yes" ]; then
             # A SLICE THAT NEVER FINISHED, named rather than guessed at. A
             # slice cancelled at its timeout prints no verdict and no record,
@@ -320,14 +324,14 @@ jobs:
             # branch below; now it says which mutations went unmeasured.
             title="mutation sweep: the slices did not sweep the whole table"
             lead="At least one slice did not finish — it timed out, its runner was lost, or it is missing from the matrix — so part of the table was never measured. What the other slices report is about the part they swept, not about the whole. The completeness check below names what is missing."
-            verdicts=$(printf '%s' "$log" | tail -20)
+            verdicts=$(tail -20 all.log)
           else
             # NAMED AS UNKNOWN rather than folded into whichever branch reads
             # best. A runner failure or a crash before the first verdict lands
             # here, and none of them is a statement about coverage.
             title="mutation sweep: the job failed before reaching a verdict"
             lead="The sweep produced no verdict line of any kind, so WHY it failed is not established here — a timeout, a runner failure, or a crash before the first mutation all look like this. Read the run before assuming a coverage finding."
-            verdicts=$(printf '%s' "$log" | tail -40)
+            verdicts=$(tail -40 all.log)
           fi
 
           {

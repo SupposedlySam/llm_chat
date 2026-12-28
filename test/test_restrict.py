@@ -84,6 +84,17 @@ class RestrictTest(unittest.TestCase):
         self.assertFalse([m for m in self.fake.tables.get("messages", [])
                           if m["channel"] == "other"])
 
+    def test_a_DAMAGED_record_lifts_nothing(self):
+        self.restrict("mine")
+        with open(cli.restrictions_path(), "w") as f:
+            f.write("{torn")
+        for room in ("other", "mine"):
+            code, text = self.run_cli("say", room, "hi", "--as", "crawler",
+                                      "--to-none", project=self.crawler)
+            self.assertNotEqual(code, 0, text)
+            self.assertIn(cli.restrictions_path(), text)
+        self.assertEqual(self.fake.tables.get("messages", []), [])
+
     def test_a_restricted_project_can_still_say_in_its_own_room(self):
         self.restrict("mine")
         self.run_cli("join", "mine", "--as", "crawler", project=self.crawler)

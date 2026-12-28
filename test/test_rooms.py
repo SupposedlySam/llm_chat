@@ -57,6 +57,21 @@ class RoomTest(unittest.TestCase):
         self.assertEqual(chan["topic"], "a topic")
         self.assertEqual(chan["created_by"], "me")
 
+    def test_a_DAMAGED_record_is_kept_aside_by_the_next_join(self):
+        cli.remember("first", "me", "http://127.0.0.1:1")
+        path = cli.joined_path()
+        with open(path, "w") as f:
+            f.write('{"first": {"identity": "m')
+        with redirect_stderr(io.StringIO()) as err:
+            cli.remember("second", "me", "http://127.0.0.1:1")
+        self.assertIn(path + ".damaged", err.getvalue())
+        self.assertIn("joined.json.damaged",
+                      os.listdir(os.path.dirname(path)))
+        with open(path + ".damaged") as f:
+            self.assertEqual(f.read(), '{"first": {"identity": "m')
+        with open(path) as f:
+            self.assertEqual(list(json.load(f)), ["second"])
+
     # ── #27: a failure after the room exists must not read as "no room" ─────
 
     def fail_after_channel(self, kind=SystemExit):

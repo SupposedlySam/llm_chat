@@ -1181,6 +1181,31 @@ MUTATIONS = [
      '        self.check_names(ns, [sender])',
      '        pass',
      "the same forgery, through the message path"),
+
+    ("a refused body is taken off the wire first", "hub/llm_chat_hub.py",
+     "                    self._throw_away(length)\n",
+     "",
+     "the connection closes with bytes still arriving, so the sender gets a "
+     "reset in place of the 413 and retries for ever"),
+
+    ("the hub reads only so much of a refused body", "hub/llm_chat_hub.py",
+     "        left = min(length, DRAIN_MAX)\n",
+     "        left = length\n",
+     "anybody who can reach the hub makes it read as much as they claim to "
+     "send, with no credential"),
+
+    ("the body limit leaves room for escaped text", "hub/llm_chat_hub.py",
+     "MAX_BODY = 16 * MAX_TEXT\n",
+     "MAX_BODY = 4 * MAX_TEXT\n",
+     "a legal message in a script JSON escapes is refused on every retry, "
+     "and the bridge's room stops there"),
+
+    ("the bridge sends text as UTF-8", "bin/llm-chat-bridge",
+     "json.dumps(body, ensure_ascii=False).encode()",
+     "json.dumps(body).encode()",
+     "six bytes for a three-byte character: a long legal message is over the "
+     "body limit of every hub deployed before the limit was raised"),
+
     ("presence is checked against the namespace", "hub/llm_chat_hub.py",
      '                self.check_names(ns, names)',
      '                pass',
@@ -2355,18 +2380,14 @@ MUTATIONS = [
      "kill confusion this file exists to prevent, cached"),
 
     ("run_suite hands back WHO ERRORED (#53)", "test/mutate.py",
-     "            failing_ids(text), why, failing_ids(text, ERRORED_IDS))\n"
-     "\n\n# The one-line marker",
-     "            failing_ids(text), why, [])\n"
-     "\n\n# The one-line marker",
+     "                    failing_ids(text, ERRORED_IDS), red_reasons(text))\n",
+     "                    [], red_reasons(text))\n",
      "run.py prints the errored ids and run_suite drops them, so the refusal "
      "is as blind as before #53 with the producer looking fixed"),
 
     ("the killer slot never holds ERRORED ids (#53)", "test/mutate.py",
-     "    return (done.returncode == 0, counts[\"failures\"], counts[\"errors\"],\n"
-     "            failing_ids(text), why,",
-     "    return (done.returncode == 0, counts[\"failures\"], counts[\"errors\"],\n"
-     "            failing_ids(text, ERRORED_IDS), why,",
+     "                    counts[\"errors\"], failing_ids(text), why,\n",
+     "                    counts[\"errors\"], failing_ids(text, ERRORED_IDS), why,\n",
      "the tests that raised are handed to note_killers as the tests that "
      "killed a mutation, and the ledger caches a crash as a measurement"),
 
@@ -6786,15 +6807,46 @@ def report_unaccounted():
 VERDICT = re.compile(r"(?<!expected )(failures|errors)=(\d+)")
 
 
+class SuiteRun(collections.namedtuple(
+        "SuiteRun", "green failures errors failing why errored reasons",
+        defaults=((), None, (), ()))):
+    """What one run of the suite said.
+
+    `failing` are the ids that killed a mutation, for the ledger. `why` says
+    why a run gave no verdict. `errored` names the tests that raised, and
+    `reasons` holds each red test's last lines: both are for the refusal, not
+    the ledger (#53, #59).
+    """
+
+
+# unittest's report of one red test: the heading, a rule, then its traceback
+# up to the next heading or the closing rule.
+RED_BLOCK = re.compile(r"^(?:FAIL|ERROR): (.+)\n(?:.*\n)*?-{70}\n"
+                       r"((?:(?!={70}$|-{70}$).*\n)+)", re.M)
+REASON_LINES = 3
+
+
+def red_reasons(output):
+    """The end of each red test's traceback, one indented block per test.
+
+    A NAME ALONE COULD NOT BE ACTED ON (#59). Four nights named an outside
+    test that passes everywhere but on the runner, and the line saying what it
+    saw instead was in the output this dropped. A reason is cut short: an
+    assertion here can print a whole session's records.
+    """
+    said = []
+    for test, trace in RED_BLOCK.findall(output or ""):
+        lines = [l for l in trace.splitlines() if l.strip()][-REASON_LINES:]
+        said.append("\n".join(["      | %s" % test]
+                              + ["      |   %s" % l.strip()[:300]
+                                 for l in lines]))
+    return said
+
+
 def run_suite(part=None):
-    """(green, failures, errors, which tests failed, why, which ERRORED),
-    for one half of the suite or, by default, all of it.
+    """A SuiteRun for one half of the suite or, by default, all of it.
 
-    Not just green. The fifth element says why a run gave no verdict, and the
-    sixth names the tests that raised. Those are for the refusal, not the
-    ledger (#53).
-
-    The fourth element is what lets `sweep_verdict` ask a smaller question
+    `failing` is what lets `sweep_verdict` ask a smaller question
     next time: the ids recorded here are the tests that actually killed this
     mutation, so the next sweep can run those instead of all 1827.
 
@@ -6826,14 +6878,15 @@ def run_suite(part=None):
                               cwd=ROOT, capture_output=True, text=True,
                               timeout=SUITE_DEADLINE)
     except subprocess.TimeoutExpired:
-        return None, 0, 0, [], "timed out after %ds" % SUITE_DEADLINE, []
+        return SuiteRun(None, 0, 0, [],
+                        "timed out after %ds" % SUITE_DEADLINE, [])
     text = (done.stdout or "") + (done.stderr or "")
     counts = {"failures": 0, "errors": 0}
     saw_verdict = False
     for kind, n in VERDICT.findall(text):
         counts[kind] = int(n)
         saw_verdict = True
-    # THE FIFTH ELEMENT IS WHY, and it exists because the nightly spent six
+    # `why` EXISTS because the nightly spent six
     # nights unable to say. A suite that exits non-zero without ever printing
     # `failures=` or `errors=` did not run to completion — it died before the
     # verdict — and every caller here was scraping two numbers out of the
@@ -6870,12 +6923,13 @@ def run_suite(part=None):
             why = ("exited %d without printing a verdict, so it did not "
                    "finish. Its last output:\n%s"
                    % (done.returncode, tail or "(nothing)"))
-    # THE SIXTH ELEMENT IS WHO ERRORED, kept apart from the fourth on purpose.
-    # `note_killers` records element 3 as the tests that killed a mutation, and
+    # `errored` IS KEPT APART FROM `failing` on purpose.
+    # `note_killers` records `failing` as the tests that killed a mutation, and
     # an errored test killed nothing, so the two lists must never merge. Only
     # `red_suite_refusal` reads this one (#53).
-    return (done.returncode == 0, counts["failures"], counts["errors"],
-            failing_ids(text), why, failing_ids(text, ERRORED_IDS))
+    return SuiteRun(done.returncode == 0, counts["failures"],
+                    counts["errors"], failing_ids(text), why,
+                    failing_ids(text, ERRORED_IDS), red_reasons(text))
 
 
 # The one-line marker `run.py` prints its failing test ids on. Defined HERE
@@ -7161,13 +7215,15 @@ def outside_refusal():
     relative, changed = neutral_change(MUTATIONS)
     for _ in range(2):
         with one_at_a_time(), mutated(os.path.join(ROOT, relative), changed):
-            control = run_suite(OUTSIDE)
-        if control[0]:
+            control = SuiteRun(*run_suite(OUTSIDE))
+        if control.green:
             return None
-    names = "".join("\n    %s" % name for name in control[3] + control[5])
+    names = "".join("\n    %s" % name
+                    for name in [*control.failing, *control.errored])
     return ("THE OUTSIDE TESTS CANNOT JUDGE: they are red with nothing broken, "
-            "so the verdicts\nbelow are the in-process tests' alone.%s"
-            % (names or "\n    %s" % (control[4] or "(they named no test)")))
+            "so the verdicts\nbelow are the in-process tests' alone.%s%s"
+            % (names or "\n    %s" % (control.why or "(they named no test)"),
+               "".join("\n" + reason for reason in control.reasons)))
 
 
 def settle_outside(unsettled, ledger, told):
@@ -7396,7 +7452,7 @@ def red_suite_refusal(baseline):
 
     The refusal itself is right: a sweep measured against a red suite cannot
     attribute anything to a mutation. It was also unactionable, because it
-    printed the two counts and dropped `baseline[3]` — the list of tests that
+    printed the two counts and dropped `failing` — the list of tests that
     failed, which `run_suite` already returns and whose docstring says it
     exists so a later run can ask a smaller question.
 
@@ -7411,8 +7467,8 @@ def red_suite_refusal(baseline):
     those at once. When a failure exists only on the runner, the runner's own
     output is the only instrument there is.
 
-    ERRORED TESTS ARE NAMED SEPARATELY, from `baseline[5]` (#53). Before that
-    slot existed, a control that was red only because a test raised printed
+    ERRORED TESTS ARE NAMED SEPARATELY, from `errored` (#53). Before that
+    field existed, a control that was red only because a test raised printed
     "0 failed, 1 errored" and then "did not report WHICH", which was true and
     useless. That sentence now appears only when neither list names anyone.
 
@@ -7421,12 +7477,12 @@ def red_suite_refusal(baseline):
     one that named its failures, and collapsing them is the shape this repo
     keeps removing.
     """
-    failed = baseline[3] if len(baseline) > 3 else None
-    why = baseline[4] if len(baseline) > 4 else None
+    baseline = SuiteRun(*baseline)
+    failed, why = baseline.failing, baseline.why
     # DID NOT FINISH IS NOT RED, and saying so was this message's own version
     # of the defect it exists to report. `run_suite` returns None for green on
     # a TIMEOUT — a deliberate third state — and the caller's `if not
-    # baseline[0]` collapsed it into "already red". A suite that never
+    # baseline.green` collapsed it into "already red". A suite that never
     # produced a verdict has nothing red in it; it has nothing in it at all.
     #
     # The nightly printed "the suite is already red (0 failed, 0 errored)" for
@@ -7443,7 +7499,7 @@ def red_suite_refusal(baseline):
                 "suite names something. The run %s" % why)
     said = ["REFUSING TO SWEEP: the suite is already red (%d failed, %d "
             "errored).\nNothing measured against it could be attributed to a "
-            "mutation." % (baseline[1], baseline[2])]
+            "mutation." % (baseline.failures, baseline.errors)]
     # ERRORED TESTS ARE NAMED TOO, under their own heading (#53). The nightly
     # refused twice with "0 failed, 1 errored" and no name, because run.py's
     # only id line was FAILED-IDS, which leaves errors out on purpose for the
@@ -7451,7 +7507,7 @@ def red_suite_refusal(baseline):
     # is red. It is labelled as ERRORED, not folded in with the failures,
     # because "it raised" and "an assertion disagreed" send the reader to
     # different places.
-    errored = baseline[5] if len(baseline) > 5 else None
+    errored = baseline.errored
     if failed:
         said.append("Already failing BEFORE any mutation was applied:")
         said.extend("    %s" % test for test in failed)
@@ -7462,6 +7518,7 @@ def red_suite_refusal(baseline):
     if not failed and not errored:
         said.append("It did not report WHICH tests — so this run cannot say, "
                     "and that is its own defect.")
+    said.extend(baseline.reasons)
     return "\n".join(said)
 
 
@@ -7595,7 +7652,7 @@ def main():
     everyone = read_killers()
     ledger = {m[0]: everyone[m[0]] for m in mine if m[0] in everyone}
     if not baseline[0]:
-        # NAME THEM. This printed the two counts and dropped `baseline[3]`,
+        # NAME THEM. This printed the two counts and dropped `baseline.failing`,
         # which is the list of tests that failed — a value `run_suite` already
         # returns, and whose own docstring says it exists so a later run can
         # ask a smaller question.

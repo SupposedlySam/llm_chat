@@ -1308,6 +1308,27 @@ class KillerLedgerTest(unittest.TestCase):
         self.assertEqual(got[3], [], "an errored test reached the killer slot")
         self.assertEqual(got[5], ["t.E.test_raised"])
 
+    def test_run_suite_hands_back_WHY_each_red_test_was_red(self):
+        """A name alone could not be acted on: the test passed everywhere but
+        on the runner, and what it saw there was dropped (#59)."""
+        rule = "=" * 70 + "\n"
+        line = "-" * 70 + "\n"
+        got = self.run_suite_on(
+            rule + "FAIL: test_a (t.F.test_a)\nWhat it is about.\n" + line
+            + "Traceback (most recent call last):\n  earliest\n  two\n  three\n"
+            "AssertionError: 1 != 2 : the listener had gone\n\n"
+            + rule + "ERROR: test_b (t.E.test_b)\n" + line
+            + "Traceback (most recent call last):\nKeyError: 'x'\n\n"
+            + line + "Ran 3 tests in 1.0s\n\nFAILED (failures=1, errors=1)\n"
+            'FAILED-IDS: ["t.F.test_a"]\nERRORED-IDS: ["t.E.test_b"]\n')
+        self.assertEqual(len(got.reasons), 2, got.reasons)
+        self.assertIn("the listener had gone", got.reasons[0])
+        self.assertNotIn("earliest", got.reasons[0], "only the end of it")
+        self.assertIn("KeyError: 'x'", got.reasons[1])
+        said = self.mutate.red_suite_refusal(got)
+        self.assertIn("the listener had gone", said)
+        self.assertIn("KeyError: 'x'", said)
+
     def test_a_HUNG_suite_has_six_slots_too(self):
         real = self.mutate.subprocess
 

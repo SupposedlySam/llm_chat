@@ -9,8 +9,10 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 
@@ -1341,7 +1343,7 @@ class TheSweepWorkflowTest(unittest.TestCase):
     def test_the_report_tells_a_BLIND_sweep_from_a_red_suite(self):
         self.assertLess(
             self.text.index("REFUSING TO SWEEP: .*NEUTRAL CHANGE"),
-            self.text.index("grep -q 'REFUSING TO SWEEP';"))
+            self.text.index("said 'REFUSING TO SWEEP';"))
 
     def test_one_red_slice_does_not_CANCEL_the_others(self):
         self.assertIn("fail-fast: false", self.text)
@@ -1395,6 +1397,62 @@ class TheSweepWorkflowTest(unittest.TestCase):
         self.assertIn("Already ERRORED BEFORE", mutate.red_suite_refusal(
             (False, 0, 1, [], None, ["test_x.Y.test_z"])),
             "the workflow greps a heading the sweep no longer prints")
+
+    # The step itself, run. Every assertion above reads its text, and its text
+    # was right on the four nights it filed the wrong finding (#59).
+
+    def filed(self, log, complete="yes"):
+        """(title, body) of the issue the report step files about `log`."""
+        script = self.text[self.text.index("- name: open ONE issue"):]
+        script = script[script.index("run: |\n") + len("run: |\n"):
+                        script.index("\n      - name:")]
+        with tempfile.TemporaryDirectory() as tmp:
+            for made in ("bin", "logs/sweep-0"):
+                os.makedirs(os.path.join(tmp, made))
+            stub = os.path.join(tmp, "bin", "gh")
+            with open(stub, "w") as f:
+                f.write('#!/bin/bash\n[ "$1 $2" = "issue create" ] || exit 0\n'
+                        'shift 2\nwhile [ $# -gt 0 ]; do\n'
+                        '  [ "$1" != --title ] || printf %s "$2" > title\n'
+                        '  shift\ndone\n')
+            os.chmod(stub, 0o755)
+            with open(os.path.join(tmp, "logs/sweep-0/sweep.log"), "w") as f:
+                f.write(log)
+            ran = subprocess.run(
+                ["bash", "-c", textwrap.dedent(script)], cwd=tmp,
+                capture_output=True, text=True, timeout=60,
+                env={"PATH": os.path.join(tmp, "bin") + os.pathsep
+                     + os.environ["PATH"], "GITHUB_REPOSITORY": "o/r",
+                     "RUN_URL": "u", "COMPLETE": complete})
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            with open(os.path.join(tmp, "title")) as t, \
+                    open(os.path.join(tmp, "body.md")) as b:
+                return t.read(), b.read()
+
+    def test_a_finding_is_seen_in_a_log_BIGGER_than_a_pipe(self):
+        """`printf "$log" | grep -q` under pipefail answers "no" when grep
+        finds its line early and leaves: printf dies of SIGPIPE, and that is
+        the pipeline's status."""
+        rest = "  a mutation                                      caught\n" * 40000
+        title, body = self.filed(
+            "  the one that got away        SURVIVED\n" + rest)
+        self.assertIn("covered but not defended", title)
+        self.assertIn("the one that got away", body)
+        title, body = self.filed(
+            "REFUSING TO SWEEP: the suite is already red (1 failed, 0 "
+            "errored).\n    test_x.Y.test_z\n      | test_z (test_x.Y)\n"
+            "      |   AssertionError: 1 != 2\n" + rest)
+        self.assertIn("already red", title)
+        self.assertIn("    test_x.Y.test_z", body)
+        self.assertIn("AssertionError: 1 != 2", body)
+
+    def test_a_log_with_NO_finding_is_still_filed(self):
+        """Paired with the case above: grep finding nothing ends the step
+        under `set -e` if nobody expects it to."""
+        self.assertIn("before reaching a verdict",
+                      self.filed("the runner went away\n")[0])
+        self.assertIn("did not sweep the whole table",
+                      self.filed("", complete="no")[0])
 
 
 # WHERE EACH SHIPPED TRIGGER IS SUPPOSED TO BE WIRED, and it is a decision
