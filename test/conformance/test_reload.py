@@ -43,6 +43,12 @@ class BareRefusalTest(Case):
 
 
 class VSCodeRefusalTest(HostCase):
+    def setUp(self):
+        # A program with no `reload` at all also exits nonzero with something
+        # on stderr, and would pass every refusal below.
+        super().setUp()
+        self.ok("reload", "--auto", "off")
+
     def assert_refused(self, r):
         self.assertNotEqual(r.code, 0, r)
         self.assertTrue(r.err.strip(), r)

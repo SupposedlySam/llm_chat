@@ -647,6 +647,26 @@ def open_doorbell(channel, identity, server=None):
 BOUND = {}
 
 
+def lost_its_file(bell):
+    """Whether the socket file `bell` was bound to is gone, or is another's now.
+
+    The bell itself still works, and nobody can reach it: senders connect by
+    path. macOS clears files out of the temp dir after a few days, and a
+    listener can run for longer than that. A bell whose file could not be
+    recorded at bind is not called lost, or it would be rebound on every pass.
+    """
+    path, dev, ino = BOUND.get(bell, (None, None, None))
+    if ino is None:
+        return False
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return (st.st_dev, st.st_ino) != (dev, ino)
+
+
 def close_doorbell(bell):
     """Stop listening on one bell, and remove its file only if it is still ours.
 
@@ -656,17 +676,16 @@ def close_doorbell(bell):
     unlink. Using it needs another listener to rebind this exact path in that
     window, and a rebind needs our socket file to be stale first.
     """
-    path, dev, ino = BOUND.pop(bell, (None, None, None))
+    lost = lost_its_file(bell)
+    path, _, ino = BOUND.pop(bell, (None, None, None))
     try:
         bell.close()
     except OSError:
         pass
-    if path is None or ino is None:
+    if ino is None or lost:
         return
     try:
-        st = os.stat(path)
-        if (st.st_dev, st.st_ino) == (dev, ino):
-            os.unlink(path)
+        os.unlink(path)
     except OSError:
         pass
 
@@ -795,6 +814,8 @@ def reconcile_doorbells(rooms, bells):
     server. Holding a left room's bell cost more than a wasted pass per ring:
     it stopped another session in this checkout, answering to that name in
     that room, from binding the bell.
+
+    A bell that lost its socket file is closed too, so it is bound again.
     """
     expected = set()
     for channel, entry in rooms.items():
@@ -810,7 +831,7 @@ def reconcile_doorbells(rooms, bells):
                 path = bell.getsockname()
             except OSError:
                 path = None
-        if path not in expected:
+        if path not in expected or lost_its_file(bell):
             bells.pop(bell, None)
             close_doorbell(bell)
     found = open_missing_doorbells(rooms, bells)

@@ -527,8 +527,22 @@ MUTATIONS = [
     ("a join of a room that exists takes no lock", "bin/llm_chat",
      "    created_here = False\n    if chan is None:\n",
      "    created_here = False\n    if True:\n",
-     "every join waits on the room's lock, behind any send, for a room "
+     "every rejoin waits on the room's lock, behind any send, for a room "
      "nobody is creating (STORE-004)"),
+
+    ("a join looks for the member again under the lock", "bin/llm_chat",
+     "    with room_lock(server, name):\n"
+     "        if get_membership(server, name, identity) is not None:\n"
+     "            return\n",
+     "    with room_lock(server, name):\n",
+     "two joins under one name at once each saw no member, and each adds a "
+     "row: leaving marks one, and the other still counts (JOIN-001c)"),
+
+    ("a bell that lost its socket file is bound again", "bin/llm-chat-wake",
+     "        if path not in expected or lost_its_file(bell):\n",
+     "        if path not in expected:\n",
+     "once the temp dir is cleaned, a listener holds bells nobody can ring, "
+     "and every message waits for the heartbeat (WAKE-003)"),
 
     ("the room lock lives beside the machine store", "bin/llm_chat",
      '    return os.path.join(os.path.dirname(machine_store(0)), "room-locks",',
@@ -1608,19 +1622,26 @@ MUTATIONS = [
      "never joined"),
 
     ("a LEFT room's bell is closed", "bin/llm-chat-wake",
-     "        if path not in expected:\n",
-     "        if False:\n",
+     "        if path not in expected or lost_its_file(bell):\n",
+     "        if lost_its_file(bell):\n",
      "a left room keeps its bell, so it costs a wasted pass per ring and keeps "
      "the bell from another session in this checkout answering to that name "
      "there"),
 
     ("closing a bell removes the file ONLY if it is still ours",
      "bin/llm-chat-wake",
-     "        if (st.st_dev, st.st_ino) == (dev, ino):\n",
-     "        if True:\n",
+     "    if ino is None or lost:\n",
+     "    if ino is None:\n",
      "a path a newer listener has rebound is unlinked from under it, and that "
      "listener holds a socket nobody can reach: deaf, while every check says "
      "it is listening"),
+
+    ("a path another listener rebound is not our bell's file",
+     "bin/llm-chat-wake",
+     "    return (st.st_dev, st.st_ino) != (dev, ino)\n",
+     "    return False\n",
+     "a bell whose path was rebound still counts as ours, so closing it "
+     "unlinks the newer listener's socket"),
 
     ("a REFRESH is not a ring", "bin/llm-chat-wake",
      "    if data and set(data) == set(REFRESH_RING):\n",

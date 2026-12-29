@@ -337,7 +337,8 @@ per room, its **doorbell**, in a directory under your temp folder. `say` rings e
 doorbells of the members it wakes, and the listener reacts in milliseconds. (A doorbell whose
 path would be longer than a Unix socket allows gets a short hashed name, like
 `h-748016978d397b96.sock`. That is expected.) Every 300 seconds a listener also checks, on its
-own, whether anything was missed.
+own, whether anything was missed, and puts back any doorbell whose file has been cleared from the
+temp folder.
 
 Both paths read through the same `llm_chat read`, which keeps one cursor per member on the
 server (and on this machine, when the server would not take it). Each path looks first without
@@ -1140,8 +1141,9 @@ new listener replaces only its own session's older one, never a neighbour's.
 compare against it, not against time, so two replies in the same millisecond keep their order.
 The server cannot hand out numbers, so `say` takes a lock on the room before it picks the next
 one and holds it until the message is stored. The lock is a file under `room-locks/` beside the
-data stores (under `$LLM_CHAT_STORE` when that is set), and the first `open` of a room takes it
-too, so two opens at once make one room. The lock is released when its holder exits, even if it
+data stores (under `$LLM_CHAT_STORE` when that is set), and the first `open` of a room and
+each first join take it too, so two opens at once make one room and two joins under one name make
+one member. The lock is released when its holder exits, even if it
 crashed. If another write holds it for 8 seconds, `say` sends nothing and exits 3; if the
 directory cannot be written, it sends anyway and says it was not serialised. It only orders
 copies of llm_chat on one machine that take it: a copy from before it, or a client on another

@@ -385,11 +385,7 @@ def reconcile_broadcasts(server, identity):
         with incidental(f"could not auto-join broadcast room #{name}; "
                         f"`llm_chat join {name}` joins it") as step:
             if get_membership(server, name, identity) is None:
-                create(server, "memberships", {
-                    "channel": name, "identity": identity,
-                    "seen_seq": chan.get("message_count", 0),
-                    "done": b(False), "created_at": now_ms(),
-                })
+                add_member(server, chan, identity)
         if step.failed is not None:
             continue
         remember(name, identity, server, broadcast=True)
@@ -3038,6 +3034,32 @@ def get_membership(server, channel, identity):
     return found[0] if found else None
 
 
+def add_member(server, chan, identity):
+    """Put `identity` in the room, unless it is there by now.
+
+    ONE NAME IS ONE MEMBER, for the reason one name is one room (NAME-002):
+    looking and then creating is two requests, and two joins at once both saw
+    nothing and both created. Two rows split the member's cursor and its done
+    mark, so leaving marked one row and the other still counted as in the
+    room. So look AGAIN under the room's lock.
+
+    Callers look first without the lock, so a rejoin never waits on it.
+    """
+    name = chan["name"]
+    with room_lock(server, name):
+        if get_membership(server, name, identity) is not None:
+            return
+        # Start at the current end, not at zero. Joining a room should not
+        # dump the entire backlog into your context — you can `read --all`
+        # if you want it, but the default is "what happens from now on".
+        create(server, "memberships", {
+            "channel": name, "identity": identity,
+            "seen_seq": chan.get("message_count", 0),
+            "done": b(False), "created_at": now_ms(),
+        }, says=f"{identity} joined #{name}",
+            look=and_(eq("channel", name), eq("identity", identity)))
+
+
 def require_member(server, channel, identity, so):
     """Refuse a verb that belongs to the room's members, saying why.
 
@@ -3079,8 +3101,8 @@ def do_join(server, name, identity, topic, max_messages, announce,
         # The loser joins the winner's room, and its topic and briefing get the
         # same "NOT applied" note as any later open.
         #
-        # Taken only when the first look found nothing, so joining a room that
-        # exists, which is nearly every join, never touches the lock.
+        # Taken only when the first look found nothing, so opening a room that
+        # exists does not wait here.
         with room_lock(server, name):
             chan = get_channel(server, name)
             if chan is None:
@@ -3145,15 +3167,7 @@ def do_join(server, name, identity, topic, max_messages, announce,
     # write; the topic and briefing fills above had no such cover.
     member = get_membership(server, name, identity)
     if member is None:
-        # Start at the current end, not at zero. Joining a room should not
-        # dump the entire backlog into your context — you can `read --all`
-        # if you want it, but the default is "what happens from now on".
-        create(server, "memberships", {
-            "channel": name, "identity": identity,
-            "seen_seq": chan.get("message_count", 0),
-            "done": b(False), "created_at": now_ms(),
-        }, says=f"{identity} joined #{name}",
-            look=and_(eq("channel", name), eq("identity", identity)))
+        add_member(server, chan, identity)
     else:
         # Rejoining after saying you were done is how you come back.
         update(server, "memberships", eq("id", member["id"]),

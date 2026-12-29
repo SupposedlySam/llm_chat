@@ -107,6 +107,23 @@ class InboxWakeTest(HostCase):
         self.assertIn("long way", self.wake_of(bob))
 
     @proves("WAKE-003")
+    def test_a_doorbell_whose_file_was_cleared_away_is_bound_again(self):
+        room = self.opened()
+        bob = self.host("bob", room, env={"LLM_CHAT_HEARTBEAT_SEC": "1"})
+        bob.armed()
+        bells = glob.glob(os.path.join(self.sandbox, "tmp",
+                                       "llm_chat-doorbells-*",
+                                       "%s__bob.sock" % room))
+        self.assertEqual(len(bells), 1)
+        os.remove(bells[0])      # what cleaning the temp dir does
+        deadline = time.time() + 20
+        while not os.path.exists(bells[0]) and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(bells[0]), "the doorbell never came back")
+        self.assert_rang(self.say(room, "still there?", "--to", "bob"), "bob")
+        self.assertIn("still there?", self.wake_of(bob))
+
+    @proves("WAKE-003")
     def test_the_heartbeat_finds_a_message_no_bell_announced(self):
         room = self.opened()
         bob = self.host("bob", room, env={"LLM_CHAT_HEARTBEAT_SEC": "1"})

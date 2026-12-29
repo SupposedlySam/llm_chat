@@ -287,6 +287,18 @@ class ReconcileTest(RejoinBase):
         self.assertEqual(set(bells), held)
 
 
+    def test_A_BELL_WHOSE_SOCKET_FILE_IS_GONE_is_bound_again(self):
+        """macOS clears old files out of the temp dir. The listener kept the
+        socket, so it looked held while no sender could reach it."""
+        bells = self.mod.open_doorbells({"a": self.room()})
+        self.addCleanup(lambda: [self.mod.close_doorbell(b) for b in list(bells)])
+        os.unlink(self.bell("a"))
+        self.assertEqual(self.mod.reconcile_doorbells({"a": self.room()},
+                                                      bells), ["a"])
+        self.assertEqual(list(bells.values()), ["a"])
+        self.assertTrue(answers(self.bell("a")))
+
+
 class CloseOnlyOurOwnFileTest(RejoinBase):
     """Asked for by the lead. A newer listener may have rebound the same path,
     and removing its file would leave it holding a socket nobody can reach."""

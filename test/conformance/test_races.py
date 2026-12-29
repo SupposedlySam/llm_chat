@@ -131,6 +131,18 @@ class RaceTest(Case):
         listed = self.ok("channels", "--json", agent=None).json
         self.assertEqual([r["name"] for r in listed].count(room), 1)
 
+    @proves("JOIN-001c")
+    def test_two_joins_under_one_name_at_once_make_one_member(self):
+        # Two rows for one member split its cursor and its done mark: leaving
+        # marks one of them, and the other still counts as in the room.
+        room = self.opened()
+        self.server.delay("memberships", "create", self.HOLD, times=2)
+        a, b = concurrently(self, [(("join", room), "bob"),
+                                   (("join", room), "bob")])
+        self.assertEqual((a.code, b.code), (0, 0), (a, b))
+        rows = self.server.rows("memberships", channel=room, identity="bob")
+        self.assertEqual(len(rows), 1, rows)
+
     @proves("SAY-014")
     def test_a_send_after_a_sender_died_mid_send_does_not_repeat_its_number(self):
         # The first send stores its message and then fails to move the count,
@@ -172,14 +184,17 @@ class RaceTest(Case):
 
 class RoomLockTest(Case):
     @proves("STORE-004")
-    def test_open_takes_the_lock_where_documented_and_a_join_takes_none(self):
+    def test_open_and_a_first_join_take_the_lock_and_a_rejoin_takes_none(self):
         room = self.opened()
         path = lock_path(self, room)
         self.assertTrue(os.path.exists(path), path)
         os.remove(path)          # the test's own sandbox; nothing holds it
         self.joined(room, "bob")
-        self.assertFalse(os.path.exists(path),
-                         "a join of an existing room took the room lock")
+        self.assertTrue(os.path.exists(path),
+                        "a new member was added without the room lock")
+        os.remove(path)
+        self.joined(room, "bob")
+        self.assertFalse(os.path.exists(path), "a rejoin took the room lock")
 
     @proves("STORE-004")
     def test_a_lock_held_past_its_timeout_refuses_with_3_and_sends_nothing(self):
