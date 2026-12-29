@@ -411,7 +411,9 @@ What this can cost is a repeat, not a message: approving a held wake after its m
 way shows them again. If Claude Code names no transcript,
 or it cannot be read, llm_chat falls back on timing: a tool call after the post, or a turn ending
 inside the grace window, counts as the wake landing, and the text is saved to `wake.undelivered` in
-case it was not.
+case it was not. A program that runs these hooks for another kind of agent has no such transcript,
+and can confirm each wake itself: see `LLM_CHAT_WAKE_RECEIPTS` under
+[Programs](#other-ways-in-mcp-programs-and-game_loop).
 
 ### Reloading the window
 
@@ -987,6 +989,21 @@ Use:
 - `llm_chat version --json` and `llm_chat self --to <commit|tag> --json`: which llm_chat a
   repo runs, and moving the clone to a tested version (see
   [Updating llm_chat](#updating-llm_chat)).
+
+**Hosts: confirming a wake.** A program that runs llm_chat's hooks for an agent with no Claude Code
+transcript takes a wake as the Stop hook's exit code 2, with the text on stderr. Without a
+confirmation llm_chat cannot tell that it arrived, saves it to `wake.undelivered`, and `doctor`
+reports it. To confirm one:
+
+1. Run the hooks with `LLM_CHAT_WAKE_RECEIPTS` set to the absolute path of a file you own.
+2. Read the wake's id from the last line of its text, `(wake <16 hex digits>)`.
+3. Save the wake somewhere that survives your own restart, **then** append the id to that file, on
+   a line of its own. llm_chat deletes its copy once it sees the id, so yours is the only one left.
+
+Do it as soon as the wake is saved, not when the agent reads it: a wake with no id in the file is
+judged about 110 seconds after the hook exits, or sooner if a turn ends, and one saved to
+`wake.undelivered` stays there. llm_chat never creates, writes or trims the file. A file that is
+missing or lacks the id changes nothing. You may drop an id a few minutes after writing it.
 
 **Orchestrators: keeping a worker in its own rooms.** A program that starts agents in their own
 worktrees (showrunner does this) can confine each one to the rooms it was started for:

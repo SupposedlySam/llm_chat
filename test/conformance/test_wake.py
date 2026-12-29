@@ -8,6 +8,7 @@ docs/delivery-model.md is the state model these cases walk.
 import glob
 import json
 import os
+import re
 import shutil
 import socket
 import tempfile
@@ -222,8 +223,8 @@ class RetryWakeTest(HostCase):
     or two seconds here, so a post is judged at two or four seconds (grace +
     margin)."""
 
-    rows_judged = ("WAKE-001", "WAKE-004c", "WAKE-004e", "WAKE-006",
-                   "WAKE-006a", "WAKE-006b", "WAKE-006c", "WAKE-006d",
+    rows_judged = ("WAKE-001", "WAKE-004c", "WAKE-004e", "WAKE-004g",
+                   "WAKE-006", "WAKE-006a", "WAKE-006b", "WAKE-006c", "WAKE-006d",
                    "PEND-002")
     LONG = 20.0
 
@@ -301,8 +302,11 @@ class RetryWakeTest(HostCase):
         self.assertNotIn("are you there", bob.tool_call())
 
     def held(self, bob, room):
-        """The seqs `pending` counts that the server calls read."""
-        self.assertEqual(bob.ok("read", room, "--json", "--peek").json, [])
+        """The seqs `pending` counts that the server calls read. The claim
+        that makes them read comes just after the post, so it is waited for."""
+        self.assertTrue(wait_until(lambda: bob.ok(
+            "read", room, "--json", "--peek").json == [], self.LONG),
+            "the listener never claimed what it posted")
         found = bob.ok("pending", room).json
         self.assertEqual(found.get("pending"), len(found["messages"]), found)
         self.assertEqual(found.get("wakes_me"), bool(found["messages"]), found)
@@ -442,6 +446,43 @@ class RetryWakeTest(HostCase):
         # Held for less than 5 s, it may still be on its way.
         self.assertTrue(wait_until(lambda: "via exit two" in bob.tool_call(),
                                    self.LONG), bob.record("wake.missed"))
+
+    def exit_2_wake_with_no_transcript(self, text, receipt):
+        """A host with no transcript takes a wake by exit 2, and writes what
+        `receipt` makes of its id to the receipts file it named. Returns the
+        host once the wake is settled."""
+        room = self.opened()
+        receipts = os.path.join(self.project("bob"), "receipts")
+        bob = self.retrying(room, "", inbox=False, transcript=False,
+                            env={"LLM_CHAT_WAKE_RECEIPTS": receipts})
+        runs = bob.start("Stop")
+        self.assertTrue(bob.settled(), bob.record("wake.exit"))
+        self.say(room, text, "--to", "bob")
+        run = runs[0].finish(DEADLINE)
+        self.assertEqual(run.code, 2, run)
+        wake_id = re.search(r"\(wake ([0-9a-f]{16})\)\s*\Z", run.err)
+        self.assertTrue(wake_id, run.err)
+        with open(receipts, "w") as f:
+            f.write(receipt(wake_id.group(1)) + "\n")
+        self.assertTrue(wait_until(
+            lambda: bob.record("wake.posted") is None, self.LONG),
+            "the wake was never settled")
+        return bob
+
+    @proves("WAKE-004g")
+    def test_a_wake_the_host_gave_a_receipt_for_landed(self):
+        bob = self.exit_2_wake_with_no_transcript("signed for", str)
+        self.assertIsNone(bob.record("wake.undelivered"))
+        self.assertEqual(self.missed(bob), {})
+        self.assertTrue(bob.record("wake.landed"))
+        self.assertNotIn("signed for", bob.tool_call())
+
+    @proves("WAKE-004g")
+    def test_a_receipt_for_another_wake_settles_nothing(self):
+        bob = self.exit_2_wake_with_no_transcript(
+            "not signed for", lambda wake_id: "0" * 16)
+        self.assertIn("not signed for", bob.record("wake.undelivered") or "")
+        self.assertTrue(wait_until(lambda: self.missed(bob), self.LONG))
 
     def poster_while_judging(self, env):
         room = self.opened()

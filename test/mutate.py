@@ -4875,7 +4875,7 @@ MUTATIONS = [
      "delivered (DELIV-003c)"),
 
     ("an exit-2 wake keeps its text until it is judged", "bin/llm-chat-wake",
-     "        posted().keep(at, text, transcript_path(), blocks)\n",
+     "        posted().keep(at, text, blocks=blocks, **proof())\n",
      "",
      "a wake the host never acted on took the only copy of its claimed "
      "messages with it: the watcher found nothing to save"),
@@ -5205,6 +5205,20 @@ MUTATIONS = [
      "each check reads the whole transcript, tens of megabytes in a long "
      "session, and text from before the post counts as its receipt"),
 
+    ("a host can sign for a wake itself", "bin/llm_chat_posted.py",
+     "        return self._signed_for(record) or self._shown(record)\n",
+     "        return self._shown(record)\n",
+     "a host with no Claude transcript has every wake it took parked, and "
+     "doctor reports wakes undelivered that its session answered"),
+
+    ("a receipt is for one wake", "bin/llm_chat_posted.py",
+     "            with open(record[\"receipts\"], \"rb\") as f:\n"
+     "                return record[\"id\"].encode() in f.read()\n",
+     "            with open(record[\"receipts\"], \"rb\") as f:\n"
+     "                return bool(f.read())\n",
+     "the first receipt a host writes deletes the only copy of every wake "
+     "after it"),
+
     ("the claim is written down", "bin/llm_chat_posted.py",
      "            self._write(dict(record, claimed=True))",
      "            pass",
@@ -5395,9 +5409,12 @@ NOT_SWEPT = {
     "bin/llm-chat-wake:posted": "the two paths of this session's kept wake, "
         "nothing else; every RetryTest reads what it returns",
     "bin/llm-chat-wake:rewake": "the path of this session's note, as above",
-    "bin/llm-chat-wake:transcript_path": "one environment variable; the "
-        "conformance host names a transcript and RetryWakeTest fails without "
-        "it",
+    "bin/llm-chat-wake:proof": "two environment variables; the conformance "
+        "host names a transcript, or a receipts file, and RetryWakeTest fails "
+        "without either",
+    "bin/llm_chat_posted.py:PostedWake._shown": "the transcript's half of "
+        "`receipt`; where it starts reading is swept, and its three answers "
+        "are asserted in ReceiptTest",
     "bin/llm-chat-deliver:owed_wake": "three paths in the session's state; "
         "HeldWakeTest writes them itself, so a wrong one hands nothing over",
     "bin/llm-chat-deliver:held_block": "wording and the wake's own blocks, "

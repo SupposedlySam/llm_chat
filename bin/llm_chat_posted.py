@@ -13,9 +13,16 @@ is: a tool call or a turn end used to count, and in a session that was already
 busy those happen whether or not the wake arrived, so the only copy of a held
 wake was deleted by the very work it was waiting behind.
 
+OR THE HOST SAYS SO ITSELF. A host running another kind of session has no
+Claude transcript to show a wake in, and every wake it took was parked and
+reported as undelivered. It can name a file of its own (LLM_CHAT_WAKE_RECEIPTS)
+and write the id there once the wake is safe with it. That file can only add a
+yes: without the id in it, the transcript answers as if no file were named.
+
 `receipt` has three answers, and the third is not a no:
 
-  True    the id is in the transcript: the session has the text.
+  True    the id is in the transcript, or in the host's file: the session has
+          the text, or gets it from its host.
   False   the transcript is readable and the id is not in it: not there yet.
   None    cannot tell: no transcript path, no file, or a wake kept by an
           older version. Weaker evidence may then settle whether the wake
@@ -131,7 +138,7 @@ class PostedWake:
             return None
 
     def keep(self, at, text, transcript=None, blocks=(), tries=1,
-             first_at=None, replaces=None):
+             first_at=None, replaces=None, receipts=None):
         """Keep `text` for the request made at `at`, BEFORE it is handed over.
 
         An earlier wake still here is settled first: replacing it would delete
@@ -139,7 +146,9 @@ class PostedWake:
         `replaces` names that request, and this record is written over it.
 
         `blocks`, `tries` and `first_at` are what a listener needs to go on
-        with the chain of tries another one began."""
+        with the chain of tries another one began. `receipts` is the host's
+        own file, kept here because whoever settles the wake is another
+        process."""
         if replaces is None or self.read(replaces) is None:
             self.settle()
         found = _ID.search(text)
@@ -149,6 +158,7 @@ class PostedWake:
             # Where the transcript ended before the post, so the search reads
             # only what came after it.
             "from": _size(transcript),
+            "receipts": receipts,
             "blocks": list(blocks), "tries": tries,
             "first_at": first_at or at, "claimed": False})
 
@@ -176,7 +186,24 @@ class PostedWake:
     def receipt(self, at=None):
         """Does the session have this wake? True, False, or None: see above."""
         record = self.read(at)
-        if not record or not record.get("id") or not record.get("transcript"):
+        if not record or not record.get("id"):
+            return None
+        return self._signed_for(record) or self._shown(record)
+
+    @staticmethod
+    def _signed_for(record):
+        """Is the wake's id in the file its host writes receipts to? Read
+        whole: the host may trim it at any time, so no offset holds."""
+        try:
+            with open(record["receipts"], "rb") as f:
+                return record["id"].encode() in f.read()
+        except (OSError, KeyError, ValueError, TypeError):
+            return False
+
+    @staticmethod
+    def _shown(record):
+        """Does the transcript show the wake? None if it cannot be read."""
+        if not record.get("transcript"):
             return None
         try:
             start = int(record.get("from") or 0)

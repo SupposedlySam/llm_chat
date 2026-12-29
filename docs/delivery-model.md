@@ -73,6 +73,12 @@ transcript gained since the post, and has three answers:
 | can be read and does not show it | not there yet, whatever else the session did | kept, and tried again; set aside (SA) when no try is left |
 | cannot be read, or none was named | no telling. A tool call since the post, or a turn end inside the grace window, counts as the landing | parked (S8), never deleted |
 
+**A host can stand in for the transcript.** One that runs another kind of session has no Claude
+transcript, so every wake it took ended in the last row. It can name a file in
+`LLM_CHAT_WAKE_RECEIPTS` and write a wake's id there once it holds the wake safely itself. The id
+in that file is S7, as in the first row. Without it, the table above decides as if no file were
+named, so the file can only add a yes.
+
 A tool call or a turn end is not proof, because the listener posts into busy sessions too. The host
 holds the post, the work goes on, and its next tool call follows the post without having anything to
 do with it. Both used to delete the text.

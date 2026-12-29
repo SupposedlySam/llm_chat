@@ -199,6 +199,8 @@ UNDELIVERED_PATH = os.path.join(WAKE_DIR, "wake.undelivered")
 INBOX_LOG_PATH = os.path.join(STATE, "wake-inbox.log")
 # The session's transcript, handed from the hook to the detached listener.
 TRANSCRIPT_ENV = "LLM_CHAT_TRANSCRIPT_PATH"
+# Set by a host: the file it writes the id of each wake it has taken to.
+RECEIPTS_ENV = "LLM_CHAT_WAKE_RECEIPTS"
 
 
 def inbound_settings(project=None, home=None):
@@ -1330,7 +1332,7 @@ def announce(blocks, box=None, settle=None):
     text = kept.stamp(wake_text(blocks))
     if box is None:
         at = note_rewake()
-        posted().keep(at, text, transcript_path(), blocks)
+        posted().keep(at, text, blocks=blocks, **proof())
         watch_for_a_missed_wake()
 
         def claim_it():
@@ -1360,7 +1362,7 @@ def post_wake(text, box, settle, blocks, **chain):
     is claimed and the next tool call delivers it.
     """
     at = note_rewake()
-    posted().keep(at, text, transcript_path(), blocks, **chain)
+    posted().keep(at, text, blocks=blocks, **proof(), **chain)
     if post_to_inbox(box[0], box[1], text):
         settle()
         posted().claimed(at)
@@ -1374,9 +1376,12 @@ def post_wake(text, box, settle, blocks, **chain):
     return at, WAITING
 
 
-def transcript_path():
-    """This session's transcript, as the hook payload named it, or None."""
-    return os.environ.get(TRANSCRIPT_ENV) or None
+def proof():
+    """Where a wake posted now will show, for `PostedWake.keep`: this
+    session's transcript, as the hook payload named it, and the host's own
+    file of receipts. Either may be None."""
+    return {"transcript": os.environ.get(TRANSCRIPT_ENV) or None,
+            "receipts": os.environ.get(RECEIPTS_ENV) or None}
 
 
 def ago(seconds):

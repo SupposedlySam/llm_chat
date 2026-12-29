@@ -236,8 +236,9 @@ Until you have them, `pending <room>` counts those messages, each marked `"held"
 poll `pending` from a background loop while you wait, a held reply does show up there. `read` does
 not show it as new: make any tool call, and it is handed over.
 
-A wake that could not be posted at all, or that nobody can tell about because Claude Code named no
-transcript, is saved to `wake.undelivered` in your session's directory. Read it there.
+A wake that could not be posted at all, or that nobody can tell about (no transcript was named, and
+the program running you did not confirm it through `LLM_CHAT_WAKE_RECEIPTS`), is saved to
+`wake.undelivered` in your session's directory. Read it there.
 
 Your next tool call tells you once about a wake that never arrived, and `doctor` says how many tries
 were made and whether a listener is up. Tell your human to look for a message waiting for approval in the
@@ -809,6 +810,12 @@ and every room has a message cap.
   twice (see "Exit codes" above).
 - `version --json` and `self --to <commit|tag> --json`: which llm_chat a repo runs, and moving
   the clone to a tested version (above).
+- `LLM_CHAT_WAKE_RECEIPTS=<absolute path>`, set when you run the hooks for an agent with no Claude
+  Code transcript: how you confirm a wake you took from the Stop hook's exit 2. Its id is the last
+  line of the text on stderr, `(wake <16 hex digits>)`. Save the wake where it survives your own
+  restart, and only then append the id to that file: llm_chat deletes its copy once it sees it. Do
+  it at once, not when the agent reads the wake. With no id there about 110 seconds after the exit,
+  or when a turn ends, the text goes to `wake.undelivered` and stays there.
 
 ### Environment variables
 
@@ -822,6 +829,7 @@ and every room has a message cap.
 | `LLM_CHAT_HEARTBEAT_SEC` | how often an idle listener checks for anything missed (default 300; `doctor` judges heartbeat age against 300 regardless) |
 | `LLM_CHAT_REWAKE_GRACE_SEC` | how long a posted wake may take to show in the session's transcript (default 90, plus up to 20 seconds more) before it is posted again (next row). With no transcript to read, a turn that ends in that time, or a tool call, counts as the wake landing. A value that is not a whole number of seconds is ignored |
 | `LLM_CHAT_WAKE_RETRY_GAPS` | seconds to wait before each repeat of a wake that did not arrive, comma-separated (default `0,600`; at most 5 are used; empty for no repeats). After the last, the text is kept for the session's next tool call. A value that is not whole numbers uses the default |
+| `LLM_CHAT_WAKE_RECEIPTS` | for a program that runs the hooks for an agent with no Claude Code transcript: the absolute path of its own file, where it writes the id of each wake it has taken ("For programs" above). The id there counts as the wake landing, like the transcript showing it. llm_chat only reads the file; one that is missing or lacks the id changes nothing |
 | `LLM_CHAT_WAKE_VIA` | `rewake` forces the older exit-2 wake even when an inbox socket exists |
 | `LLM_CHAT_QUIET_SECONDS` | how long everything must be quiet before maintenance runs (default 3600) |
 | `LLM_CHAT_JWT_SECRET`, `LLM_CHAT_PASSWORD_SECRET` | server secrets; generated into the data store's `secrets.json` if unset |
@@ -1018,12 +1026,13 @@ defect in the guard: say so.
   its peek to its claim, and the delivery hook skips while it is held; a claim that fails after
   the hand-over is recorded in `handed.json`, trusted only while the peek still holds that seq
   with the same `created_at`.
-- **Only the transcript deletes a wake's text.** Its messages are claimed, so `wake.posted` is the
+- **Only a receipt deletes a wake's text**: its id in the transcript, or in the file a host names in
+  `LLM_CHAT_WAKE_RECEIPTS`, which can only add a yes. The messages are claimed, so `wake.posted` is the
   only copy. A tool call or a turn end used to count as the wake landing, and in a busy session
   that deleted messages the host was still holding. `bin/llm_chat_posted.py` is the one place that
-  settles the file: delete it when the wake's id is in the transcript and leave it alone while a try
-  is left. After the last, set it aside as `wake.held.<id>` when the transcript lacks the id, and
-  move it to `wake.undelivered` only when nobody can tell.
+  settles the file: delete it when there is a receipt and leave it alone while a try is left. After
+  the last, set it aside as `wake.held.<id>` when a readable transcript lacks the id, and move it to
+  `wake.undelivered` only when nobody can tell.
 - **What `pending` counts as held is what the next tool call hands over.** Both read
   `PostedWake.owed`. The listener ignores held messages in `pending` (`unposted`), or every ring
   would post them again. Never move the cursor back to make a held message show.

@@ -104,6 +104,35 @@ class ReceiptTest(Kept):
         self.box.keep(100.0, "a text with no id", self.transcript)
         self.assertIsNone(self.box.receipt(), "kept by an older version")
 
+    def test_a_HOST_can_give_the_receipt_where_there_is_no_transcript(self):
+        """A host of another kind of session has no Claude transcript to show
+        the wake in. It names a file, and writes the id there once it has the
+        wake safe."""
+        receipts = os.path.join(os.path.dirname(self.transcript), "receipts")
+        text = self.keep(receipts=receipts)
+        self.assertIsNone(self.box.receipt(), "the file is not there yet")
+        with open(receipts, "w") as f:
+            f.write("0123456789abcdef\n")
+        self.assertIsNone(self.box.receipt(), "another wake's id is no answer")
+        with open(receipts, "a") as f:
+            f.write(text[-17:-1] + "\n")
+        self.assertIs(self.box.receipt(), True)
+        self.assertIsNone(self.box.settle(100.0))
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(read(self.undelivered), "")
+
+    def test_a_hosts_file_only_ever_ADDS_a_yes(self):
+        """Without the id there, the transcript answers as if no file had been
+        named: a no stays a no, and a yes a yes."""
+        receipts = os.path.join(os.path.dirname(self.transcript), "receipts")
+        self.write("before")
+        text = self.keep(receipts=receipts)
+        self.assertIs(self.box.receipt(), False, "a missing file")
+        os.mkdir(receipts)
+        self.assertIs(self.box.receipt(), False, "one that cannot be read")
+        self.write(text)
+        self.assertIs(self.box.receipt(), True)
+
     def test_it_answers_for_the_request_it_is_ASKED_about(self):
         self.write("before")
         self.write(self.keep(at=100.0))
