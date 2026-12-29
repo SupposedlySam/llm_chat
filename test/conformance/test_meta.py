@@ -350,7 +350,7 @@ class SettingTest(unittest.TestCase):
 
 
 def leash_case():
-    from .bridges import BridgeCase, group_alive, wait_until
+    from .bridges import BridgeCase, Leash, group_alive, wait_until
 
     class LeashTest(BridgeCase):
         """A bridge's whole process group ends with the pipe that leashes it:
@@ -377,6 +377,18 @@ def leash_case():
             runner.kill()
             wait_until(lambda: not group_alive(pgid),
                        what="the bridge's group to end with its runner")
+
+        def test_the_supervisor_ends_cleanly_when_its_bridge_ends_first(self):
+            # Its own exit, not the bridge's: an abort here is invisible to
+            # every other case and puts up a crash dialog on macOS.
+            leash = Leash([sys.executable, "-c", "raise SystemExit(7)"],
+                          dict(os.environ), self.sandbox,
+                          os.path.join(self.sandbox, "leash.log"))
+            try:
+                self.assertEqual(leash.wait_exit(), 7)
+                self.assertEqual(leash.supervisor.wait(20), 0)
+            finally:
+                leash.release()
 
     return LeashTest
 

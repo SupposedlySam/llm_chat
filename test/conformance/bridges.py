@@ -67,7 +67,11 @@ def kill_group():
     except OSError:
         pass
 def watch():
-    sys.stdin.buffer.read()
+    # NOT sys.stdin.read(). It holds the buffer's lock while it blocks, and
+    # when the child exits first Python aborts at shutdown trying to take that
+    # lock: a crash dialog on the user's Mac for every bridge that ended.
+    while os.read(0, 65536):
+        pass
     kill_group()
 threading.Thread(target=watch, daemon=True).start()
 code = child.wait()
